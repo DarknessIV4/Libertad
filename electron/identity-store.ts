@@ -2,7 +2,7 @@ import { promises as fs } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { randomUUID } from 'node:crypto';
-import { generateIdentity, identityFromP12, identityToP12, certCommonName, type Identity } from './identity.ts';
+import { generateIdentity, identityFromP12, identityToP12, identityToShare, identityFromShare, certCommonName, type Identity } from './identity.ts';
 import { describeCert, type CertDetails } from './certs.ts';
 
 export interface StoredIdentity extends Identity {
@@ -131,6 +131,19 @@ export class IdentityStore {
     const i = d.identities.find(x => x.id === id);
     if (!i) throw new Error('Identity not found.');
     return { bytes: identityToP12(i, password, i.name), name: i.name };
+  }
+
+  // The text of the QR code that hands this identity to another device, and the other end of it
+  async exportShare(id: string): Promise<string> {
+    const d = await this.load();
+    const i = d.identities.find(x => x.id === id);
+    if (!i) throw new Error('Identity not found.');
+    return identityToShare(i, i.name);
+  }
+
+  async importShare(text: string): Promise<IdentitySummary> {
+    const { identity, name } = identityFromShare(text);
+    return this.add(identity, name || certCommonName(identity.certPem));
   }
 
   async setDefault(id: string): Promise<void> {

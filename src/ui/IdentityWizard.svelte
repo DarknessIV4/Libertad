@@ -4,11 +4,16 @@
   import { native, type IdentitySummary } from '../lib/native.ts';
   import { store } from '../lib/settings.svelte.ts';
   import { identities } from '../lib/identities.svelte.ts';
+  import { isAndroid } from '../lib/platform.ts';
+  import IdentityScan from './IdentityScan.svelte';
+  import { receiveExtra, type ExtraResult, type PairProgress } from '../lib/pair.ts';
+  import PairBar from './PairBar.svelte';
+  import { p2p } from '../lib/p2p.svelte.ts';
 
   // setup: first start (marks setup as done at the end); add: adding another identity from Settings
   let { mode = 'setup', onclose }: { mode?: 'setup' | 'add'; onclose: () => void } = $props();
 
-  type Step = 'welcome' | 'create' | 'import' | 'backup' | 'done';
+  type Step = 'welcome' | 'create' | 'import' | 'scan' | 'backup' | 'done';
   let step = $state<Step>('welcome');
   let busy = $state(false);
   let error = $state('');
@@ -21,6 +26,13 @@
   // import
   let file = $state<File | null>(null);
   let filePassword = $state('');
+  // scan: the identity is read first (codes 1 to 4); with the WebRTC option on, the fifth code follows and brings the rest
+  let wantExtra = $state(false);
+  let phase = $state<'identity' | 'extra'>('identity');
+  let extraNote = $state('');
+  // Once connected to the computer: how far the receiving is
+  let extraProgress = $state<PairProgress | null>(null);
+  let received = $state<ExtraResult | null>(null);
   // backup
   let backupPassword = $state('');
   let backupConfirm = $state('');
@@ -62,6 +74,45 @@
     const bytes = new Uint8Array(await file.arrayBuffer());
     run(() => native!.identities.importP12(bytes, filePassword, ''), 'done');
   };
+
+  // A code from the other device's Identities > QR Code: the same certificate and key, as a backup would bring
+  // (when it fails the scanner comes back, because it is only shown while nothing is being imported)
+  async function scanned(text: string) {
+    await run(() => native!.identities.importShare(text), wantExtra ? 'scan' : 'done');
+    // The identity is in; the camera goes on to the fifth code, which sets up the WebRTC connection for the rest
+    if (wantExtra && !error) phase = 'extra';
+  }
+
+  // The fifth code: starts the WebRTC connection to the desktop app and receives what was chosen there. The identity exists already,
+  // so a failure leaves it as it is and the scanner comes back to try again (it is only shown while nothing is being received).
+  async function scannedExtra(code: string) {
+    if (!result) return;
+    busy = true;
+    error = '';
+    extraNote = 'Reaching the other device...';
+    extraProgress = null;
+    try {
+      received = await receiveExtra(code, result.id, s => (extraNote = s), p => (extraProgress = p));
+      // The friend list and their pictures are shown now, not after the next start of the app
+      void p2p.refresh();
+      step = 'done';
+    } catch (e) {
+      error = (e as Error).message;
+    } finally {
+      extraProgress = null;
+      busy = false;
+    }
+  }
+
+  const receivedText = $derived.by(() => {
+    const r = received;
+    if (!r) return '';
+    const items: string[] = [];
+    if (r.profile) items.push('your profile card');
+    if (r.friends !== null) items.push(`${r.friends} new friend${r.friends === 1 ? '' : 's'}`);
+    if (r.pictures) items.push(`${r.pictures} friend picture${r.pictures === 1 ? '' : 's'}`);
+    return items.join(' and ');
+  });
 
   const importMumble = () => run(() => native!.identities.importMumble(''), 'done');
 
@@ -112,6 +163,11 @@
       <button class="choice" onclick={() => (step = 'import')}>
         <Icon name="file" /><span><strong>Import a certificate file</strong><small>A .p12 or .pfx backup, for example exported from Mumble</small></span>
       </button>
+      {#if isAndroid()}
+        <button class="choice" onclick={() => { error = ''; phase = 'identity'; received = null; step = 'scan'; }}>
+          <Icon name="camera" /><span><strong>Scan QR Code</strong><small>Import an identity from your other device: same certificate, same registrations</small></span>
+        </button>
+      {/if}
       {#if existing}
         <button class="choice" onclick={keepExisting}>
           <Icon name="shield" /><span><strong>Keep the current identity</strong><small>"{existing.name}", created automatically earlier</small></span>
@@ -135,6 +191,13 @@
       <label for="w-fpass">Password <span class="opt">(leave empty if it has none)</span></label>
       <input id="w-fpass" type="password" bind:value={filePassword} autocomplete="off" />
     </form>
+  {:else if step === 'scan' && phase === 'identity'}
+    <p>On the device that has the identity, open Settings, Identities, and press <strong>QR Code</strong> on it.</p>
+    {#if !busy}<IdentityScan found={scanned} extra={wantExtra} />{:else}<p>Importing...</p>{/if}
+    <label class="check"><input type="checkbox" bind:checked={wantExtra} disabled={busy} /> Link this device and receive the additional data too (WebRTC), as the fifth code. Turn on the same option on the other device.</label>
+  {:else if step === 'scan'}
+    <p>Identity <strong>{result?.name}</strong> is imported. Now the fifth code: keep the camera on the QR code on the other device until it shows.</p>
+    {#if !busy}<IdentityScan want="extra" found={scannedExtra} />{:else if extraProgress}<PairBar progress={extraProgress} receiving />{:else}<p>{extraNote}</p>{/if}
   {:else if step === 'backup' && result}
     <p>Identity <strong>{result.name}</strong> is ready.</p>
     <p class="mono">{result.fingerprint}</p>
@@ -147,6 +210,9 @@
     <p>You are set up{result ? ` as ${result.name}` : ''}.</p>
     {#if result}<p class="mono">{result.fingerprint}</p>{/if}
     {#if savedTo}<p class="ok">Backup saved to {savedTo}</p>{/if}
+    {#if received?.linked}<p class="ok">Linked with {received.linked}: see Settings, Devices.</p>{/if}
+    {#if receivedText}<p class="ok">Received over WebRTC: {receivedText}.</p>{/if}
+    {#if received?.skipped.length}<p class="error">Not every picture could be used: {received.skipped.join('; ')}.</p>{/if}
     <p class="dim">Manage identities, pick one per server and export backups in Settings.</p>
   {/if}
 
@@ -161,6 +227,11 @@
     {:else if step === 'import'}
       <button class="btn" onclick={() => (step = 'welcome')}>Back</button>
       <button class="btn primary" type="submit" form="w-import" disabled={busy || !file}>Import</button>
+    {:else if step === 'scan' && phase === 'extra'}
+      <!-- The identity is imported already: leaving now keeps it, and only the additional data is skipped -->
+      <button class="btn" disabled={busy} onclick={() => { error = ''; step = 'done'; }}>Skip the additional data</button>
+    {:else if step === 'scan'}
+      <button class="btn" onclick={() => { error = ''; step = 'welcome'; }}>Back</button>
     {:else if step === 'backup'}
       <button class="btn" onclick={() => (step = 'done')}>Skip for now</button>
       <button class="btn primary" disabled={busy || !passwordsOk} onclick={saveBackup}>Save backup...</button>

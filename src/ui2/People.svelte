@@ -10,8 +10,8 @@
   import { voice } from '../lib/audio/voice.svelte.ts';
   import { watchTogether } from '../lib/watch-together.svelte.ts';
 
-  // Everyone on the server, by room; yours first
-  let { onchat }: { onchat: () => void } = $props();
+  // Everyone on the server, by room; yours first. embedded: shown inside the Friends tab, which has the title.
+  let { onchat, embedded = false }: { onchat: () => void; embedded?: boolean } = $props();
 
   let query = $state('');
   const q = $derived(query.trim().toLowerCase());
@@ -31,9 +31,9 @@
 </script>
 
 <section class="people" aria-label="People">
-  <header>
-    <h1>People</h1>
-    <span>{session.status === 'connected' ? `${total} online` : 'Not connected'}</span>
+  <header class:embedded>
+    {#if !embedded}<h1>People</h1>{/if}
+    <span>{session.status === 'connected' ? `${total} online on ${session.server?.label ?? 'the server'}` : 'Not connected to a server'}</span>
   </header>
   {#if session.status === 'connected'}
     <label class="find">
@@ -105,6 +105,7 @@
   header { flex: none; padding: 14px 16px 8px; }
   h1 { margin: 0; font-size: 24px; line-height: 1.2; letter-spacing: -0.01em; }
   header span { font-size: 13px; color: var(--text-dim); }
+  header.embedded { padding-top: 4px; }
   .find { flex: none; display: flex; align-items: center; gap: 8px; margin: 4px 16px 8px; padding: 0 12px; height: 44px; background: var(--bg-0); border: 1px solid var(--line-strong); color: var(--text-faint); text-transform: none; letter-spacing: 0; font-weight: 400; }
   .find:focus-within { border-color: var(--accent); }
   .find input { border: 0; background: none; padding: 0; height: 100%; font-size: 15px; box-shadow: none; }

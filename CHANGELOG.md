@@ -2,17 +2,60 @@
  
 All notable changes to Libertad.
 
+## Coming Soon 0.7.0:
+
+### Plans:
+
+- New UI for mobile edition (this update or next update).
+- Cloud saving and syncing.
+- Serverless group calls.
+
+### Non-Realistic plans for far future updates:
+
+- Chat history, recieving messages that was sent to you while you were offline, missed calls notifications when you enter an app, other features that require a server (All might be impossible to make, but i will look deeply for any way possible), if not possible without a server, will find a way to make ppl aple to make lcoal servers for these features
+
+## 0.6.0 - 2026-11-30
+
+### Added:
+
+- Torrent together to mobile, with native libVLC and subtitles.
+- Friend calling to mobile.
+- Download tracker for the host of file downloads.
+- Tracker for viewers in Torrent together, shows the status of other viewers for the host (Ready, loading).
+- QR code exporting of identities to mobile, with profile exporting, friend list exporting with their images (Not fully working yet).
+- Syncing between devices seamlessly.
+- Libertad can run friend online discovery in the background without having the full app open, can recieve calls while its off now, can be enabled in system settings.
+- Developer tab in settings, can be enabled in system settings.
+- updater for mobile.
+- Enabled voice enhancement module that comes with DeepFilterNet3.
+
+### Changed:
+
+- Screen share and camera share on mobile, instead of encoding, decoding to another format, decoding again, which made it nearly unusable on mobile, now encodes once and sends raw encoded video to other devices, and they decode it inside their apps.
+- User profile appears in "You" page in mobile.
+
+
+### Fixed:
+
+- screen share in mobile.
+- DeepFilterNet3 not working in mobile.
+- Screen sharing, camera, options being disabled after some cold starts.
+- Random javascript errors.
+- Random notifications appearing from the app.
+- App failing to run Blu-ray/HEVC/DTS files, nowm converts them correctly and runs.
+- Online subtitles bot working in mobile torrent together.
+
 ## 0.5.1 - 2026-11-22
 
-## Added:
+### Added:
 
 - Android edition, currently still under development, doesn't support calls or torrents, UI still bad,
 
-## Fixed:
+### Fixed:
 
 - Simple app fixes and UI fixes,
 
-## Changed:
+### Changed:
 
 - Now doing an action in a watch together reveals your name to other viewers with the action done.
 
@@ -41,6 +84,7 @@ All notable changes to Libertad.
 ### Changed:
 
 - README.
+
 
 ## 0.4.5 - 2026-11-15
 
@@ -250,4 +294,3 @@ All notable changes to Libertad.
 ## 0.1.0
  
 - Initial version.
- 

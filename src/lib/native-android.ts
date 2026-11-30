@@ -1,12 +1,18 @@
 import type { YoutubeResult } from '../core/youtube-search.ts';
-import type { PlatformApi, IdentitySummary, PingResult, PublicServer } from './native.ts';
+import type { PlatformApi, IdentitySummary, PingResult, PublicServer, PhoneTorrentApi, P2pApi } from './native.ts';
+import type { P2pState, FriendProfileData, ProfileSlot, FriendProfileItem, BundleResult } from '../core/p2p-wire.ts';
+import type { DevicesState, DeviceView } from '../core/devices-wire.ts';
+import type { TorrentInfo, TorrentPlay, TorrentStats } from '../core/torrent-meta.ts';
+import type { Cue, SubtitleOption } from '../core/subtitles.ts';
+import type { FoundEpisodes } from '../core/episodes.ts';
+import type { FoundTorrent, TitleResult } from '../core/search.ts';
 import type { Transport, ServerCertInfo, UdpChannel, CertDetails } from '../core/transport.ts';
 import {
-  CH, type CallMethod, type CastMethod, type CallMsg, type CastMsg, type ReplyMsg, type EventMsg, type EventName, type P12Backup
+  CH, type CallMethod, type CastMethod, type CallMsg, type CastMsg, type ReplyMsg, type EventMsg, type EventName, type P12Backup, type P2pEventMsg
 } from '../../mobile/shared/protocol.ts';
 import { installAndroidDisplayMedia } from './android-capture.ts';
 import { installAndroidCameraKeeper } from './android-camera.ts';
-import { createKeepAlive, capacitorConnectionService, type ConnectionService } from './android-service.ts';
+import { createKeepAlive, capacitorConnectionService, backgroundPref, CALL_PREFIX, RING_PREFIX, ONLINE_LABEL, type ConnectionService } from './android-service.ts';
 import { isAndroid } from './platform.ts';
 
 // The Android app's side of Mumble server support: the same PlatformApi and transport the desktop app gets from
@@ -55,6 +61,10 @@ export function fromB64(text: string): Uint8Array {
 const HELLO_MS = 300;
 const START_TIMEOUT_MS = 20000;
 const CALL_TIMEOUT_MS = 60000;
+// Looking a torrent up waits for its file list (up to 90 s in the engine), and the subtitle search reads both ends of the file first
+const LONG_CALL_MS = 150000;
+// identities.pairJoin: the local network first, then HyperDHT for up to 70 s (electron/pair-core.ts)
+const LONG_CALLS: ReadonlySet<CallMethod> = new Set<CallMethod>(['torrent.inspect', 'torrent.inspectFile', 'torrent.play', 'torrent.subtitles', 'identities.pairJoin']);
 
 type ConnHandler = (name: EventName, ...args: any[]) => void;
 type Pending = { resolve: (v: unknown) => void; reject: (e: Error) => void; timer: ReturnType<typeof setTimeout> };
@@ -72,6 +82,8 @@ export class AndroidBackend {
   // Connections that are up (their TLS handshake is done), by what to call them in the service's notification
   private active = new Map<string, string>();
   private onActive: ((labels: string[]) => void) | null;
+  // Who listens to the friend network (state, call audio, call setup messages, profiles)
+  private p2pListeners = new Set<(e: P2pEventMsg) => void>();
 
   constructor(bridgeFor: () => Promise<Bridge> = capacitorBridge, onActive: ((labels: string[]) => void) | null = null) {
     this.bridgeFor = bridgeFor;
@@ -85,7 +97,8 @@ export class AndroidBackend {
       await Promise.all([
         bridge.on(CH.ready, (token: unknown) => { if (token === this.token) this.onReady?.(); }),
         bridge.on(CH.reply, (r: ReplyMsg) => this.answer(r)),
-        bridge.on(CH.event, (e: EventMsg) => this.dispatch(e))
+        bridge.on(CH.event, (e: EventMsg) => this.dispatch(e)),
+        bridge.on(CH.p2p, (e: P2pEventMsg) => this.dispatchP2p(e))
       ]);
       return bridge;
     })().catch(e => { this.wired = null; throw e; }));
@@ -111,7 +124,7 @@ export class AndroidBackend {
     const bridge = await this.start();
     const id = this.nextId++;
     return new Promise<T>((resolve, reject) => {
-      const timer = setTimeout(() => { this.pending.delete(id); reject(new Error(`The Mumble backend did not answer (${method})`)); }, CALL_TIMEOUT_MS);
+      const timer = setTimeout(() => { this.pending.delete(id); reject(new Error(`The Mumble backend did not answer (${method})`)); }, LONG_CALLS.has(method) ? LONG_CALL_MS : CALL_TIMEOUT_MS);
       this.pending.set(id, { resolve: resolve as (v: unknown) => void, reject, timer });
       bridge.send(CH.call, { id, method, args } satisfies CallMsg).catch((e: unknown) => {
         clearTimeout(timer);
@@ -133,6 +146,18 @@ export class AndroidBackend {
       if (this.conns.get(connId) === handler) this.conns.delete(connId);
       this.setActive(connId, null);
     };
+  }
+
+  // Events of the friend network. Listening starts the line to the backend, so none is missed after this.
+  onP2p(fn: (e: P2pEventMsg) => void): () => void {
+    this.p2pListeners.add(fn);
+    this.start().catch(() => { /* the first call reports it */ });
+    return () => { this.p2pListeners.delete(fn); };
+  }
+
+  private dispatchP2p(e: P2pEventMsg): void {
+    if (!e || typeof e.name !== 'string' || !Array.isArray(e.args)) return;
+    for (const fn of [...this.p2pListeners]) { try { fn(e); } catch (err) { console.warn('[p2p] listener', err); } }
   }
 
   // A connection came up (with its label) or went away (null). The service that keeps the app alive follows the set.
@@ -230,7 +255,122 @@ async function saveBackupFile(name: string, base64: string): Promise<string | nu
   return saved.uri;
 }
 
+// A .torrent file the person picks (the page reads it, Node never sees a path); null when they cancel
+export function pickTorrentFile(): Promise<Uint8Array | null> {
+  return new Promise((resolve, reject) => {
+    const input = document.createElement('input');
+    input.type = 'file';
+    // Android's picker can not filter by an extension it does not know, so everything is offered and the file is checked
+    input.accept = '.torrent,application/x-bittorrent,*/*';
+    let done = false;
+    const finish = (f: () => void) => { if (!done) { done = true; window.removeEventListener('focus', onFocus); f(); } };
+    // Older WebViews have no "cancel" event: coming back to the page with nothing chosen is a cancel
+    const onFocus = () => setTimeout(() => { if (!input.files?.length) finish(() => resolve(null)); }, 1000);
+    input.addEventListener('cancel', () => finish(() => resolve(null)));
+    input.addEventListener('change', () => {
+      const file = input.files?.[0];
+      if (!file) return finish(() => resolve(null));
+      if (file.size > 5 * 1024 * 1024) return finish(() => reject(new Error('That file is too large for a .torrent')));
+      file.arrayBuffer().then(b => finish(() => resolve(new Uint8Array(b))), e => finish(() => reject(e)));
+    });
+    window.addEventListener('focus', onFocus);
+    input.click();
+  });
+}
+
+// ─── Friends and calls ────────────────────────────────────────────────────────
+
+// Pictures cross the line to the backend in pieces of this many bytes (base64 makes a piece a third larger), so a picture can be as
+// large as the limits in Settings allow, as on the desktop, without one huge message
+const PIECE = 192 * 1024;
+
+// My profile for the backend: each picture is uploaded in pieces first, and named in the profile
+async function encodeProfileOut(profile: { text: string; slots: Record<string, unknown> }, call: (m: CallMethod, ...a: unknown[]) => Promise<unknown>) {
+  const slots: Record<string, unknown> = {};
+  for (const [slot, item] of Object.entries(profile.slots)) {
+    const it = item as { kind?: string; bytes?: Uint8Array } | null;
+    if (it?.kind === 'file' && it.bytes instanceof Uint8Array) {
+      const upload = crypto.randomUUID();
+      for (let at = 0; at < it.bytes.length || at === 0; at += PIECE) await call('p2p.upload', upload, at, toB64(it.bytes.subarray(at, at + PIECE)));
+      const { bytes: _bytes, ...rest } = it as Record<string, unknown>;
+      slots[slot] = { ...rest, upload, size: it.bytes.length };
+    } else slots[slot] = item;
+  }
+  return { text: profile.text, slots };
+}
+
+// A friend's profile from the backend: each picture is read back in pieces
+async function decodeProfileIn(key: string, data: { text: string; slots: Record<string, any> } | null, call: (m: CallMethod, ...a: unknown[]) => Promise<unknown>): Promise<FriendProfileData | null> {
+  if (!data) return null;
+  const slots: Partial<Record<ProfileSlot, FriendProfileItem>> = {};
+  for (const [slot, item] of Object.entries(data.slots ?? {})) {
+    if (item?.kind === 'file' && typeof item.size === 'number') {
+      const bytes = new Uint8Array(item.size);
+      for (let at = 0; at < item.size; at += PIECE) bytes.set(fromB64(String(await call('p2p.profileBytes', key, slot, at))), at);
+      const { size: _size, ...rest } = item;
+      slots[slot as ProfileSlot] = { ...rest, bytes } as FriendProfileItem;
+    } else slots[slot as ProfileSlot] = item;
+  }
+  return { text: data.text, slots };
+}
+
+export function createP2pApi(backend: AndroidBackend): P2pApi {
+  const call = <T>(method: CallMethod, ...args: unknown[]) => backend.call<T>(method, ...args);
+  const on = (name: P2pEventMsg['name'], fn: (...args: any[]) => void) => backend.onP2p(e => { if (e.name === name) fn(...e.args); });
+
+  // What a friend call needs of the phone is what a server connection needs: the app has to keep running in the background.
+  // So the service runs while I am online for friends (a call can only arrive then), while one rings, and during a call.
+  const marks = new Map<string, string | null>();
+  const mark = (id: string, label: string | null) => { if (marks.get(id) !== label) { marks.set(id, label); backend.setActive(id, label); } };
+  let lastState: P2pState | null = null;
+  const follow = (s: P2pState) => {
+    lastState = s;
+    const name = s.call ? (s.friends.find(f => f.key === s.call!.key)?.name || `${s.call.key.slice(0, 8)}…`) : '';
+    // Being online keeps the service (and so the app's process) alive only when Settings, System asks for it
+    // (still joining counts: the service must not stop in the moment between the page opening and being online)
+    mark('p2p-online', (s.running || s.starting) && backgroundPref.keepOnline() ? ONLINE_LABEL : null);
+    mark('p2p-ring', s.call?.dir === 'in' && s.call.state === 'ringing' ? `${RING_PREFIX}${name}` : null);
+    mark('p2p-call', s.call?.state === 'active' ? `${CALL_PREFIX}${name}` : null);
+  };
+  // The checkbox was changed: the online label follows it at once
+  backgroundPref.subscribe(() => { if (lastState) follow(lastState); });
+  let following = false;
+  const watch = () => { if (!following) { following = true; backend.onP2p(e => { if (e.name === 'state') follow(e.args[0] as P2pState); }); } };
+
+  return {
+    state: async () => { watch(); const s = await call<P2pState>('p2p.state'); follow(s); return s; },
+    start: async () => { watch(); const s = await call<P2pState>('p2p.start'); follow(s); return s; },
+    stop: async () => { const s = await call<P2pState>('p2p.stop'); follow(s); return s; },
+    addFriend: async (code, name) => { await call('p2p.addFriend', code, name); },
+    acceptRequest: async key => { await call('p2p.acceptRequest', key); },
+    declineRequest: async key => { await call('p2p.declineRequest', key); },
+    removeFriend: async key => { await call('p2p.removeFriend', key); },
+    renameFriend: async (key, name) => { await call('p2p.renameFriend', key, name); },
+    setAcceptRequests: async on => { await call('p2p.setAcceptRequests', on); },
+    serverSent: async (hash, nonce) => String(await call('p2p.serverSent', hash, nonce)),
+    serverRequest: async (code, name, hash, nonce) => String(await call('p2p.serverRequest', code, name, hash, nonce)),
+    serverAnswer: async (code, name, hash) => String(await call('p2p.serverAnswer', code, name, hash)),
+    call: async key => (await call('p2p.call', key)) === true,
+    accept: async () => (await call('p2p.accept')) === true,
+    decline: async () => { await call('p2p.decline'); },
+    hangUp: async () => { await call('p2p.hangUp'); },
+    sendChat: async text => (await call('p2p.sendChat', text)) === true,
+    setProfile: async profile => { await call('p2p.setProfile', await encodeProfileOut(profile, call)); },
+    setPictureLimit: async bytes => { await call('p2p.setPictureLimit', bytes); },
+    profile: async key => decodeProfileIn(key, await call('p2p.profile', key), call),
+    onProfile: fn => on('profile', key => fn(String(key))),
+    setMute: (muted, deafened) => backend.cast('p2pMute', muted, deafened),
+    sendAudio: (frame, last, opus) => backend.cast('p2pAudio', frame, last, toB64(opus)),
+    sendSignal: async (channel, packet) => (await call('p2p.sendSignal', channel, toB64(packet))) === true,
+    onSignal: fn => on('signal', (key, channel, packet) => fn(String(key), Number(channel), fromB64(String(packet)))),
+    onState: fn => on('state', s => fn(s as P2pState)),
+    onAudio: fn => on('audio', (key, frame, last, opus) => fn(String(key), Number(frame), !!last, fromB64(String(opus))))
+  };
+}
+
 export interface AndroidOptions {
+  // Asks for a .torrent file (see pickTorrentFile)
+  pickTorrent?: () => Promise<Uint8Array | null>;
   // Where an identity backup goes; resolves to where it was saved, or null when cancelled
   saveBackup?: (name: string, base64: string) => Promise<string | null>;
   // The foreground service that keeps connections alive in the background (android-service.ts); null for none
@@ -239,12 +379,33 @@ export interface AndroidOptions {
 
 export function createAndroidApi(bridgeFor: () => Promise<Bridge> = capacitorBridge, options: AndroidOptions = {}) {
   // The service runs while at least one server is connected
-  const keepAlive = options.service === null ? null : createKeepAlive(options.service ?? capacitorConnectionService);
-  const backend = new AndroidBackend(bridgeFor, labels => keepAlive?.update(labels));
+  // The service says where it listens for calls while the app is closed; the backend is told once per address
+  let linked = '';
+  const link = (r: { ringPort?: number; ringToken?: string }) => {
+    if (!r.ringPort || !r.ringToken) return;
+    const key = `${r.ringPort}:${r.ringToken}`;
+    if (key === linked) return;
+    linked = key;
+    backend.call('native.link', r.ringPort, r.ringToken).catch(() => { linked = ''; });
+  };
+  const keepAlive = options.service === null ? null : createKeepAlive(options.service ?? capacitorConnectionService, link);
+  const backend: AndroidBackend = new AndroidBackend(bridgeFor, labels => keepAlive?.update(labels));
+  // The notification choice posts the notification again as it should be
+  backgroundPref.subscribe(() => keepAlive?.refresh());
   const saveBackup = options.saveBackup ?? saveBackupFile;
   const call = <T>(method: CallMethod, ...args: unknown[]) => backend.call<T>(method, ...args);
 
   const platform: AndroidPlatform = {
+    devices: {
+      state: () => call<DevicesState>('devices.state'),
+      start: () => call<DevicesState>('devices.start'),
+      add: (info, fingerprint) => call<DeviceView>('devices.add', info, fingerprint),
+      remove: async key => { await call('devices.remove', key); },
+      rename: async name => { await call('devices.rename', name); },
+      send: async (key, line) => (await call('devices.send', key, line)) === true,
+      onState: fn => backend.onP2p(e => { if (e.name === 'devicesState') fn(e.args[0] as DevicesState); }),
+      onLine: fn => backend.onP2p(e => { if (e.name === 'devicesLine') fn(String(e.args[0]), String(e.args[1])); })
+    },
     platformInfo: () => call<{ os: string; osVersion: string }>('platformInfo'),
     localAddresses: () => call<string[]>('localAddresses'),
     youtubeSearch: q => call<YoutubeResult[]>('youtubeSearch', q),
@@ -261,14 +422,58 @@ export function createAndroidApi(bridgeFor: () => Promise<Bridge> = capacitorBri
         const backup = await call<P12Backup>('identities.exportP12', id, password);
         return saveBackup(backup.name, backup.bytes);
       },
+      exportShare: id => call<string>('identities.exportShare', id),
+      importShare: text => call<IdentitySummary>('identities.importShare', text),
       setDefault: async id => { await call('identities.setDefault', id); },
       rename: async (id, name) => { await call('identities.rename', id, name); },
       remove: async id => { await call('identities.remove', id); },
-      finishSetup: async () => { await call('identities.finishSetup'); }
+      finishSetup: async () => { await call('identities.finishSetup'); },
+      // Receiving friends and pictures from the desktop app. The phone only joins (the desktop opens the meeting point) and imports.
+      pairOpen: () => Promise.reject(new Error('A phone can only receive this, not show it.')),
+      pairJoin: async code => { await call('identities.pairJoin', code); },
+      pairSend: async line => { await call('identities.pairSend', line); },
+      pairClose: async () => { await call('identities.pairClose'); },
+      onPairLine: fn => backend.onP2p(e => { if (e.name === 'pair') fn((e.args[0] as string | null) ?? null); }),
+      // For a sync between the person's own devices: the same text as on the computer, fetched in pieces
+      exportBundle: async (id, withCards, withRemoved) => {
+        let text = '';
+        for (;;) {
+          const r = await call<{ size: number; piece: string }>('identities.bundleOut', id, withCards, text.length, PIECE, !!withRemoved);
+          text += r.piece;
+          if (text.length >= r.size) return text;
+        }
+      },
+      // The text goes over in pieces, like a picture: it holds the friends' pictures
+      importBundle: async (id, bundle) => {
+        for (let at = 0; at < bundle.length || at === 0; at += PIECE) await call('identities.bundleIn', at, bundle.slice(at, at + PIECE));
+        return await call<BundleResult>('identities.importBundle', id);
+      }
     }
   };
 
-  return { backend, platform, openTransport: (host: string, port: number, identityId?: string) => new AndroidTransport(backend, host, port, identityId) };
+  // Torrent Together: the desktop app's `torrent` calls, answered by the Node backend (mobile/nodejs/src/torrent.ts)
+  const pickTorrent = options.pickTorrent ?? pickTorrentFile;
+  const torrent: PhoneTorrentApi = {
+    inspect: input => call<TorrentInfo>('torrent.inspect', input),
+    openFile: async () => {
+      const bytes = await pickTorrent();
+      return bytes ? call<TorrentInfo>('torrent.inspectFile', toB64(bytes)) : null;
+    },
+    play: meta => call<TorrentPlay>('torrent.play', meta),
+    stats: (infoHash, fileIdx) => call<TorrentStats>('torrent.stats', infoHash, fileIdx),
+    stop: async infoHash => { await call('torrent.stop', infoHash); },
+    subtitles: (infoHash, fileIdx, query) => call<SubtitleOption[]>('torrent.subtitles', infoHash, fileIdx, query ?? null),
+    subtitleFile: (url, lang) => call<Cue[]>('torrent.subtitleFile', url, lang),
+    subtitleUrl: (url, lang) => call<string>('torrent.subtitleUrl', url, lang),
+    findEpisodes: (filename, count) => call<FoundEpisodes>('torrent.findEpisodes', filename, count),
+    searchTitles: query => call<TitleResult[]>('torrent.searchTitles', query),
+    searchTorrents: (t, season, episode) => call<FoundTorrent[]>('torrent.searchTorrents', { source: t.source, id: t.id, type: t.type }, season, episode)
+  };
+
+  // Friends and calls: the desktop app's `p2p` calls, answered by the Node backend (mobile/nodejs/src/p2p.ts)
+  const p2p = createP2pApi(backend);
+
+  return { backend, platform, torrent, p2p, openTransport: (host: string, port: number, identityId?: string) => new AndroidTransport(backend, host, port, identityId) };
 }
 
 // Only inside the Capacitor Android app; everywhere else (desktop, a browser) these answer null and nothing is loaded
@@ -288,6 +493,16 @@ export function androidPlatform(): AndroidPlatform | null {
 // Loudspeaker or earpiece / headset while connected (nothing off Android). A headset in use is never overridden.
 export async function setAndroidSpeakerphone(on: boolean): Promise<void> {
   if (isAndroid()) await (await capacitorConnectionService()).setSpeakerphone({ on });
+}
+
+// native.ts: `torrentApi` on Android (Torrent Together; nothing talks to the backend until a torrent is used)
+export function androidTorrent(): PhoneTorrentApi | null {
+  return isAndroid() ? api().torrent : null;
+}
+
+// native.ts: `p2pApi` on Android (Friends and calls; nothing talks to the backend until the page asks)
+export function androidP2p(): P2pApi | null {
+  return isAndroid() ? api().p2p : null;
 }
 
 // native.ts: openTransport() on Android

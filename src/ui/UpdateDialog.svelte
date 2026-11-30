@@ -3,21 +3,60 @@
   import Modal from './Modal.svelte';
   import { desktop } from '../lib/native.ts';
   import { formatBytes } from '../lib/html.ts';
+  import { isAndroid } from '../lib/platform.ts';
+  import { checkAndroidUpdate, installAndroidUpdate, androidAutoUpdate, type AndroidUpdate } from '../lib/android-update.ts';
 
   // The start-up update question, in the app's own windows and buttons (so it follows Settings > Appearance).
   // electron/updater.ts sends the update it found; Yes downloads it with a progress bar, No closes this.
-  type Info = { current: string; latest: string; kind: 'appimage' | 'windows' | 'manual' };
+  // `preview`: opened from Settings > Developer to test how this looks; Yes then only plays a fake download
+  type Info = { current: string; latest: string; kind: 'appimage' | 'windows' | 'manual' | 'apk'; size?: number; preview?: boolean; fail?: boolean };
   let info = $state<Info | null>(null);
+  let found: AndroidUpdate | null = null;
   let step = $state<'ask' | 'busy' | 'done' | 'error'>('ask');
   let done = $state(0);
   let total = $state(0);
   let error = $state('');
+  // Same setting as Settings > System > Auto update; on by default, flipped here it saves right away.
+  let autoUpdate = $state(true);
+
+  async function setAutoUpdate() {
+    if (!desktop) { androidAutoUpdate.set(autoUpdate); return; }
+    try { await desktop.system.setAutoUpdate(autoUpdate); }
+    catch { autoUpdate = !autoUpdate; }
+  }
 
   onMount(() => {
-    const offAvailable = desktop?.update.onAvailable(i => { info = i; step = 'ask'; done = 0; total = i.size ?? 0; error = ''; });
-    const offProgress = desktop?.update.onProgress((d, t) => { done = d; total = t; });
-    return () => { offAvailable?.(); offProgress?.(); };
+    const offAvailable = desktop?.update.onAvailable(i => show(i));
+    const offProgress = desktop?.update.onProgress((d, t) => { if (!info?.preview) { done = d; total = t; } });
+    // Settings > Developer shows this popup on request, with made-up details
+    const onPreview = (e: Event) => show({ ...(e as CustomEvent<Info>).detail, preview: true });
+    window.addEventListener('libertad:update-preview', onPreview);
+    // Android: the start-up check, when Auto update is on (the desktop one comes from the main process)
+    let startup: ReturnType<typeof setTimeout> | undefined;
+    if (isAndroid() && androidAutoUpdate.get()) {
+      startup = setTimeout(() => { checkAndroidUpdate().then(u => { if (u.available) { found = u; show({ current: u.current, latest: u.latest, kind: 'apk', size: u.size }); } }).catch(() => {}); }, 4000);
+    }
+    return () => {
+      clearTimeout(startup); offAvailable?.(); offProgress?.(); window.removeEventListener('libertad:update-preview', onPreview); };
   });
+
+  function show(i: Info) {
+    info = i; step = 'ask'; done = 0; total = i.size ?? 0; error = '';
+    if (desktop) desktop.system.get().then(s => { autoUpdate = s.autoUpdate; }).catch(() => {});
+    else autoUpdate = androidAutoUpdate.get();
+  }
+
+  // A made-up download, so the progress bar and the last step can be seen without fetching anything
+  async function fakeDownload() {
+    step = 'busy'; done = 0; total = info?.size || 48 * 1024 * 1024;
+    for (let p = 0; p <= 100; p += 5) {
+      done = Math.round(total * p / 100);
+      await new Promise(r => setTimeout(r, 90));
+      // Settings > Developer: a download that breaks halfway
+      if (info?.fail && p >= 40) { error = 'Test failure: the download was interrupted (nothing was changed).'; step = 'error'; return; }
+    }
+    step = 'done';
+  }
 
   const percent = $derived(total ? Math.min(100, Math.round(done / total * 100)) : 0);
 
@@ -25,10 +64,14 @@
 
   async function yes() {
     if (!info) return;
+    if (info.preview) { await fakeDownload(); return; }
     const kind = info.kind;
     step = 'busy'; done = 0; error = '';
     try {
-      await desktop!.update.install();
+      if (kind === 'apk') {
+        if (!found) throw new Error('no update to install');
+        await installAndroidUpdate(found, (d, t) => { done = d; total = t; });
+      } else await desktop!.update.install();
       if (kind === 'manual') info = null;
       else step = 'done';
     } catch (e) {
@@ -39,13 +82,14 @@
 </script>
 
 {#if info}
-  <Modal title={step === 'error' ? 'Update failed' : 'Update available'} onclose={close} width={420}>
+  <Modal title={(step === 'error' ? 'Update failed' : 'Update available') + (info.preview ? ' (test)' : '')} onclose={close} width={420}>
     {#if step === 'error'}
       <p class="msg">{error}</p>
     {:else}
       <p class="msg">Libertad {info.latest} is available (you have {info.current}).</p>
       {#if step === 'ask'}
         <p class="detail">{info.kind === 'manual' ? 'Open the download page?' : 'Download and update now?'}</p>
+        <label class="check"><input type="checkbox" bind:checked={autoUpdate} onchange={setAutoUpdate} /> Auto update</label>
       {:else}
         <div class="bar" class:unknown={step === 'busy' && !total} role="progressbar" aria-label="Download progress"
           aria-valuemin="0" aria-valuemax="100" aria-valuenow={step === 'done' ? 100 : total ? percent : undefined}>
@@ -53,7 +97,7 @@
         </div>
         <p class="detail">
           {#if step === 'done'}
-            {info.kind === 'windows' ? 'The installer is open; follow it to finish.' : 'Updated. Restarting...'}
+            {info.preview ? 'Test only: nothing was downloaded or installed.' : info.kind === 'windows' || info.kind === 'apk' ? 'The installer is open; follow it to finish.' : 'Updated. Restarting...'}
           {:else if total}
             Downloading... {percent}% ({formatBytes(done)} of {formatBytes(total)})
           {:else}
@@ -71,6 +115,8 @@
         <button class="btn" onclick={close}>Close</button>
       {:else if step === 'busy'}
         <button class="btn primary" disabled>Downloading...</button>
+      {:else if step === 'done' && info.preview}
+        <button class="btn primary" onclick={close}>Close</button>
       {/if}
     {/snippet}
   </Modal>
@@ -78,6 +124,7 @@
 
 <style>
   .msg { margin: 0 0 6px; }
+  .check { display: flex; align-items: center; gap: 8px; margin-top: 14px; font-size: 13px; cursor: pointer; }
   .detail { margin: 10px 0 0; color: var(--text-dim); font-size: 13px; }
   /* The track and the fill follow the roundness setting and the accent color */
   .bar { height: 8px; margin-top: 14px; background: var(--bg-3); border-radius: var(--r-pill, 0px); overflow: hidden; }

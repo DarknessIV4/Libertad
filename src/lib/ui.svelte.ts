@@ -31,7 +31,9 @@ class Ui {
   wizard = $state<'setup' | 'add' | null>(null);
   // Quick audio popover from right-clicking mute (input) or deafen (output)
   quickAudio = $state<{ kind: 'input' | 'output'; x: number; y: number } | null>(null);
-  settingsTab = $state<'voice' | 'sounds' | 'appearance' | 'accessibility' | 'files' | 'system' | 'identities'>('voice');
+  // Sound of the screen share, from right-clicking (or holding, on a phone) the screen button while sharing
+  shareSound = $state<{ x: number; y: number } | null>(null);
+  settingsTab = $state<'voice' | 'sounds' | 'appearance' | 'accessibility' | 'files' | 'system' | 'developer' | 'devices' | 'identities'>('voice');
   publicServers = $state(false);
   serverInfo = $state(false);
   // Image shown large (clicked in the chat or in a description)

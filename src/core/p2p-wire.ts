@@ -210,6 +210,9 @@ export type ProfileItem =
   | { kind: 'file'; hash: string; mime: string; size: number; scope?: ProfileScope };
 export interface ProfileManifest { text: string; slots: Partial<Record<ProfileSlot, ProfileItem>> }
 
+// What adding a friend bundle (from another device) did: friends added, pictures saved, and each picture that could not be used, with the reason
+export interface BundleResult { added: number; pictures: number; skipped: string[] }
+
 export const MAX_PROFILE_TEXT = 40000;
 // The most a friend's picture can be at all; what is fetched is decided by the limit in Settings (largest 1000 Mbit = 125 MB)
 export const MAX_PROFILE_FILE = 128 * 1024 * 1024;

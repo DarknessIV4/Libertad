@@ -7,6 +7,9 @@ public class MainActivity extends BridgeActivity {
     @Override
     public void onCreate(Bundle savedInstanceState) {
         registerPlugin(LibertadServicePlugin.class);
+        registerPlugin(LibertadUpdatePlugin.class);
+        registerPlugin(LibertadPlayerPlugin.class);
+        registerPlugin(LibertadVlcPlugin.class);
         registerPlugin(LibertadYoutubePlugin.class);
         registerPlugin(LibertadPipPlugin.class);
         registerPlugin(LibertadCapturePlugin.class);

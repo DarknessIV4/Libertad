@@ -427,6 +427,7 @@ export class Session {
     });
     client.on('ping', rtt => { if (live()) this.rtt = rtt; });
     client.on('udp', bump);
+    client.on('version', bump);
 
     client.on('user', (user, changed, actor, isNew) => {
       if (!live()) return;
@@ -1057,7 +1058,7 @@ export class Session {
     const user = client?.users.get(userSession);
     const mine = p2p.state.self?.key;
     if (!client || !user || this.status !== 'connected') return 'Not connected to this server.';
-    if (!p2p.supported) return 'Friends need the desktop app.';
+    if (!p2p.supported) return 'Friends are not available here.';
     if (!user.hash) return 'This person has no certificate, so a request cannot be tied to them.';
     if (!mine) return 'Your friend code is not ready yet.';
     if (client.config.allowHtml === false) return 'This server does not pass on the hidden part of a message, so a request cannot go through it.';

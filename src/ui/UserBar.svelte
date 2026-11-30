@@ -9,6 +9,7 @@
   import { voice } from '../lib/audio/voice.svelte.ts';
   import { share } from '../lib/share.svelte.ts';
   import { watchTogether } from '../lib/watch-together.svelte.ts';
+  import { soundMenu } from '../lib/sound-menu.ts';
 
   // You and your buttons, under the channel list and on the start screen.
   // inline: you and the buttons side by side in one row (the start screen, which is wide)
@@ -71,7 +72,7 @@
       <Icon name={deafened ? 'headphones-off' : 'headphones'} size={18} />
     </button>
     <button use:tip class="icon-btn" class:live={screenOn} disabled={!screenOn && !canShare}
-      title={screenOn ? 'Stop sharing your screen' : 'Share your screen or a window'} aria-label={screenOn ? 'Stop sharing your screen' : 'Share your screen or a window'} onclick={() => toggle('screen')}>
+      title={screenOn ? 'Stop sharing your screen (right-click or hold for sound)' : 'Share your screen or a window'} aria-label={screenOn ? 'Stop sharing your screen' : 'Share your screen or a window'} onclick={() => toggle('screen')} oncontextmenu={e => soundMenu(e, screenOn)}>
       <Icon name="screen" size={18} />
     </button>
     {#if screenOn}<CrossRoomToggle />{/if}

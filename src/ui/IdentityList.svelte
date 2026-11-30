@@ -3,8 +3,10 @@
   import { identities } from '../lib/identities.svelte.ts';
   import { store } from '../lib/settings.svelte.ts';
   import { ui } from '../lib/ui.svelte.ts';
+  import IdentityQr from './IdentityQr.svelte';
 
   let message = $state('');
+  let qr = $state<IdentitySummary | null>(null);
 
   const usedBy = (id: string) => store.servers.filter(s => s.identityId === id).map(s => s.label);
 
@@ -56,6 +58,7 @@
         {#if !i.isDefault}<button class="link" onclick={() => act(() => native!.identities.setDefault(i.id))}>Make default</button>{/if}
         <button class="link" onclick={() => (ui.cert = { title: `Certificate: ${i.name}`, chain: [i.cert] })}>View certificate</button>
         <button class="link" onclick={() => exportId(i)}>Back up</button>
+        <button class="link" onclick={() => (qr = i)}>QR Code</button>
         <button class="link" onclick={() => rename(i)}>Rename</button>
         <button class="link danger" onclick={() => remove(i)}>Delete</button>
       </div>
@@ -66,6 +69,7 @@
 </ul>
 <button class="btn" onclick={() => (ui.wizard = 'add')}>Add identity</button>
 {#if message}<p class="help msg">{message}</p>{/if}
+{#if qr}<IdentityQr identity={qr} onclose={() => (qr = null)} />{/if}
 
 <style>
   .ids { list-style: none; margin: 8px 0; padding: 0; display: flex; flex-direction: column; gap: 6px; }

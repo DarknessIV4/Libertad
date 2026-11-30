@@ -9,6 +9,7 @@ interface Speaker {
   playing: boolean;
   gain: number;
   peak: number;
+  fade: number;       // samples played since it started, for the fade-in
 }
 
 class PlaybackProcessor extends AudioWorkletProcessor {
@@ -18,6 +19,8 @@ class PlaybackProcessor extends AudioWorkletProcessor {
   private maxQueue = Math.round(sampleRate * 0.4);
   private gains = new Map<number, number>();
   private sinceReport = 0;
+  // Playing starts (and resumes after running dry) from silence, not with a step: that step is heard as a tick
+  private fadeIn = Math.round(sampleRate * 0.005);
 
   constructor() {
     super();
@@ -38,7 +41,7 @@ class PlaybackProcessor extends AudioWorkletProcessor {
   private push(session: number, pcm: Float32Array) {
     let s = this.speakers.get(session);
     if (!s) {
-      s = { chunks: [], offset: 0, queued: 0, playing: false, gain: this.gains.get(session) ?? 1, peak: 0 };
+      s = { chunks: [], offset: 0, queued: 0, playing: false, gain: this.gains.get(session) ?? 1, peak: 0, fade: 0 };
       this.speakers.set(session, s);
     }
     s.chunks.push(pcm);
@@ -49,7 +52,7 @@ class PlaybackProcessor extends AudioWorkletProcessor {
       s.queued -= c.length - s.offset;
       s.offset = 0;
     }
-    if (!s.playing && s.queued >= this.jitter) s.playing = true;
+    if (!s.playing && s.queued >= this.jitter) { s.playing = true; s.fade = 0; }
   }
 
   process(_inputs: Float32Array[][], outputs: Float32Array[][]): boolean {
@@ -64,7 +67,7 @@ class PlaybackProcessor extends AudioWorkletProcessor {
         const c = s.chunks[0];
         const take = Math.min(n - i, c.length - s.offset);
         for (let k = 0; k < take; k++) {
-          const v = c[s.offset + k] * s.gain;
+          const v = c[s.offset + k] * s.gain * (s.fade < this.fadeIn ? s.fade++ / this.fadeIn : 1);
           mix[i + k] += v;
           const a = v < 0 ? -v : v;
           if (a > s.peak) s.peak = a;

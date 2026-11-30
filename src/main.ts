@@ -1,4 +1,6 @@
 import './lib/migrate-old-name.ts';
+// First, so every WebRTC connection and listener made later is counted by Settings > Developer
+import './lib/dev-stats.ts';
 import { mount } from 'svelte';
 // Inter, bundled: the font files are served by the app itself
 import '@fontsource-variable/inter/wght.css';

@@ -84,3 +84,66 @@ test('the search box: ids, titles, and an episode typed or taken from the file',
   assert.deepEqual(readQuery('Some Movie 2010', movie).rel, { title: 'Some Movie', year: 2010 });
   assert.equal(readQuery('Some Movie', movie).rel.episode, undefined);
 });
+
+// nodejs-mobile (the phone's backend) has no ICU: TextDecoder knows only utf-8 and utf-16le, and `fatal: true` throws.
+// Online subtitles failed on the phone because decodeSubtitle needed both.
+test('decoding works on a runtime without ICU (the phone)', async () => {
+  const Real = globalThis.TextDecoder;
+  class NoIcuDecoder {
+    private inner: InstanceType<typeof Real>;
+    constructor(label = 'utf-8', opts?: { fatal?: boolean }) {
+      if (label !== 'utf-8' && label !== 'utf-16le') throw new TypeError(`ERR_ENCODING_NOT_SUPPORTED: ${label}`);
+      if (opts?.fatal) throw new Error('ERR_NO_ICU: "fatal" option');
+      this.inner = new Real(label);
+    }
+    decode(b?: Uint8Array) { return this.inner.decode(b); }
+  }
+  (globalThis as any).TextDecoder = NoIcuDecoder;
+  try {
+    // UTF-8 without a BOM: the usual case, and the one that failed first
+    assert.equal(decodeSubtitle(new TextEncoder().encode('1\n00:00:01,000 --> 00:00:02,000\nمرحبا é 😀\n'), 'ara'), '1\n00:00:01,000 --> 00:00:02,000\nمرحبا é 😀\n');
+    assert.equal(decodeSubtitle(new TextEncoder().encode('plain ascii')), 'plain ascii');
+    // Old Arabic, Russian, French, Greek, Turkish code pages
+    assert.equal(decodeSubtitle(Uint8Array.from([0xe3, 0xd1, 0xcd, 0xc8, 0xc7]), 'ara'), 'مرحبا');
+    assert.equal(decodeSubtitle(Uint8Array.from([0xcf, 0xf0, 0xe8]), 'rus'), 'При');
+    assert.equal(decodeSubtitle(Uint8Array.from([0xe9, 0x41]), 'fre'), 'éA');
+    assert.equal(decodeSubtitle(Uint8Array.from([0xc1, 0xe2]), 'gre'), 'Αβ');
+    assert.equal(decodeSubtitle(Uint8Array.from([0xfe, 0xf0]), 'tur'), 'şğ');
+    // Marks, and UTF-16 either way round
+    assert.equal(decodeSubtitle(Uint8Array.from([0xef, 0xbb, 0xbf, 0x68, 0x69])), 'hi');
+    assert.equal(decodeSubtitle(Uint8Array.from([0xff, 0xfe, 0x68, 0x00, 0x69, 0x00])), 'hi');
+    assert.equal(decodeSubtitle(Uint8Array.from([0xfe, 0xff, 0x00, 0x68, 0x00, 0x69])), 'hi');
+    // A language with a two-byte code page still loads (letters outside ASCII are wrong, the lines and times are right)
+    const sjis = Uint8Array.from([0x31, 0x0a, 0x30, 0x30, 0x3a, 0x30, 0x30, 0x3a, 0x30, 0x31, 0x2c, 0x30, 0x30, 0x30, 0x20, 0x2d, 0x2d, 0x3e, 0x20, 0x30, 0x30, 0x3a, 0x30, 0x30, 0x3a, 0x30, 0x32, 0x2c, 0x30, 0x30, 0x30, 0x0a, 0x82, 0xa0]);
+    assert.equal(parseSubtitles(decodeSubtitle(sjis, 'jpn')).length, 1);
+    // A big old-code-page file (the stack must hold)
+    const big = new Uint8Array(3 * 1024 * 1024).fill(0xe3);
+    assert.equal(decodeSubtitle(big, 'ara').length, big.length);
+  } finally {
+    globalThis.TextDecoder = Real;
+  }
+});
+
+test('isUtf8 tells UTF-8 from old code pages', async () => {
+  const { isUtf8 } = await import('../src/core/subtitles.ts');
+  assert.equal(isUtf8(new TextEncoder().encode('héllo مرحبا 😀 日本')), true);
+  assert.equal(isUtf8(Uint8Array.from([0xe3, 0xd1, 0xcd])), false);
+  assert.equal(isUtf8(Uint8Array.from([0xe9])), false, 'a lone Latin-1 byte');
+  assert.equal(isUtf8(Uint8Array.from([0xe2, 0x82])), false, 'cut off in a character');
+  assert.equal(isUtf8(Uint8Array.from([0xc0, 0x80])), false, 'overlong');
+  assert.equal(isUtf8(Uint8Array.from([0xed, 0xa0, 0x80])), false, 'a surrogate');
+  assert.equal(isUtf8(new Uint8Array(0)), true);
+});
+
+test('the code page tables agree with the native decoder', () => {
+  for (const [label, lang] of [['windows-1256', 'ara'], ['windows-1251', 'rus'], ['windows-1253', 'gre'], ['windows-1254', 'tur'], ['windows-1250', 'pol'], ['windows-1255', 'heb'], ['windows-1252', 'fre']] as const) {
+    const all = Uint8Array.from({ length: 128 }, (_, i) => 0x80 + i);
+    // Same bytes through the table (a decoder that fails) and through the native one
+    const Real = globalThis.TextDecoder;
+    const native = new Real(label).decode(all);
+    (globalThis as any).TextDecoder = class { constructor(l = 'utf-8') { if (l !== 'utf-8') throw new Error('no ICU'); } decode(b: Uint8Array) { return new Real('utf-8').decode(b); } };
+    let table: string;
+    try { table = decodeSubtitle(all, lang); } finally { globalThis.TextDecoder = Real; }
+    assert.equal(table, native, label);
+  }
+});

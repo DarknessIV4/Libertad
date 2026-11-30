@@ -13,7 +13,7 @@ import { SIGNAL_CHANNEL, MAX_SIGNAL, type SignalChannel } from '../core/p2p-wire
 import { Session } from './session.svelte.ts';
 import { share } from './share.svelte.ts';
 import { watchTogether } from './watch-together.svelte.ts';
-import { desktop } from './native.ts';
+import { p2pApi } from './native.ts';
 
 // The two people of a call, as the sharing code knows them (Mumble session numbers)
 const ME = 1;
@@ -53,7 +53,7 @@ class CallClient extends MumbleClient {
     // Anything else a server session talks about (picture previews, files) is not part of a call
     const channel: SignalChannel | 0 = dataId === SHARE_DATA_ID ? SIGNAL_CHANNEL.share : dataId === WATCH_DATA_ID ? SIGNAL_CHANNEL.watch : 0;
     if (!channel || data.length > MAX_SIGNAL) return;
-    void desktop?.p2p.sendSignal(channel, data).catch(() => {});
+    void p2pApi?.sendSignal(channel, data).catch(() => {});
   }
 }
 
@@ -70,7 +70,7 @@ class CallMedia {
 
   // The call became active
   open(key: string, name: string): void {
-    if (!desktop || this.session) return;
+    if (!p2pApi || this.session) return;
     const client = new CallClient();
     client.setPeer(name, key);
     const s = new Session();
@@ -80,7 +80,7 @@ class CallMedia {
     this.key = key;
     this.session = s;
     watchTogether.callSession = s;
-    this.off = desktop.p2p.onSignal((from, channel, packet) => this.receive(from, channel, packet));
+    this.off = p2pApi.onSignal((from, channel, packet) => this.receive(from, channel, packet));
     // As on a server: ask who is sharing and who hosts a watch together (the other side answers if it is)
     share.entered(s);
     watchTogether.entered(s);

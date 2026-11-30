@@ -2,9 +2,10 @@
   import { onDestroy } from 'svelte';
   import Modal from './Modal.svelte';
   import Icon from './Icon.svelte';
+  import { isAndroid } from '../lib/platform.ts';
   import { share, cameraConstraints, shareSettings, SHARE_BITRATES, SHARE_HEIGHTS, SHARE_FPS, SHARE_MODES, type ShareMode, type ShareKind } from '../lib/share.svelte.ts';
   import { watchTogether, type WatchMode } from '../lib/watch-together.svelte.ts';
-  import { desktop, torrentError, type ScreenSource } from '../lib/native.ts';
+  import { desktop, torrentApi, torrentError, type ScreenSource } from '../lib/native.ts';
   import type { TitleResult, FoundTorrent } from '../core/search.ts';
   import type { YoutubeResult } from '../core/youtube-search.ts';
   import { parseEpisode, episodesFrom, isVideoName, MAX_LINKS, MAX_QUEUE, type TorrentInfo, type TorrentMeta } from '../core/torrent-meta.ts';
@@ -21,8 +22,7 @@
   import { ui } from '../lib/ui.svelte.ts';
   import { sessions } from '../lib/session.svelte.ts';
   import { native } from '../lib/native.ts';
-  import { systemAudioTrack } from '../lib/audio/system-feed.ts';
-  import { callMedia } from '../lib/call-media.svelte.ts';
+  import { captureSound } from '../lib/share-sound.ts';
 
   // Everything is chosen here, with a preview, before anything is sent: what to show, which
   // sound goes with it and the quality. In a browser, and on Wayland, the system's own dialog
@@ -37,16 +37,6 @@
   type DialogKind = ShareKind | 'watch';
   // Each kind has its own menu (the buttons next to the microphone open them); there are no tabs
   let kind = $state<DialogKind>(share.dialogKind === 'screen' && !canScreen ? 'camera' : share.dialogKind);
-  // In a friend call the one share button opens this with two tabs, Screen share and Camera
-  const inCall = target === callMedia.session;
-  function pickKind(next: 'screen' | 'camera') {
-    if (kind === next || busy) return;
-    dropPreview();
-    error = '';
-    selected = '';
-    kind = next;
-    if (next === 'camera') void showCamera();
-  }
   let cameras = $state<MediaDeviceInfo[]>([]);
   let camera = $state('');
   // The system (Windows privacy setting, macOS permission) blocks the camera: offer to open its settings
@@ -108,7 +98,7 @@
   // Episodes that are not inside this torrent can be looked up online, when the file name says which episode it is
   const canSearchOnline = (slot: TorrentSlot) => {
     const f = slot.info?.files.find(y => y.index === slot.file);
-    return !!f && !!desktop?.torrent.findEpisodes && episodesOf(slot).length <= 1 && parseEpisode(f.name) !== null;
+    return !!f && !!torrentApi?.findEpisodes && episodesOf(slot).length <= 1 && parseEpisode(f.name) !== null;
   };
   const maxOnline = (slot: TorrentSlot) => Math.max(1, MAX_QUEUE - (queuedTotal - queuedBy(slot)));
   function setOnlineCount(slot: TorrentSlot, n: number) {
@@ -116,7 +106,7 @@
     resetOnline(slot);
   }
   async function searchOnline(slot: TorrentSlot) {
-    const api = desktop?.torrent;
+    const api = torrentApi;
     const f = slot.info?.files.find(y => y.index === slot.file);
     if (!api || !f || slot.searching || slot.count < 2) return;
     slot.searching = true;
@@ -139,7 +129,7 @@
 
   // Search: a title is looked up (films, series, anime), then the torrents of every Torrentio provider for it. Picking one
   // fills a link, which is looked up like a pasted one.
-  const canSearch = !!desktop?.torrent?.searchTitles;
+  const canSearch = !!torrentApi?.searchTitles;
   let sQuery = $state('');
   let sTitles = $state<TitleResult[] | null>(null);
   let sTitle = $state<TitleResult | null>(null);
@@ -180,7 +170,7 @@
   });
 
   async function searchTitles() {
-    const api = desktop?.torrent;
+    const api = torrentApi;
     const q = sQuery.trim();
     if (!api || !q || sBusy) return;
     const run = ++sRun;
@@ -195,7 +185,7 @@
     }
   }
   async function findTorrents() {
-    const api = desktop?.torrent;
+    const api = torrentApi;
     if (!api || !sTitle || sBusy) return;
     const run = ++sRun;
     sBusy = true; sError = ''; sFound = null; sProvider = '';
@@ -239,7 +229,7 @@
 
   // Looks up every link that has not been looked up yet
   async function lookUpTorrents() {
-    const api = desktop?.torrent;
+    const api = torrentApi;
     if (!api || torrentBusy) return;
     const todo = slots.map((slot, i) => ({ slot, i })).filter(x => x.slot.input.trim() && !x.slot.info);
     if (!todo.length) return;
@@ -256,7 +246,7 @@
 
   // A .torrent file from this computer goes into the first empty link (a new one when all are filled)
   async function lookUpTorrentFile() {
-    const api = desktop?.torrent;
+    const api = torrentApi;
     if (!api || torrentBusy) return;
     torrentBusy = true;
     error = '';
@@ -285,7 +275,7 @@
   function releaseTorrent(info: TorrentInfo | null, keep: TorrentSlot | null) {
     if (!info || handedOver) return;
     if (slots.some(x => x !== keep && x.info?.infoHash === info.infoHash)) return;
-    void desktop?.torrent.stop(info.infoHash).catch(() => {});
+    void torrentApi?.stop(info.infoHash).catch(() => {});
   }
   function editLink(slot: TorrentSlot) {
     releaseTorrent(slot.info, slot);
@@ -299,7 +289,7 @@
   }
   onDestroy(() => {
     if (handedOver) return;
-    for (const hash of new Set(slots.flatMap(x => (x.info ? [x.info.infoHash] : [])))) void desktop?.torrent.stop(hash).catch(() => {});
+    for (const hash of new Set(slots.flatMap(x => (x.info ? [x.info.infoHash] : [])))) void torrentApi?.stop(hash).catch(() => {});
   });
 
   // Check if watch together is ready to start
@@ -343,7 +333,9 @@
     const ask = (video: MediaTrackConstraints | boolean) => { pick?.(); return navigator.mediaDevices.getDisplayMedia({ video, audio: sound }); };
     let stream: MediaStream;
     try {
-      stream = await ask({ frameRate: { ideal: fps() } });
+      // The Android capture encodes natively at the size it is asked for (there is no system picker to take it from)
+      const h = shareSettings().height;
+      stream = await ask(isAndroid() ? { frameRate: { ideal: fps() }, width: { ideal: Math.round(h * 16 / 9) }, height: { ideal: h } } : { frameRate: { ideal: fps() } });
     } catch (e) {
       if (['NotAllowedError', 'AbortError', 'SecurityError'].includes((e as Error).name)) throw e;
       stream = await ask(true);
@@ -465,22 +457,6 @@
     }
   }
 
-  // The virtual microphone shows up as a recording device a moment after it is created
-  async function virtualMic(): Promise<MediaStreamTrack> {
-    const find = async () => (await navigator.mediaDevices.enumerateDevices()).find(d => d.kind === 'audioinput' && d.label.includes(info.micLabel));
-    let device = await find();
-    for (let i = 0; i < 20 && !device; i++) {
-      await new Promise(r => setTimeout(r, 150));
-      device = await find();
-    }
-    if (!device) throw new Error('The audio capture device did not appear.');
-    const s = await navigator.mediaDevices.getUserMedia({
-      audio: { deviceId: { exact: device.deviceId }, echoCancellation: false, autoGainControl: false, noiseSuppression: false, channelCount: 2 }
-    });
-    return s.getAudioTracks()[0];
-  }
-
-
   // YouTube search: the person types a title instead of a link; choosing a result fills the link and shows its preview
   // The desktop app searches in its main process, the Android app in its Node backend
   const youtubeFind = desktop?.youtube?.search ?? native?.youtubeSearch?.bind(native);
@@ -600,24 +576,13 @@
     try {
       // A camera comes without extra sound: your voice already goes through the voice chat
       if (kind === 'camera') { /* nothing to add */ }
-      else if (audio && info.audio === 'pipewire') {
-        usesVirtualMic = true;
-        await desktop!.shareAudioStart(audio === 'all' ? { kind: 'all' } : { kind: 'app', name: audio.slice(4) });
-        preview.addTrack(await virtualMic());
-      } else if (audio && info.audio === 'system') {
-        // Everything but this app, captured by the desktop app and turned into a track here
-        usesVirtualMic = true;
-        preview.addTrack(await systemAudioTrack(desktop!.onSharePcm, () => desktop!.shareAudioStart({ kind: 'all' }), () => { desktop!.shareAudioStop(); }));
-      } else if (audio && info.audio === 'loopback') {
-        // System sound comes with a capture request; only its audio track is kept
-        desktop!.pickScreenSource(selected);
-        const extra = await navigator.mediaDevices.getDisplayMedia({ video: true, audio: true });
-        extra.getVideoTracks().forEach(t => t.stop());
-        const track = extra.getAudioTracks()[0];
-        if (track) preview.addTrack(track);
+      else if (desktop && audio && info.audio !== 'none' && info.audio !== 'browser') {
+        // The same capture the screen button's menu uses to switch the sound on while sharing
+        const got = await captureSound({ audio: info.audio, micLabel: info.micLabel }, audio, selected);
+        usesVirtualMic = got.usesVirtualMic;
+        preview.addTrack(got.track);
       }
     } catch (e) {
-      if (usesVirtualMic) desktop!.shareAudioStop();
       error = `Could not capture the sound: ${(e as Error).message}`;
       busy = false;
       return;
@@ -626,7 +591,7 @@
     // Only a file streamed from here is a picture like a share, so only that one makes way for it
     if (watchTogether.isHostWithParty && watchTogether.mode === 2) await watchTogether.end();
     handedOver = true;
-    share.go(target, preview, usesVirtualMic, kind);
+    share.go(target, preview, usesVirtualMic, kind, { soundChoice: audio, sourceId: selected });
     onclose();
   }
 
@@ -718,7 +683,7 @@
   onDestroy(() => { if (!handedOver) dropPreview(); });
 </script>
 
-<Modal title={inCall && kind !== 'watch' ? 'Share your screen or camera' : kind === 'camera' ? 'Share your camera' : kind === 'watch' ? 'Watch together' : 'Share your screen'} {onclose} width={760}>
+<Modal title={kind === 'camera' ? 'Share your camera' : kind === 'watch' ? 'Watch together' : 'Share your screen'} {onclose} width={760}>
   <p class="help">Libertad users in your channel can watch (and, with Cross-Room Watching on, other rooms too). Nothing is sent until you press Start sharing.</p>
 
   <div class="kinds">
@@ -727,13 +692,6 @@
       Enable Cross-Room Watching
     </label>
   </div>
-
-  {#if inCall && kind !== 'watch'}
-    <div class="watch-modes" role="tablist" aria-label="What to share">
-      {#if canScreen}<button role="tab" aria-selected={kind === 'screen'} class:active={kind === 'screen'} onclick={() => pickKind('screen')}>Screen share</button>{/if}
-      <button role="tab" aria-selected={kind === 'camera'} class:active={kind === 'camera'} onclick={() => pickKind('camera')}>Camera</button>
-    </div>
-  {/if}
 
   {#if !canScreen && kind === 'screen'}<p class="help">This browser cannot capture the screen (no browser on Android or iOS can). Watching other people's screens works.</p>{/if}
   {#if kind === 'camera'}
@@ -746,7 +704,7 @@
     <div class="watch-modes" role="tablist" aria-label="Watch together mode">
       <button role="tab" aria-selected={watchMode === 1} class:active={watchMode === 1} onclick={() => { watchMode = 1; error = ''; }}>YouTube together</button>
       <button role="tab" aria-selected={watchMode === 2} class:active={watchMode === 2} onclick={() => { watchMode = 2; error = ''; }}>Stream from host</button>
-      {#if desktop?.torrent}
+      {#if torrentApi}
         <button role="tab" aria-selected={watchMode === 3} class:active={watchMode === 3} onclick={() => { watchMode = 3; error = ''; }}>Torrent together</button>
       {/if}
     </div>

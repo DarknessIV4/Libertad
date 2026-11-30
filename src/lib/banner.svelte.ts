@@ -18,6 +18,9 @@ const scopeOf = (v: unknown): CardScope | undefined => (v === 'under' || v === '
 // Kept on this device and put into your description on each server you connect to
 class OwnBanner {
   value = $state.raw<OwnBannerValue | null>(null);
+  // When it was last changed (ms), kept with it: a sync between your devices lets the newer one win. 0: never changed (or from an older version).
+  // A value of null with a time means it was removed on purpose, which a sync passes on too.
+  updatedAt = $state(0);
   readonly loaded: Promise<void>;
   private slot: Slot;
 
@@ -32,7 +35,8 @@ class OwnBanner {
 
   private async restore(): Promise<void> {
     const k = this.keys;
-    const saved = load<{ kind: string; color: string; mime: string; scope?: string }>(k.meta, { kind: 'none', color: '', mime: '' });
+    const saved = load<{ kind: string; color: string; mime: string; scope?: string; at?: number }>(k.meta, { kind: 'none', color: '', mime: '' });
+    this.updatedAt = Math.max(this.updatedAt, Number(saved.at) > 0 ? Number(saved.at) : 0);
     if (this.value) return;
     const scope = this.slot === 'profile' ? scopeOf(saved.scope) : undefined;
     const file = (blob: Blob, mime: string) => ({ kind: 'file' as const, blob, mime, url: URL.createObjectURL(new Blob([blob], { type: mime })), ...(scope && { scope }) });
@@ -62,10 +66,12 @@ class OwnBanner {
     return v;
   }
 
-  async set(b: OwnBannerInput | null): Promise<void> {
+  // at: when the change was made (a sync from another device brings its own time, so both end up with the same)
+  async set(b: OwnBannerInput | null, at: number = Date.now()): Promise<void> {
     const k = this.keys;
+    this.updatedAt = at;
     if (this.slot === 'avatar') await deleteBlob('avatar').catch(() => {});
-    save(k.meta, { kind: b?.kind ?? 'none', color: b?.kind === 'color' ? b.color : '', mime: b?.kind === 'file' ? b.mime : '', scope: b ? b.scope ?? '' : '' });
+    save(k.meta, { kind: b?.kind ?? 'none', color: b?.kind === 'color' ? b.color : '', mime: b?.kind === 'file' ? b.mime : '', scope: b ? b.scope ?? '' : '', at });
     if (b?.kind === 'image') await putData(k.image, b.src);
     else await deleteBlob(k.image).catch(() => {});
     if (b?.kind === 'file') await putBlob(k.file, b.blob);

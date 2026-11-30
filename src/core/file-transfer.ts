@@ -280,6 +280,13 @@ export class Sender {
     return this.wants.get(file)?.size ?? 0;
   }
 
+  // Who is waiting for pieces of a file, and how many pieces each of them still wants
+  waiting(file: string): Map<number, number> {
+    const out = new Map<number, number>();
+    for (const [r, set] of this.wants.get(file) ?? []) out.set(r, set.size);
+    return out;
+  }
+
   // The next piece, who it goes to, and who has everything they asked for once it is sent
   next(): { file: string; piece: number; to: number[]; finished: number[] } | null {
     const turn = this.turns.shift();

@@ -7,6 +7,14 @@ export interface NoiseSettings {
   rnnoiseStrength: number;  // 0..100 %, how much of the cleaned signal is mixed in
   speexLevel: number;       // dB of noise reduction, -60..-5
   dfLevel: number;          // dB of noise reduction, 6..100
+  // Voice enhancement after DeepFilterNet3 (noise-deepfilter.ts): an EQ and compressor chain, and the automatic leveller
+  enhance: boolean;
+  enhLowCut: number;        // Hz, rumble below this goes
+  enhMud: number;           // dB taken out around 300 Hz
+  enhClarity: number;       // dB added around 3.5 kHz
+  enhComp: number;          // 0..100 %, how firmly the voice is levelled by the compressor
+  enhTarget: number;        // dBFS, the level the leveller aims for
+  enhBoost: number;         // dB, the most the leveller may raise a quiet voice
 }
 
 export interface NoiseNode {

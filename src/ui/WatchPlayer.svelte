@@ -9,7 +9,8 @@
   import Icon from './Icon.svelte';
   import { files } from '../lib/files.svelte.ts';
   import { IDLE_MS } from '../lib/yt-controls.ts';
-  import { desktop } from '../lib/native.ts';
+  import { desktop, torrentApi } from '../lib/native.ts';
+  import TorrentExternal from './TorrentExternal.svelte';
   import { TorrentPlay } from '../lib/torrent-play.svelte.ts';
   import { langLabel } from '../core/subtitles.ts';
   import type { EmbeddedTrack } from '../core/mkv.ts';
@@ -199,6 +200,25 @@
       localDuration = 0;
     };
   });
+  // Tell the others whether this computer's download can play yet. After the effect above, so a new link
+  // (which stops the old download) is reported as loading, not as the old one's ready
+  // Ready means it can be played now, however much is still downloading; the percentage is the download
+  const tPct = $derived(Math.floor((tp.stats?.progress ?? 0) * 100));
+  $effect(() => {
+    const ok = tp.status === 'ready' && !!torrentKey;
+    const pct = tPct;
+    untrack(() => watchTogether.setTorrentReady(ok, pct));
+  });
+  // The others in the party and how their download is going, shown only until the video starts
+  // The party lives in the session it belongs to: the server's, or the stand-in session of a friend call (where the other
+  // person is not a user of the server we look at)
+  const others = $derived(watchTogether.mode === 3
+    ? watchTogether.participants.filter(id => id !== watchTogether.cur().self?.session).flatMap(id => {
+        const u = watchTogether.cur().user(id);
+        const st = watchTogether.peerReady[id];
+        return u && st ? [{ id, name: store.displayName(u), ready: st.ready, pct: st.pct }] : [];
+      })
+    : []);
   const speed = (n: number) => n >= 1048576 ? `${(n / 1048576).toFixed(1)} MB/s` : `${Math.round(n / 1024)} kB/s`;
 
   // A viewer's player shows a live picture, so it has no seek bar of its own. These controls
@@ -499,8 +519,11 @@
       <YouTubePlayer />
     {:else if watchTogether.mode === 3}
       <!-- Torrent together: a player of one's own, fed by the torrent this computer downloads -->
-      {#if !desktop?.torrent}
-        <div class="loading"><p>Torrent Together needs the Libertad desktop app. The others can watch; this browser can not download torrents.</p></div>
+      {#if !torrentApi}
+        <div class="loading"><p>Torrent Together needs the Libertad desktop or Android app. The others can watch; this browser can not download torrents.</p></div>
+      {:else if !desktop?.torrent}
+        <!-- Android: the Node backend downloads, and the video opens in the phone's own player (like Stremio) -->
+        <TorrentExternal />
       {:else}
         <video bind:this={tVideo} class="local-video" crossorigin="anonymous" playsinline preload="auto"
           onclick={() => { if (tp.status === 'ready' && !menuJustClosed() && !touchOnlyRevealed()) toggle(); }}></video>
@@ -527,6 +550,13 @@
             <span class="chip" aria-live="off">{speed(tp.stats.down)} · {tp.stats.peers} {tp.stats.peers === 1 ? 'peer' : 'peers'} · {Math.floor(tp.stats.progress * 100)}%{tp.converting ? ' · converted' : ''}</span>
           {/if}
           {#if !playingNow && pos < 1000}
+            {#if others.length}
+              <ul class="readiness" aria-live="polite" aria-label="Who is ready">
+                {#each others as o (o.id)}
+                  <li><span class="rn">{o.name}</span><span class="rs" class:ready={o.ready}>{o.ready ? 'Ready' : 'Loading'}{#if o.pct !== undefined} · {o.pct}%{/if}</span></li>
+                {/each}
+              </ul>
+            {/if}
             <p class="hint">{watchTogether.isHost ? 'Press play when everybody has joined' : 'Waiting for the host to press play'}</p>
           {/if}
           {#if tp.shown}
@@ -763,6 +793,15 @@
     position: absolute; left: 0; right: 0; bottom: 64px; text-align: center; margin: 0; z-index: 4;
     color: #fff; font-size: 13px; text-shadow: 0 1px 3px #000; pointer-events: none;
   }
+  .readiness {
+    position: absolute; left: 0; right: 0; bottom: 92px; z-index: 4; margin: 0; padding: 0; list-style: none;
+    display: flex; flex-direction: column; align-items: center; gap: 2px; max-height: 40%; overflow: hidden;
+    color: #fff; font-size: 12px; text-shadow: 0 1px 3px #000; pointer-events: none;
+  }
+  .readiness li { display: flex; gap: 8px; max-width: 80%; }
+  .rn { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .rs { color: rgba(255, 255, 255, 0.7); }
+  .rs.ready { color: #6fe39a; }
   .ctl.on { color: var(--accent); }
   .next-big {
     position: absolute; top: 50%; left: 50%; transform: translate(-50%, -50%); z-index: 3;

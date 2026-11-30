@@ -33,9 +33,18 @@ export interface Transfer {
   error: string;
   url: string;     // once ready
   sending: number; // people we are sending it to
+  peers: Uploading[]; // the same people, with how it is going for each
 }
 
-const BLANK: Transfer = { state: 'idle', got: 0, rate: 0, sources: 0, error: '', url: '', sending: 0 };
+// One person downloading a file from this computer
+export interface Uploading {
+  session: number;
+  name: string;
+  rate: number; // bytes per second, over the last few seconds
+  pct: number;  // 0 to 100: how much of what they asked this computer for has been sent
+}
+
+const BLANK: Transfer = { state: 'idle', got: 0, rate: 0, sources: 0, error: '', url: '', sending: 0, peers: [] };
 
 // What this computer keeps of files it sent and received; the oldest go first
 const KEEP_BYTES = 100 * 1024 ** 3;
@@ -131,7 +140,15 @@ interface Runtime {
   level: number;
   levelAt: number;
   timer: ReturnType<typeof setTimeout> | undefined;
+  // What has gone out to each person, per file, for the hover list on the card
+  ups: Map<string, Map<number, Upload>>;
+  upTimer: ReturnType<typeof setInterval> | undefined;
+  upShown: Map<string, number>;
 }
+
+interface Upload { pieces: number; bytes: number; samples: { at: number; bytes: number }[] }
+// The speed shown is the average over this long, so it does not jump with every piece
+const RATE_WINDOW = 5000;
 
 // Only types the app can show are kept as such; anything else (HTML, SVG) stays inert data
 // even if someone opens it, because object URLs carry the app's own origin
@@ -160,6 +177,7 @@ class Files {
 
   // Plugin data needs a 1.4 server; older ones would not pass the requests on
   supported(s: Session): boolean {
+    void s.tick; // reactive: the server version can arrive after login
     return !!s.client && s.client.serverVersionNum >= 0x010400;
   }
 
@@ -646,6 +664,7 @@ class Files {
     if (!rt) {
       rt = {
         assembler: new FileAssembler(), sender: new Sender(), wantSeq: new Map(), pumping: false, queue: [], level: 0, levelAt: Date.now(), timer: undefined,
+        ups: new Map(), upTimer: undefined, upShown: new Map(),
         p2p: new FileP2P({
           config: p2pConfig,
           signal: (to, type, file, sdp) => this.signal(s, [to], type === 'offer' ? FILE.offer : FILE.answer, { i: file, sdp }),
@@ -709,7 +728,8 @@ class Files {
         if (rt.wantSeq.get(key) !== seq || this.runtimes.get(s) !== rt) return;
         if (!pieces.length) rt.wantSeq.delete(key);
         rt.sender.want(id, from, pieces);
-        this.set(id, { sending: rt.sender.receivers(id) });
+        if (pieces.length) this.upload(rt, id, from);
+        this.refreshUploads(s, rt, id);
         this.pump(s, rt);
         break;
       }
@@ -792,8 +812,19 @@ class Files {
           if (!rt.p2p.sendDone(r, file)) this.signal(s, [r], FILE.done, { i: file });
         }
       },
-      gone: (rs, file) => { this.signal(s, rs, FILE.gone, { i: file }); this.set(file, { sending: 0 }); },
-      sent: file => this.set(file, { sending: rt.sender.receivers(file) })
+      gone: (rs, file) => { this.signal(s, rs, FILE.gone, { i: file }); this.refreshUploads(s, rt, file); },
+      sent: (file, k, to) => {
+        const meta = this.local.get(file)?.meta;
+        const bytes = meta ? pieceSize(meta, k) : 0;
+        for (const r of to) {
+          const u = this.upload(rt, file, r);
+          u.pieces++;
+          u.bytes += bytes;
+          const last = u.samples[u.samples.length - 1];
+          if (!last || Date.now() - last.at >= 250) u.samples.push({ at: Date.now(), bytes: u.bytes });
+        }
+        this.refreshUploads(s, rt, file, true);
+      }
     }).finally(() => {
       rt.pumping = false;
       // Asked again while the last piece went out
@@ -843,17 +874,64 @@ class Files {
     if (rt) {
       rt.sender.drop(session);
       rt.p2p.drop(session);
-      for (const id of Object.keys(this.transfers)) if (this.transfers[id].sending) this.set(id, { sending: rt.sender.receivers(id) });
+      for (const id of Object.keys(this.transfers)) if (this.transfers[id].sending) this.refreshUploads(s, rt, id);
     }
     for (const d of [...this.downloads.values()]) if (d.s === s) this.dropSource(d, session);
   }
 
   closed(s: Session): void {
     const rt = this.runtimes.get(s);
-    if (rt) { clearTimeout(rt.timer); rt.p2p.close(); }
+    if (rt) { clearTimeout(rt.timer); clearInterval(rt.upTimer); rt.p2p.close(); }
     this.runtimes.delete(s);
     for (const d of [...this.downloads.values()]) if (d.s === s) this.fail(d, 'Disconnected');
-    for (const id of Object.keys(this.transfers)) if (this.transfers[id].sending) this.set(id, { sending: 0 });
+    for (const id of Object.keys(this.transfers)) if (this.transfers[id].sending) this.set(id, { sending: 0, peers: [] });
+  }
+
+  // ─── Who is downloading from here ───────────────────────────────────────────
+
+  private upload(rt: Runtime, file: string, to: number): Upload {
+    let byPerson = rt.ups.get(file);
+    if (!byPerson) rt.ups.set(file, byPerson = new Map());
+    let u = byPerson.get(to);
+    if (!u) byPerson.set(to, u = { pieces: 0, bytes: 0, samples: [{ at: Date.now(), bytes: 0 }] });
+    return u;
+  }
+
+  // Updates the people shown as downloading a file from here. While anyone is, a timer keeps the speeds
+  // moving, also when nothing is going out at the moment. quiet: pieces go out many times a second, so
+  // the list is only redrawn now and then, unless the number of people changed
+  private refreshUploads(s: Session, rt: Runtime, file: string, quiet = false): void {
+    const waiting = rt.sender.waiting(file);
+    const now = Date.now();
+    if (quiet && waiting.size === this.transfers[file]?.sending && now - (rt.upShown.get(file) ?? 0) < 500) return;
+    rt.upShown.set(file, now);
+    const mine = rt.ups.get(file);
+    // Those who have everything, or left, are no longer listed
+    for (const r of [...mine?.keys() ?? []]) if (!waiting.has(r)) mine!.delete(r);
+    if (mine && !mine.size) rt.ups.delete(file);
+    const peers: Uploading[] = [];
+    for (const [r, left] of waiting) {
+      const u = this.upload(rt, file, r);
+      while (u.samples.length > 1 && now - u.samples[1].at > RATE_WINDOW) u.samples.shift();
+      const from = u.samples[0];
+      const rate = now - from.at >= 1000 ? (u.bytes - from.bytes) / ((now - from.at) / 1000) : 0;
+      const total = u.pieces + left;
+      peers.push({
+        session: r,
+        name: s.client?.users.get(r)?.name || 'Someone',
+        rate: Math.max(0, rate),
+        pct: total ? Math.min(100, Math.floor(u.pieces / total * 100)) : 0
+      });
+    }
+    this.set(file, { sending: waiting.size, peers });
+    if (!waiting.size) rt.upShown.delete(file);
+    if (rt.ups.size && !rt.upTimer) {
+      rt.upTimer = setInterval(() => {
+        if (this.runtimes.get(s) !== rt) return clearInterval(rt.upTimer);
+        for (const id of [...rt.ups.keys()]) this.refreshUploads(s, rt, id);
+        if (!rt.ups.size) { clearInterval(rt.upTimer); rt.upTimer = undefined; }
+      }, 1000);
+    }
   }
 }
 

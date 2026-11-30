@@ -48,18 +48,35 @@ const unhex = (s: string) => Uint8Array.from(Buffer.from(s, 'hex'));
 // Message text: no control characters but line breaks and tabs
 // eslint-disable-next-line no-control-regex
 const cleanChat = (v: unknown): string => typeof v === 'string' ? v.replace(/[\u0000-\u0008\u000b-\u001f\u007f]/g, '').trim().slice(0, MAX_CHAT) : '';
-const cleanName = (v: unknown): string => typeof v === 'string' ? v.replace(/[\u0000-\u001f\u007f]/g, '').trim().slice(0, MAX_NAME) : '';
+export const cleanName = (v: unknown): string => typeof v === 'string' ? v.replace(/[\u0000-\u001f\u007f]/g, '').trim().slice(0, MAX_NAME) : '';
 
 // ─── Saved friends ────────────────────────────────────────────────────────────
 
 export interface Saved {
   // answer: the secret of a request I accepted, shown to them over the friend network until they answer
-  friends: { key: string; name: string; status: 'friend' | 'pending'; hash?: string; answer?: string }[];
+  // at: when it became a friend here (a sync of the person's devices compares it with a removal)
+  friends: { key: string; name: string; status: 'friend' | 'pending'; hash?: string; answer?: string; at?: number }[];
   requests: { key: string; name: string; hash?: string; nonce?: string }[];
   blocked: string[];
+  // Friends removed on purpose, and when: a sync passes the removal on to the person's other devices (electron/pair-core.ts)
+  removed: { key: string; at: number }[];
   acceptRequests: boolean;
   // Requests I sent through a server: the person's certificate hash, and the secret that only they received
   sent: { hash: string; nonce: string; at: number }[];
+}
+
+const MAX_REMOVED = 500;
+export function clearRemoved(d: Saved, key: string): void { d.removed = d.removed.filter(r => r.key !== key); }
+
+// Takes a friend out of the list with everything that was kept about them in it: the friend entry itself, an open request, and the friend code
+// (the hash and secret of requests sent to them). The removal is noted with its time. Their pictures and profile are the ProfileStore's.
+export function purgeFriend(d: Saved, key: string, at = Date.now()): void {
+  const hashes = d.friends.filter(f => f.key === key).map(f => f.hash).concat(d.requests.filter(r => r.key === key).map(r => r.hash)).filter((h): h is string => !!h);
+  d.friends = d.friends.filter(f => f.key !== key);
+  d.requests = d.requests.filter(r => r.key !== key);
+  d.sent = d.sent.filter(s => !hashes.includes(s.hash));
+  const old = d.removed.find(r => r.key === key);
+  d.removed = [...d.removed.filter(r => r.key !== key), { key, at: Math.max(at, old?.at ?? 0) }].slice(-MAX_REMOVED);
 }
 
 export type ServerResult = 'none' | 'changed' | 'friend';
@@ -96,7 +113,8 @@ export function applyRequest(d: Saved, self: string, key: string, name: string, 
     // We asked each other: nothing left to accept
     d.sent = d.sent.filter(s => s.hash !== h);
     d.requests = d.requests.filter(r => r.key !== key);
-    d.friends.push({ key, name: label, status: 'friend', hash: h });
+    d.friends.push({ key, name: label, status: 'friend', hash: h, at: Date.now() });
+    clearRemoved(d, key);
     return 'friend';
   }
   if (!d.acceptRequests) return 'none';
@@ -111,7 +129,8 @@ export function applyRequest(d: Saved, self: string, key: string, name: string, 
 function befriend(d: Saved, key: string, name: string, hash: string): ServerResult {
   const friend = d.friends.find(f => f.key === key);
   if (friend) { friend.hash = hash; friend.status = 'friend'; if (!friend.name) friend.name = cleanName(name); return 'changed'; }
-  d.friends.push({ key, name: cleanName(name), status: 'friend', hash });
+  d.friends.push({ key, name: cleanName(name), status: 'friend', hash, at: Date.now() });
+  clearRemoved(d, key);
   return 'friend';
 }
 
@@ -136,7 +155,7 @@ export const sentHashes = (d: Saved): string[] => d.sent.map(s => s.hash);
 export const friendHashes = (d: Saved): string[] => d.friends.map(f => f.hash).filter((h): h is string => !!h);
 
 export class FriendStore {
-  data: Saved = { friends: [], requests: [], blocked: [], acceptRequests: true, sent: [] };
+  data: Saved = { friends: [], requests: [], blocked: [], removed: [], acceptRequests: true, sent: [] };
   private file: string;
   constructor(file: string) { this.file = file; }
 
@@ -144,9 +163,10 @@ export class FriendStore {
     try {
       const d = JSON.parse(await fs.readFile(this.file, 'utf8')) as Partial<Saved>;
       this.data = {
-        friends: Array.isArray(d.friends) ? d.friends.filter(f => /^[0-9a-f]{64}$/.test(f?.key)).map(f => ({ key: f.key, name: cleanName(f.name), status: f.status === 'pending' ? 'pending' as const : 'friend' as const, ...(cleanHash(f.hash) && { hash: cleanHash(f.hash) }), ...(cleanNonce(f.answer) && { answer: cleanNonce(f.answer) }) })) : [],
+        friends: Array.isArray(d.friends) ? d.friends.filter(f => /^[0-9a-f]{64}$/.test(f?.key)).map(f => ({ key: f.key, name: cleanName(f.name), status: f.status === 'pending' ? 'pending' as const : 'friend' as const, ...(cleanHash(f.hash) && { hash: cleanHash(f.hash) }), ...(cleanNonce(f.answer) && { answer: cleanNonce(f.answer) }), ...(Number(f.at) > 0 && { at: Number(f.at) }) })) : [],
         requests: Array.isArray(d.requests) ? d.requests.filter(r => /^[0-9a-f]{64}$/.test(r?.key)).map(r => ({ key: r.key, name: cleanName(r.name), ...(cleanHash(r.hash) && { hash: cleanHash(r.hash) }), ...(cleanNonce(r.nonce) && { nonce: cleanNonce(r.nonce) }) })) : [],
         blocked: Array.isArray(d.blocked) ? d.blocked.filter(k => /^[0-9a-f]{64}$/.test(k)) : [],
+        removed: Array.isArray(d.removed) ? d.removed.filter(r => /^[0-9a-f]{64}$/.test(r?.key) && Number(r.at) > 0).map(r => ({ key: r.key, at: Number(r.at) })).slice(-MAX_REMOVED) : [],
         acceptRequests: d.acceptRequests !== false,
         sent: []
       };
@@ -788,7 +808,8 @@ export class P2p {
       const asked = this.data.requests.find(r => r.key === key);
       this.data.requests = this.data.requests.filter(r => r.key !== key);
       this.data.blocked = this.data.blocked.filter(k => k !== key);
-      this.data.friends.push({ key, name: label || asked?.name || '', status: asked ? 'friend' : 'pending' });
+      this.data.friends.push({ key, name: label || asked?.name || '', status: asked ? 'friend' : 'pending', at: Date.now() });
+      clearRemoved(this.data, key);
     }
     await this.o.store.save();
     this.push();
@@ -832,15 +853,23 @@ export class P2p {
     this.push();
   }
 
-  async removeFriend(key: string): Promise<void> {
+  // Ends everything with that friend: a call, the connection, trying to reach them again
+  dropConnection(key: string): void {
     if (this.call?.key === key) this.hangUp();
-    this.data.friends = this.data.friends.filter(f => f.key !== key);
     const r = this.retries.get(key);
     if (r) clearTimeout(r.timer);
     this.retries.delete(key);
+    this.profileWork.delete(key);
     const c = this.peers.get(key);
     this.peers.delete(key);
     c?.socket.destroy();
+  }
+
+  // Removing a friend removes everything kept about them: the entry, a request, their friend code, and their whole profile folder (pictures, cards, text).
+  // at: when it was removed (a removal that came from another of the person's devices keeps its time)
+  async removeFriend(key: string, at = Date.now()): Promise<void> {
+    this.dropConnection(key);
+    purgeFriend(this.data, key, at);
     await this.o.store.save();
     await this.o.profiles?.remove(key);
     this.push();

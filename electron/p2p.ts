@@ -3,6 +3,7 @@ import { app, BrowserWindow, ipcMain } from 'electron';
 import path from 'node:path';
 import type { IdentityStore } from './identity-store.ts';
 import { P2p, FriendStore, ProfileStore, keySeed, noteSent, applyRequest, applyAnswer, friendHashes, sentHashes, type Dht, type Saved, type ServerResult } from './p2p-core.ts';
+import { createPairing, exportBundleText, importBundleText } from './pair-core.ts';
 import { emptyP2pState, parseFriendCode, type P2pState, type FriendProfileData } from '../src/core/p2p-wire.ts';
 
 interface DhtModule {
@@ -54,6 +55,31 @@ export function registerP2p(identities: () => IdentityStore, onCallChange?: () =
   const broadcast = (channel: string, ...args: unknown[]) => {
     for (const w of BrowserWindow.getAllWindows()) if (!w.isDestroyed()) w.webContents.send(channel, ...args);
   };
+
+  // Handing an identity's friends and pictures to another device (see pair-core.ts): the meeting point for the WebRTC setup, and the bundle
+  const pairing = createPairing({ load, emit: line => broadcast('identities:pairLine', line) });
+  const known = async (id: unknown) => {
+    const sid = String(id ?? '');
+    if (!(await identities().list()).identities.some(i => i.id === sid)) throw new Error('Identity not found.');
+    return identities().get(sid);
+  };
+  ipcMain.handle('identities:pairOpen', () => pairing.open());
+  ipcMain.handle('identities:pairJoin', (_e, code: unknown) => pairing.join(String(code ?? '')));
+  ipcMain.handle('identities:pairSend', (_e, line: unknown) => { pairing.send(String(line ?? '')); });
+  ipcMain.handle('identities:pairClose', () => pairing.close());
+  ipcMain.handle('identities:exportBundle', async (_e, id: unknown, withCards: unknown, withRemoved: unknown) => {
+    const i = await known(id);
+    return exportBundleText(await book(i.id), profilesOf(i.id), !!withCards, !!withRemoved);
+  });
+  ipcMain.handle('identities:importBundle', async (_e, id: unknown, text: unknown) => {
+    const i = await known(id);
+    const DHT = await load();
+    const self = Buffer.from(DHT.keyPair(keySeed(i.keyPem)).publicKey).toString('hex');
+    const r = await importBundleText(await book(i.id), profilesOf(i.id), String(text ?? ''), self);
+    // Friends the other device had removed: their connections end too, and the list on screen follows
+    for (const k of r.removedKeys) node?.dropConnection(k);
+    return r;
+  });
 
   async function shutdown(): Promise<void> {
     const n = node, d = dht;
@@ -117,6 +143,14 @@ export function registerP2p(identities: () => IdentityStore, onCallChange?: () =
     return result;
   }
 
+  // Settings > Developer: is the DHT up, and can other computers reach this one directly (hole punching)
+  ipcMain.handle('p2p:dhtInfo', () => {
+    const d = dht as unknown as { bootstrapped?: boolean; host?: string | null; port?: number; firewalled?: boolean; randomized?: boolean } | null;
+    if (!d) return { running: false, bootstrapped: false, host: '', port: 0, firewalled: true, randomized: false, online: 0, friends: 0 };
+    const s = node?.snapshot();
+    return { running: true, bootstrapped: !!d.bootstrapped, host: d.host ?? '', port: d.port ?? 0, firewalled: d.firewalled !== false, randomized: !!d.randomized,
+      online: s?.friends.filter(f => f.online).length ?? 0, friends: s?.friends.length ?? 0 };
+  });
   ipcMain.handle('p2p:state', async () => (node ? node.snapshot() : idle()));
   ipcMain.handle('p2p:start', async () => { const n = await ensure(); await n.start(); return n.snapshot(); });
   ipcMain.handle('p2p:stop', async () => { await shutdown(); return idle(); });
@@ -164,6 +198,6 @@ export function registerP2p(identities: () => IdentityStore, onCallChange?: () =
     node?.sendAudio(frame, !!isLast, opus);
   });
 
-  app.on('will-quit', () => { void shutdown(); });
+  app.on('will-quit', () => { void shutdown(); void pairing.close(); });
   return { inCall: () => callOn };
 }

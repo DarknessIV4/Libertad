@@ -911,7 +911,7 @@ const self = $derived(session.self);
 {#if voice.error && session.status === 'connected'}<div class="bar bad" role="alert"><span>Voice is not working: {voice.error}</span></div>{/if}
 {#if share.error}<div class="bar bad" role="alert"><span>{share.error}</span><button class="btn" onclick={() => (share.error = '')}>Dismiss</button></div>{/if}
 
-{#snippet viewerList(ids: number[])}
+{#snippet viewerList(ids: number[], status = false)}
   <span class="pop" role="list" use:floatPop>
     {#each ids as v (v)}
       {@const u = session.user(v)}
@@ -919,6 +919,10 @@ const self = $derived(session.self);
         <span class="vrow" role="listitem">
           <Avatar name={u.name} size={22} src={session.avatar(v)} />
           <span class="vname">{store.displayName(u)}{#if u.channelId !== self?.channelId}<em>{session.channel(u.channelId)?.name || 'Root'}</em>{/if}</span>
+          {#if status}
+            {@const st = watchTogether.peerReady[v]}
+            {#if st}<span class="vstat" class:ready={st.ready}>{st.ready ? 'Ready' : 'Loading'}{#if st.pct !== undefined} · {st.pct}%{/if}</span>{/if}
+          {/if}
         </span>
       {/if}
     {/each}
@@ -937,20 +941,20 @@ const self = $derived(session.self);
       {@const v = viewersOf(id)}
       <span class="viewers" role="status" tabindex="0" aria-label="{v.inside.length} watching in your room">
         <span class="status"><Icon name={kind} size={14} />{v.inside.length}</span>
-        {#if v.inside.length}{@render viewerList(v.inside)}{/if}
+        {#if v.inside.length}{@render viewerList(v.inside, isWT && watchTogether.mode === 3)}{/if}
       </span>
       {#if v.outside.length}
         <span class="vsep" aria-hidden="true"></span>
         <span class="viewers" role="status" tabindex="0" aria-label="{v.outside.length} watching from other rooms">
           <span class="status"><Icon name="globe" size={14} />{v.outside.length}</span>
-          {@render viewerList(v.outside)}
+          {@render viewerList(v.outside, isWT && watchTogether.mode === 3)}
         </span>
       {/if}
     {:else}
     {@const all = othersOf(id)}
     <span class="viewers" role="status" tabindex="0" aria-label="{all.length || n} watching{away ? `, from ${away}` : ''}">
       <span class="status"><Icon name={kind} size={14} />{all.length || n}{#if away} · {away}{/if}</span>
-      {#if all.length}{@render viewerList(all)}{/if}
+      {#if all.length}{@render viewerList(all, isWT && watchTogether.mode === 3)}{/if}
     </span>
     {/if}
     {#if open}
@@ -1251,6 +1255,8 @@ const self = $derived(session.self);
   .pop { display: none; position: fixed; z-index: 2147483647; flex-direction: column; gap: 6px; padding: 8px 10px; min-width: 140px; max-height: 260px; overflow-y: auto; background: var(--bg-1); border: 1px solid var(--line); border-radius: 8px; box-shadow: 0 6px 20px rgb(0 0 0 / 0.4); }
   .vrow { display: flex; align-items: center; gap: 8px; white-space: nowrap; color: var(--text); font-size: 13px; }
   .vname { display: flex; flex-direction: column; line-height: 1.15; }
+  .vstat { margin-left: auto; padding-left: 14px; font-size: 11px; color: var(--text-dim); }
+  .vstat.ready { color: var(--speaking); }
   .vname em { font-style: normal; font-size: 11px; color: var(--text-dim); }
   .status { display: inline-flex; align-items: center; gap: 6px; font-size: 12px; color: var(--speaking); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; min-width: 0; margin-right: 4px; }
 

@@ -65,6 +65,26 @@ contextBridge.exposeInMainWorld('libertadNative', {
     relaunch: () => ipcRenderer.invoke('system:relaunch'),
     quit: () => ipcRenderer.invoke('system:quit')
   },
+  // Settings > Developer
+  developer: {
+    report: () => ipcRenderer.invoke('developer:report'),
+    live: () => ipcRenderer.invoke('developer:live'),
+    saveLogs: () => ipcRenderer.invoke('developer:saveLogs'),
+    openLogFolder: () => ipcRenderer.invoke('developer:openLogFolder'),
+    openDataFolder: () => ipcRenderer.invoke('developer:openDataFolder'),
+    openDevTools: () => ipcRenderer.invoke('developer:devtools'),
+    reload: () => ipcRenderer.invoke('developer:reload'),
+    storage: () => ipcRenderer.invoke('developer:storage'),
+    environment: () => ipcRenderer.invoke('developer:environment'),
+    ffmpeg: () => ipcRenderer.invoke('developer:ffmpeg'),
+    activity: () => ipcRenderer.invoke('developer:activity'),
+    crashes: () => ipcRenderer.invoke('developer:crashes'),
+    logTail: (n: number) => ipcRenderer.invoke('developer:logTail', n),
+    setVerbose: (on: boolean) => ipcRenderer.invoke('developer:setVerbose', on),
+    saveText: (name: string, text: string) => ipcRenderer.invoke('developer:saveText', name, text),
+    test: (kind: string) => ipcRenderer.invoke('developer:test', kind),
+    dhtInfo: () => ipcRenderer.invoke('p2p:dhtInfo')
+  },
   update: {
     check: () => ipcRenderer.invoke('update:check'),
     install: () => ipcRenderer.invoke('update:install'),
@@ -166,6 +186,25 @@ contextBridge.exposeInMainWorld('libertadNative', {
     return () => { ipcRenderer.removeListener('share:pcm', listener); };
   },
   describeCerts: (ders: Uint8Array[]) => ipcRenderer.invoke('certs:describe', ders),
+  // Linked devices (Settings > Devices); see electron/devices-core.ts
+  devices: {
+    state: () => ipcRenderer.invoke('devices:state'),
+    start: () => ipcRenderer.invoke('devices:start'),
+    add: (info: unknown, fingerprint: string) => ipcRenderer.invoke('devices:add', info, fingerprint),
+    remove: (key: string) => ipcRenderer.invoke('devices:remove', key),
+    rename: (name: string) => ipcRenderer.invoke('devices:rename', name),
+    send: (key: string, line: string) => ipcRenderer.invoke('devices:send', key, line),
+    onState: (fn: (state: unknown) => void) => {
+      const l = (_e: unknown, s: unknown) => fn(s);
+      ipcRenderer.on('devices:state', l);
+      return () => { ipcRenderer.removeListener('devices:state', l); };
+    },
+    onLine: (fn: (key: string, line: string) => void) => {
+      const l = (_e: unknown, key: string, line: string) => fn(key, line);
+      ipcRenderer.on('devices:line', l);
+      return () => { ipcRenderer.removeListener('devices:line', l); };
+    }
+  },
   identities: {
     list: () => ipcRenderer.invoke('identities:list'),
     create: (name: string, email: string) => ipcRenderer.invoke('identities:create', name, email),
@@ -173,10 +212,24 @@ contextBridge.exposeInMainWorld('libertadNative', {
     findMumble: () => ipcRenderer.invoke('identities:findMumble'),
     importMumble: (name: string) => ipcRenderer.invoke('identities:importMumble', name),
     exportP12: (id: string, password: string) => ipcRenderer.invoke('identities:export', id, password),
+    exportShare: (id: string) => ipcRenderer.invoke('identities:exportShare', id),
+    importShare: (text: string) => ipcRenderer.invoke('identities:importShare', text),
     setDefault: (id: string) => ipcRenderer.invoke('identities:setDefault', id),
     rename: (id: string, name: string) => ipcRenderer.invoke('identities:rename', id, name),
     remove: (id: string) => ipcRenderer.invoke('identities:remove', id),
-    finishSetup: () => ipcRenderer.invoke('identities:finishSetup')
+    finishSetup: () => ipcRenderer.invoke('identities:finishSetup'),
+    // Handing friends and pictures to another device over WebRTC, set up through a meeting point on the DHT
+    pairOpen: () => ipcRenderer.invoke('identities:pairOpen'),
+    pairJoin: (code: string) => ipcRenderer.invoke('identities:pairJoin', code),
+    pairSend: (line: string) => ipcRenderer.invoke('identities:pairSend', line),
+    pairClose: () => ipcRenderer.invoke('identities:pairClose'),
+    onPairLine: (fn: (line: string | null) => void) => {
+      const l = (_e: unknown, line: string | null) => fn(line);
+      ipcRenderer.on('identities:pairLine', l);
+      return () => { ipcRenderer.removeListener('identities:pairLine', l); };
+    },
+    exportBundle: (id: string, withCards: boolean, withRemoved?: boolean) => ipcRenderer.invoke('identities:exportBundle', id, withCards, withRemoved),
+    importBundle: (id: string, bundle: string) => ipcRenderer.invoke('identities:importBundle', id, bundle)
   },
   // Friends and calls over HyperDHT (no Mumble server)
   p2p: {

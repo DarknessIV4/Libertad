@@ -10,7 +10,7 @@ async function project(activity: string, activityTag?: string) {
   const root = await mkdtemp(path.join(tmpdir(), 'libertad-apply-'));
   const main = path.join(root, 'android', 'app', 'src', 'main');
   await mkdir(path.join(main, 'java', 'dev', 'f0ck', 'Libertad'), { recursive: true });
-  await writeFile(path.join(root, 'android', 'app', 'build.gradle'), 'android {\n    namespace = "dev.f0ck.Libertad"\n}\n');
+  await writeFile(path.join(root, 'android', 'app', 'build.gradle'), 'android {\n    namespace = "dev.f0ck.Libertad"\n}\n\ndependencies {\n}\n');
   await writeFile(path.join(main, 'AndroidManifest.xml'), `<?xml version="1.0" encoding="utf-8"?>
 <manifest xmlns:android="http://schemas.android.com/apk/res/android">
     <application android:label="Libertad">
@@ -29,8 +29,13 @@ test('a fresh project gets the picture-in-picture plugin, its manifest entries a
   await apply(p.root);
   const manifest = await readFile(p.manifest, 'utf8');
   assert.match(manifest, /<activity android:supportsPictureInPicture="true"/);
+  // Torrent Together's external player: the app may look for video players, and the plugin is there and registered
+  assert.match(manifest, /<queries>[\s\S]*android:mimeType="video\/\*"[\s\S]*<\/queries>/);
+  assert.equal(manifest.match(/<queries>/g)?.length, 1);
+  assert.match(await readFile(path.join(path.dirname(p.activity), 'LibertadPlayerPlugin.java'), 'utf8'), /^package dev\.f0ck\.Libertad;/);
   const activity = await readFile(p.activity, 'utf8');
   assert.match(activity, /registerPlugin\(LibertadPipPlugin\.class\);/);
+  assert.match(activity, /registerPlugin\(LibertadPlayerPlugin\.class\);/);
   assert.match(activity, /LibertadPipPlugin\.userLeaveHint\(this\);/);
   assert.match(activity, /LibertadPipPlugin\.modeChanged\(isInPictureInPictureMode, newConfig\);/);
   assert.match(await readFile(path.join(path.dirname(p.activity), 'LibertadPipPlugin.java'), 'utf8'), /^package dev\.f0ck\.Libertad;/);
@@ -41,7 +46,7 @@ test('a fresh project gets the picture-in-picture plugin, its manifest entries a
   assert.deepEqual(again, []);
 });
 
-test('a project set up before (two plugins registered) gets the new one added', async () => {
+test('a project set up before (two plugins registered) gets the others added', async () => {
   const old = `package dev.f0ck.Libertad;
 
 import android.os.Bundle;
@@ -59,7 +64,10 @@ public class MainActivity extends BridgeActivity {
   const p = await project(old);
   const changes = await apply(p.root);
   const activity = await readFile(p.activity, 'utf8');
-  assert.equal((activity.match(/registerPlugin\(/g) ?? []).length, 3);
+  assert.equal((activity.match(/registerPlugin\(/g) ?? []).length, 6);
+  const gradle = await readFile(path.join(p.root, 'android', 'app', 'build.gradle'), 'utf8');
+  assert.match(gradle, /org\.videolan\.android:libvlc-all:/);
+  assert.equal((gradle.match(/libvlc-all/g) ?? []).length, 1);
   assert.match(activity, /public void onUserLeaveHint\(\)/);
   assert.ok(changes.some(c => c.includes('picture-in-picture')));
   assert.deepEqual(await apply(p.root), []);
@@ -92,4 +100,47 @@ public class MainActivity extends BridgeActivity {
 `;
   const p = await project(own);
   await assert.rejects(() => apply(p.root), /onUserLeaveHint/);
+});
+
+test('the small background service: boot receiver, its permissions, and the helper classes are added once', async () => {
+  const p = await project(BARE);
+  await apply(p.root);
+  const manifest = await readFile(p.manifest, 'utf8');
+  assert.match(manifest, /<receiver[\s\S]*android:name="\.LibertadBootReceiver"[\s\S]*android\.intent\.action\.BOOT_COMPLETED[\s\S]*<\/receiver>/);
+  assert.equal(manifest.match(/\.LibertadBootReceiver/g)?.length, 1);
+  for (const perm of ['RECEIVE_BOOT_COMPLETED', 'USE_FULL_SCREEN_INTENT', 'VIBRATE']) assert.match(manifest, new RegExp(`android\\.permission\\.${perm}`));
+  const dir = path.dirname(p.activity);
+  for (const name of ['LibertadBootReceiver', 'LibertadBackgroundPrefs', 'LibertadRingServer']) {
+    assert.match(await readFile(path.join(dir, `${name}.java`), 'utf8'), /^package dev\.f0ck\.Libertad;/);
+  }
+  assert.deepEqual(await apply(p.root), []);
+});
+
+test('the background service survives the app being swiped away: stopWithTask is off, the watchdog and its alarm permission are there, also on an older manifest', async () => {
+  const p = await project(BARE);
+  await apply(p.root);
+  let manifest = await readFile(p.manifest, 'utf8');
+  assert.match(manifest, /<service[^>]*LibertadForegroundService[^>]*android:stopWithTask="false"/);
+  assert.match(manifest, /android\.permission\.SCHEDULE_EXACT_ALARM/);
+  const dir = path.dirname(p.activity);
+  assert.match(await readFile(path.join(dir, 'LibertadWatchdog.java'), 'utf8'), /^package dev\.f0ck\.Libertad;/);
+  // A manifest an earlier run made, without the attribute: it is added, once
+  await writeFile(p.manifest, manifest.replace(' android:stopWithTask="false"', '').replace(/\s*android:stopWithTask="false"/, ''));
+  await apply(p.root);
+  manifest = await readFile(p.manifest, 'utf8');
+  assert.equal(manifest.match(/android:stopWithTask/g)?.length, 1);
+});
+
+test('capacitor-nodejs is patched so a new Activity joins the running Node; again and again is a no-op; an unknown file is refused', async () => {
+  const p = await project(BARE);
+  const dir = path.join(p.root, 'node_modules', 'capacitor-nodejs', 'android', 'src', 'main', 'java', 'net', 'hampoelz', 'capacitor', 'nodejs');
+  await mkdir(dir, { recursive: true });
+  await writeFile(path.join(dir, 'NodeProcess.java'), 'public class NodeProcess {}\n');
+  await writeFile(path.join(dir, 'CapacitorNodeJS.java'), 'public class CapacitorNodeJS {}\n');
+  await apply(p.root);
+  assert.match(await readFile(path.join(dir, 'NodeProcess.java'), 'utf8'), /LIBERTAD-PATCH[\s\S]*releaseClaim[\s\S]*claimStart/);
+  assert.match(await readFile(path.join(dir, 'CapacitorNodeJS.java'), 'utf8'), /LIBERTAD-PATCH[\s\S]*public static boolean startHeadless[\s\S]*NodeProcess\.claimStart\(\)/);
+  assert.deepEqual(await apply(p.root), []);
+  await writeFile(path.join(dir, 'NodeProcess.java'), '// something else\n');
+  await assert.rejects(() => apply(p.root), /not the file this patch is for/);
 });

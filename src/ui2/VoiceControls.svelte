@@ -4,6 +4,7 @@
   import { session, sessions } from '../lib/session.svelte.ts';
   import { ui } from '../lib/ui.svelte.ts';
   import { share } from '../lib/share.svelte.ts';
+  import { soundMenu } from '../lib/sound-menu.ts';
   import { watchTogether } from '../lib/watch-together.svelte.ts';
   import CrossRoomToggle from '../ui/CrossRoomToggle.svelte';
 
@@ -40,8 +41,8 @@
   </button>
   {#if large}
     <button use:tip class:live={screenOn} disabled={!screenOn && !canShare} aria-label={screenOn ? 'Stop sharing your screen' : 'Share your screen'}
-      title={screenOn ? 'Stop sharing your screen' : 'Share your screen or a window'}
-      onclick={() => (screenOn ? share.stop() : share.start(sessions.active, 'screen'))}>
+      title={screenOn ? 'Stop sharing your screen (hold or right-click for sound)' : 'Share your screen or a window'}
+      onclick={() => (screenOn ? share.stop() : share.start(sessions.active, 'screen'))} oncontextmenu={e => soundMenu(e, screenOn)}>
       <Icon name="screen" size={24} /><span>{screenOn ? 'Stop screen' : 'Screen'}</span>
     </button>
     {#if screenOn}<CrossRoomToggle large />{/if}

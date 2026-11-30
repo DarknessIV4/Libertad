@@ -52,6 +52,23 @@ body {
   font-feature-settings: "cv05", "cv08";
 }
 
+/* Android, the in-app video: the picture is a native view UNDER the page. While one plays, lib/native-hole.ts sets --hole-* and
+   this cuts that rectangle out of #app (and clears the background under it), so the picture shows through and the video's
+   controls, which are moved to <body> (ui/NativeControls.svelte), are drawn over it. */
+html.vlc-hole, html.vlc-hole body { background: transparent; }
+html.vlc-hole #app {
+  -webkit-mask-image: linear-gradient(#000 0 0), linear-gradient(#000 0 0);
+  mask-image: linear-gradient(#000 0 0), linear-gradient(#000 0 0);
+  -webkit-mask-size: 100% 100%, var(--hole-w) var(--hole-h);
+  mask-size: 100% 100%, var(--hole-w) var(--hole-h);
+  -webkit-mask-position: 0 0, var(--hole-x) var(--hole-y);
+  mask-position: 0 0, var(--hole-x) var(--hole-y);
+  -webkit-mask-repeat: no-repeat;
+  mask-repeat: no-repeat;
+  -webkit-mask-composite: xor;
+  mask-composite: exclude;
+}
+
 h1, h2, h3 { letter-spacing: -0.01em; }
 
 ::selection { background: color-mix(in srgb, var(--accent) 40%, transparent); }

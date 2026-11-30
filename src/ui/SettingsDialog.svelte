@@ -6,6 +6,8 @@
   import SoundSettings from './SoundSettings.svelte';
   import ShortcutSettings from './ShortcutSettings.svelte';
   import AndroidSystem from './AndroidSystem.svelte';
+  import DevicesSettings from './DevicesSettings.svelte';
+  import DeveloperSettings from './DeveloperSettings.svelte';
   import { isAndroid } from '../lib/platform.ts';
   import { store } from '../lib/settings.svelte.ts';
   import { native, desktop } from '../lib/native.ts';
@@ -16,13 +18,13 @@
   import { formatBytes } from '../lib/html.ts';
   import { SHARE_BITRATES } from '../lib/share.svelte.ts';
 
-  let { onclose, tab: initialTab = 'voice' }: { onclose: () => void; tab?: 'voice' | 'sounds' | 'appearance' | 'accessibility' | 'files' | 'system' | 'identities' } = $props();
+  let { onclose, tab: initialTab = 'voice' }: { onclose: () => void; tab?: 'voice' | 'sounds' | 'appearance' | 'accessibility' | 'files' | 'system' | 'developer' | 'devices' | 'identities' } = $props();
 
   // svelte-ignore state_referenced_locally
   // The same steps as the stream bitrate, then no limit at all
   const UPLOAD_LIMITS = [...SHARE_BITRATES, 0];
   const uploadLabel = $derived(Number(store.settings.uploadLimit) > 0 ? `${store.settings.uploadLimit} Mbit/s` : 'Unlimited');
-  let tab = $state<'voice' | 'sounds' | 'appearance' | 'accessibility' | 'files' | 'system' | 'identities'>(initialTab);
+  let tab = $state<'voice' | 'sounds' | 'appearance' | 'accessibility' | 'files' | 'system' | 'developer' | 'devices' | 'identities'>(initialTab);
   const s = store.settings;
   let embedHosts = $state(s.embedHosts.join('\n'));
 
@@ -113,16 +115,21 @@
   // How much the kept files take, once the tab is open
   $effect(() => { if (tab === 'files') files.measure(); });
 
-  type Tab = 'voice' | 'sounds' | 'appearance' | 'accessibility' | 'files' | 'system' | 'identities';
-  const tabs: { id: Tab; label: string }[] = [
+  type Tab = 'voice' | 'sounds' | 'appearance' | 'accessibility' | 'files' | 'system' | 'developer' | 'devices' | 'identities';
+  // The Developer tab sits right under System and exists only while "Developer Menu" (the last item of the System tab) is on
+  const tabs: { id: Tab; label: string }[] = $derived([
     { id: 'voice', label: 'Voice' },
     { id: 'sounds', label: 'Sounds' },
     { id: 'appearance', label: 'Appearance' },
     { id: 'accessibility', label: 'Accessibility' },
     { id: 'files', label: 'Chat and files' },
     ...(desktop || isAndroid() ? [{ id: 'system' as Tab, label: 'System' }] : []),
+    ...(desktop && s.developerMenu ? [{ id: 'developer' as Tab, label: 'Developer' }] : []),
+    ...(native?.devices ? [{ id: 'devices' as Tab, label: 'Devices' }] : []),
     ...(native ? [{ id: 'identities' as Tab, label: 'Identities' }] : [])
-  ];
+  ]);
+  // Turned off (or never on) while the tab is asked for: back to System
+  $effect(() => { if (tab === 'developer' && !(desktop && s.developerMenu)) tab = 'system'; });
 </script>
 
 <Modal title="Settings" onclose={() => { saveFiles(); onclose(); }} width={880}>
@@ -272,6 +279,15 @@
       {#if yt.error && !yt.dialog}<p class="help warn">{yt.error}</p>{/if}
       {#if yt.dialog}<YouTubeSignIn />{/if}
     {/if}
+    <!-- KEEP THIS LAST: "Developer Menu" must stay at the very bottom of the System tab. Anything new for System goes above it. -->
+    {#if desktop}
+      <label class="check"><input type="checkbox" bind:checked={s.developerMenu} onchange={() => store.saveSettings()} /> Developer Menu</label>
+      <p class="help">Adds a Developer tab under System with tools for testing and finding problems: saving the app logs, trying the update popup, device and graphics details, hardware acceleration and codec checks, and live memory and process numbers.</p>
+    {/if}
+  {:else if tab === 'developer'}
+    {#if desktop && s.developerMenu}<DeveloperSettings />{/if}
+  {:else if tab === 'devices'}
+    <DevicesSettings />
   {:else}
     <p class="help">Servers recognize you by your certificate. The default is used unless a server is set to another one.</p>
     <IdentityList />

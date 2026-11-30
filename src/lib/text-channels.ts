@@ -42,6 +42,7 @@ class TextChannels {
 
   // Plugin data needs a 1.4 server; older ones would not pass the messages on
   supported(s: Session): boolean {
+    void s.tick; // reactive: the server version can arrive after login
     return !!s.client && s.client.serverVersionNum >= 0x010400;
   }
 

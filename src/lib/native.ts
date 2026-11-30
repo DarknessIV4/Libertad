@@ -6,8 +6,9 @@ import type { FoundTorrent, TitleResult } from '../core/search.ts';
 import type { YoutubeResult } from '../core/youtube-search.ts';
 import type { EmbeddedBatch, EmbeddedTrack } from '../core/mkv.ts';
 import type { Cue, SubtitleOption } from '../core/subtitles.ts';
-import type { P2pState, FriendProfileData } from '../core/p2p-wire.ts';
-import { androidPlatform, androidTransport } from './native-android.ts';
+import type { P2pState, FriendProfileData, BundleResult } from '../core/p2p-wire.ts';
+import type { DevicesState, DeviceView, DeviceInfo } from '../core/devices-wire.ts';
+import { androidPlatform, androidTorrent, androidTransport, androidP2p } from './native-android.ts';
 
 // What an IPC call to the desktop app's main process rejects with: "Error invoking remote method 'x': Error: the sentence"
 export const torrentError = (e: unknown): string =>
@@ -25,6 +26,23 @@ export interface PlatformApi {
   // People on a server without connecting (UDP ping)
   pingServer(host: string, port: number): Promise<PingResult | null>;
   publicServers(url: string): Promise<PublicServer[]>;
+  // Linked devices (Settings > Devices): your other devices, linked by scanning a QR code, kept connected over HyperDHT while both run.
+  // The sync itself is done by the pages over WebRTC (lib/devices.svelte.ts); this carries the list, who is online, and the setup lines.
+  devices: {
+    state(): Promise<DevicesState>;
+    // Joins the network when there is a linked device (does nothing without one)
+    start(): Promise<DevicesState>;
+    // Links the other device (from a QR pairing); the identity it was linked for is given by its certificate fingerprint
+    add(info: DeviceInfo, fingerprint: string): Promise<DeviceView>;
+    // Unlinks; the other device is told, and unlinks this one too when it is on
+    remove(key: string): Promise<void>;
+    // This device's own name
+    rename(name: string): Promise<void>;
+    // A line of JSON for the page of a linked device; false when it is not connected
+    send(key: string, line: string): Promise<boolean>;
+    onState(fn: (state: DevicesState) => void): () => void;
+    onLine(fn: (key: string, line: string) => void): () => void;
+  };
   identities: {
     list(): Promise<{ identities: IdentitySummary[]; setupDone: boolean }>;
     create(name: string, email: string): Promise<IdentitySummary>;
@@ -33,59 +51,112 @@ export interface PlatformApi {
     importMumble(name: string): Promise<IdentitySummary>;
     // Where the backup was saved, or null when cancelled
     exportP12(id: string, password: string): Promise<string | null>;
+    // The text of the QR code that hands an identity (certificate and private key) to another device, and its other end
+    exportShare(id: string): Promise<string>;
+    importShare(text: string): Promise<IdentitySummary>;
     setDefault(id: string): Promise<void>;
     rename(id: string, name: string): Promise<void>;
     remove(id: string): Promise<void>;
     finishSetup(): Promise<void>;
+    // Handing friends and pictures to another device over WebRTC (ui/IdentityQr, ui/IdentityWizard). The DHT carries only the setup
+    // messages (lines of JSON) between the two devices; the data goes over WebRTC. pairOpen gives the text of code 5 (desktop),
+    // pairJoin reads it (phone). A line of null means the link closed.
+    pairOpen(): Promise<string>;
+    pairJoin(code: string): Promise<void>;
+    pairSend(line: string): Promise<void>;
+    pairClose(): Promise<void>;
+    onPairLine(fn: (line: string | null) => void): () => void;
+    // The friends of an identity (and, with withCards, their avatars and profile cards) as text; and adding such text to an identity.
+    // importBundle answers with what it did: friends added, pictures saved, and the pictures it could not use (with the reason).
+    // withRemoved: also say which friends were removed (a sync between the person's own devices passes removals on)
+    exportBundle(id: string, withCards: boolean, withRemoved?: boolean): Promise<string>;
+    importBundle(id: string, bundle: string): Promise<BundleResult>;
   };
 }
 
 export type FileBegin = { ok: true } | { ok: false; reason: 'canceled' | 'space' | 'toolarge' | 'error'; free?: number };
 export type FileExport = { ok: true; path: string } | { ok: false; reason: 'canceled' | 'space' | 'toolarge' | 'error'; free?: number };
 
+// Friends and calls over HyperDHT, with no Mumble server. The key pair comes from the default identity. The desktop app has it from
+// the main process, the Android app from the Node backend (mobile/nodejs/src/p2p.ts); the page can not tell them apart.
+export interface P2pApi {
+  // Who I am (the friend code to share) without joining the network
+  state(): Promise<P2pState>;
+  // Joins the network: friends see me online and can call me
+  start(): Promise<P2pState>;
+  stop(): Promise<P2pState>;
+  // Rejects with a sentence when the code is not a friend code
+  addFriend(code: string, name: string): Promise<void>;
+  acceptRequest(key: string): Promise<void>;
+  // Also blocks that key
+  declineRequest(key: string): Promise<void>;
+  removeFriend(key: string): Promise<void>;
+  renameFriend(key: string, name: string): Promise<void>;
+  setAcceptRequests(on: boolean): Promise<void>;
+  // Friend requests through a Mumble server (see core/p2p-wire.ts): a request of mine was sent, one arrived, or the
+  // answer to mine arrived. The person is told by certificate hash; a result of 'none' means it was ignored.
+  serverSent(hash: string, nonce: string): Promise<string>;
+  serverRequest(code: string, name: string, hash: string, nonce: string): Promise<string>;
+  serverAnswer(code: string, name: string, hash: string): Promise<string>;
+  call(key: string): Promise<boolean>;
+  accept(): Promise<boolean>;
+  decline(): Promise<void>;
+  hangUp(): Promise<void>;
+  // A message in the call in progress (kept only until the call ends); false when it could not be sent
+  sendChat(text: string): Promise<boolean>;
+  // My profile for friends (text, colors, and pictures as bytes with their type); a friend's profile as kept here;
+  // and a ping that one of them changed (the key of the friend)
+  setProfile(profile: { text: string; slots: Record<string, unknown> }): Promise<void>;
+  // The largest picture of a friend that is fetched and shown, in bytes (the limit in Settings); 0: none
+  setPictureLimit(bytes: number): Promise<void>;
+  profile(key: string): Promise<FriendProfileData | null>;
+  onProfile(fn: (key: string) => void): () => void;
+  setMute(muted: boolean, deafened: boolean): void;
+  sendAudio(frame: number, last: boolean, opus: Uint8Array): void;
+  // Setup messages for what is shared in the call (core/p2p-wire.ts SIGNAL_CHANNEL); false when no call is active
+  sendSignal(channel: number, packet: Uint8Array): Promise<boolean>;
+  onSignal(fn: (key: string, channel: number, packet: Uint8Array) => void): () => void;
+  onState(fn: (state: P2pState) => void): () => void;
+  onAudio(fn: (key: string, frame: number, last: boolean, opus: Uint8Array) => void): () => void;
+}
+
+export interface DeveloperLive {
+  processes: { type: string; name: string; pid: number; cpu: number; memMB: number }[];
+  main: { rss: number; heapUsed: number; heapTotal: number };
+  memTotal: number; memFree: number; uptime: number; appUptime: number; load: number[];
+}
+export interface DeveloperActivity {
+  torrents: { started: boolean; port: number; torrents: { name: string; peers: number; down: number; up: number; ready: boolean }[]; transcodeJobs: number } | null;
+  audioRestarts: number; uncaught: number; verbose: boolean; windows: number;
+}
+export interface DeveloperEnvironment {
+  permissions: Record<string, string>;
+  autostart: { enabled: boolean; path: string };
+  session: { type: string; waylandDisplay: string; display: string; ozone: string; portals: string[]; portalRunning: boolean };
+  pipewire: { available: boolean; virtualMic: boolean } | null;
+  windowsAudio: { build: number; perAppCapture: boolean } | null;
+  env: { libva: string; xdg: (readonly [string, string])[]; proxy: (readonly [string, string])[]; resolvedProxy: string };
+  appImage: { file: string; mountedAt: string; extractAndRun: boolean; fuseDevice: boolean; fusermount: boolean } | null;
+}
+export interface DeveloperReport {
+  app: { name: string; version: string; electron: string; chrome: string; node: string; v8: string; packaged: boolean; appImage: string; locale: string; execPath: string; userData: string; logFile: string; logBytes: number };
+  device: { hostname: string; model: string; os: string; kernel: string; arch: string; cpu: string; cores: number; cpuMhz: number; session: string; desktop: string };
+  displays: { label: string; width: number; height: number; scale: number; hz: number; depth: number; primary: boolean; internal: boolean }[];
+  graphics: {
+    hardwareAcceleration: boolean; hardwareAccelerationSaved: boolean; gpuSetting: string; gpuReverted: string;
+    gpus: { id: string; label: string; kind: string }[];
+    devices: { active: boolean; vendor: string; device: string; driver: string }[];
+    features: Record<string, string>;
+    vaapi: { installed: boolean; driver: string; profiles: { profile: string; decode: boolean; encode: boolean }[]; error?: string } | null;
+    libvaDriver: string; ozone: string;
+  };
+  system: Record<string, unknown>;
+  live: DeveloperLive;
+}
+
 // The desktop app's preload API
 interface NativeApi extends PlatformApi {
-  // Friends and calls over HyperDHT, with no Mumble server. The key pair comes from the default identity.
-  p2p: {
-    // Who I am (the friend code to share) without joining the network
-    state(): Promise<P2pState>;
-    // Joins the network: friends see me online and can call me
-    start(): Promise<P2pState>;
-    stop(): Promise<P2pState>;
-    // Rejects with a sentence when the code is not a friend code
-    addFriend(code: string, name: string): Promise<void>;
-    acceptRequest(key: string): Promise<void>;
-    // Also blocks that key
-    declineRequest(key: string): Promise<void>;
-    removeFriend(key: string): Promise<void>;
-    renameFriend(key: string, name: string): Promise<void>;
-    setAcceptRequests(on: boolean): Promise<void>;
-    // Friend requests through a Mumble server (see core/p2p-wire.ts): a request of mine was sent, one arrived, or the
-    // answer to mine arrived. The person is told by certificate hash; a result of 'none' means it was ignored.
-    serverSent(hash: string, nonce: string): Promise<string>;
-    serverRequest(code: string, name: string, hash: string, nonce: string): Promise<string>;
-    serverAnswer(code: string, name: string, hash: string): Promise<string>;
-    call(key: string): Promise<boolean>;
-    accept(): Promise<boolean>;
-    decline(): Promise<void>;
-    hangUp(): Promise<void>;
-    // A message in the call in progress (kept only until the call ends); false when it could not be sent
-    sendChat(text: string): Promise<boolean>;
-    // My profile for friends (text, colors, and pictures as bytes with their type); a friend's profile as kept here;
-    // and a ping that one of them changed (the key of the friend)
-    setProfile(profile: { text: string; slots: Record<string, unknown> }): Promise<void>;
-    // The largest picture of a friend that is fetched and shown, in bytes (the limit in Settings); 0: none
-    setPictureLimit(bytes: number): Promise<void>;
-    profile(key: string): Promise<FriendProfileData | null>;
-    onProfile(fn: (key: string) => void): () => void;
-    setMute(muted: boolean, deafened: boolean): void;
-    sendAudio(frame: number, last: boolean, opus: Uint8Array): void;
-    // Setup messages for what is shared in the call (core/p2p-wire.ts SIGNAL_CHANNEL); false when no call is active
-    sendSignal(channel: number, packet: Uint8Array): Promise<boolean>;
-    onSignal(fn: (key: string, channel: number, packet: Uint8Array) => void): () => void;
-    onState(fn: (state: P2pState) => void): () => void;
-    onAudio(fn: (key: string, frame: number, last: boolean, opus: Uint8Array) => void): () => void;
-  };
+  p2p: P2pApi;
   // Other people's profile backgrounds and pictures in the app's data folder (user-profiles/<name>/<file>); bytes null deletes
   profiles: {
     read(name: string, file: 'meta.json' | 'banner' | 'card' | 'profile' | 'avatar'): Promise<Uint8Array | null>;
@@ -159,6 +230,28 @@ interface NativeApi extends PlatformApi {
     relaunch(): Promise<void>;
     // Closes the app for good (not just to the tray)
     quit(): Promise<void>;
+  };
+  // Settings > Developer (see electron/developer.ts)
+  developer: {
+    report(): Promise<DeveloperReport>;
+    // Only the numbers that move (processes, memory), cheap enough to ask for every couple of seconds
+    live(): Promise<DeveloperLive>;
+    // Asks where to save the app's log files as one text file; the path, or null when cancelled
+    saveLogs(): Promise<string | null>;
+    openLogFolder(): Promise<void>;
+    openDataFolder(): Promise<void>;
+    openDevTools(): Promise<void>;
+    reload(): Promise<void>;
+    storage(): Promise<{ dir: string; total: number; buckets: Record<string, number>; free: number; disk: number }>;
+    environment(): Promise<DeveloperEnvironment>;
+    ffmpeg(): Promise<{ ffmpeg: string; ffprobe: string; version: string; hardware: string }[]>;
+    activity(): Promise<DeveloperActivity>;
+    crashes(): Promise<{ list: { line: string; gpu: boolean }[]; gpuRestarts: number }>;
+    logTail(lines: number): Promise<string[]>;
+    setVerbose(on: boolean): Promise<boolean>;
+    saveText(name: string, text: string): Promise<string | null>;
+    test(kind: 'notification' | 'errorDialog' | 'gpuFailure' | 'gc'): Promise<string>;
+    dhtInfo(): Promise<{ running: boolean; bootstrapped: boolean; host: string; port: number; firewalled: boolean; randomized: boolean; online: number; friends: number }>;
   };
   // Updates from the latest GitHub release: AppImage replaces itself, the Windows installer is opened
   update: {
@@ -304,6 +397,16 @@ declare global {
 // Everything that needs the desktop app (identities, TLS and UDP to servers, tray, public list, link previews) checks `desktop`
 export const desktop: NativeApi | null = typeof window !== 'undefined' ? window.libertadNative ?? null : null;
 export const native: PlatformApi | null = desktop ?? androidPlatform();
+// Friends and calls: the desktop app's or the phone's (null in a browser)
+export const p2pApi: P2pApi | null = desktop?.p2p ?? androidP2p();
+
+// Torrent Together: what the page needs from either app. The desktop app plays the torrent in the page's own <video> (and has
+// probe, embedded subtitle scans and so on for that); the Android app hands the video to an external player (see
+// src/lib/torrent-external.svelte.ts), so only these calls are shared. Same object as `desktop.torrent` on the desktop.
+export type TorrentApi = Pick<NativeApi['torrent'], 'inspect' | 'openFile' | 'play' | 'stats' | 'stop' | 'subtitles' | 'subtitleFile' | 'findEpisodes' | 'searchTitles' | 'searchTorrents'>;
+// Android only: an online subtitle as a local .srt address, for a player that takes an address
+export type PhoneTorrentApi = TorrentApi & { subtitleUrl(url: string, lang: string): Promise<string> };
+export const torrentApi: (TorrentApi & { subtitleUrl?: PhoneTorrentApi['subtitleUrl'] }) | null = desktop?.torrent ?? androidTorrent();
 
 // A connection to a Mumble server: TLS in the desktop app's main process
 export async function openTransport(host: string, port: number, identityId?: string): Promise<(Transport & { secure: Promise<ServerCertInfo> }) | null> {

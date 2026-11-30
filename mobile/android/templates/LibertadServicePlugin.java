@@ -6,6 +6,8 @@ import android.content.Intent;
 import android.content.res.Configuration;
 import android.net.Uri;
 import android.os.Build;
+import android.os.Handler;
+import android.os.Looper;
 import android.app.Activity;
 import android.content.pm.ActivityInfo;
 import android.content.pm.PackageInfo;
@@ -48,6 +50,131 @@ import com.getcapacitor.annotation.PermissionCallback;
     }
 )
 public class LibertadServicePlugin extends Plugin {
+    // The app closes itself this long after it is left, when only friend discovery needs to keep running (see setBackground)
+    private static final long CLOSE_AFTER_MS = 15_000;
+    // After the app was opened out of sight at boot: long enough for the page to go online first
+    private static final long BOOT_CLOSE_MS = 4_000;
+
+    private final Handler main = new Handler(Looper.getMainLooper());
+    private final Runnable closer = this::closeIfStillHidden;
+    // The page says the app may close itself when left: keep-online is on, friend discovery is up, and no server or call is open
+    private boolean idleClose;
+    // The activity is on screen (started and not yet stopped); a picture-in-picture window counts as on screen
+    private boolean started = true;
+    // The app was opened by the service itself, not by the person
+    private boolean bootLaunch;
+    // When that happened. The mark only counts for a short while: if the page never got to use it, a later visit by the
+    // person (from the launcher or the notification) must not be taken for the service's and sent away again.
+    private long bootLaunchAt;
+    private static final long BOOT_LAUNCH_VALID_MS = 60_000;
+
+    @Override
+    public void load() {
+        LibertadForegroundService.uiVisible = true;
+        Activity activity = getActivity();
+        if (activity != null) onLaunch(activity.getIntent());
+    }
+
+    @Override
+    protected void handleOnNewIntent(Intent intent) {
+        super.handleOnNewIntent(intent);
+        onLaunch(intent);
+    }
+
+    // How the app was opened: by the service out of sight (boot), or by a call (the person is taken to the answer screen, even
+    // over the lock screen), or by the person
+    private void onLaunch(Intent intent) {
+        Activity activity = getActivity();
+        boolean background = intent != null && intent.getBooleanExtra(LibertadForegroundService.LAUNCH_BACKGROUND, false);
+        boolean incoming = intent != null && intent.getBooleanExtra(LibertadForegroundService.LAUNCH_INCOMING, false);
+        if (background) {
+            bootLaunch = true;
+            bootLaunchAt = System.currentTimeMillis();
+        } else {
+            // The person opened it (or a call did): it stays open
+            bootLaunch = false;
+            main.removeCallbacks(closer);
+        }
+        if (incoming && activity != null && Build.VERSION.SDK_INT >= 27) {
+            // Only for this visit: handleOnStop takes it back so the app is never shown over the lock screen otherwise
+            activity.setShowWhenLocked(true);
+            activity.setTurnScreenOn(true);
+        }
+    }
+
+    @Override
+    protected void handleOnStart() {
+        super.handleOnStart();
+        started = true;
+        LibertadForegroundService.uiVisible = true;
+        // The person came to the app by themselves (not a launch the service made a moment ago): it stays open
+        if (bootLaunch && System.currentTimeMillis() - bootLaunchAt > BOOT_LAUNCH_VALID_MS) bootLaunch = false;
+        // The person is in the app: it shows the call itself, so the notification of a call is taken away
+        androidx.core.app.NotificationManagerCompat.from(getContext()).cancel(LibertadForegroundService.CALL_NOTIFICATION_ID);
+        main.removeCallbacks(closer);
+    }
+
+    @Override
+    protected void handleOnStop() {
+        super.handleOnStop();
+        started = false;
+        LibertadForegroundService.uiVisible = false;
+        Activity activity = getActivity();
+        if (activity != null && Build.VERSION.SDK_INT >= 27) {
+            activity.setShowWhenLocked(false);
+            activity.setTurnScreenOn(false);
+        }
+        if (idleClose) {
+            main.removeCallbacks(closer);
+            main.postDelayed(closer, CLOSE_AFTER_MS);
+        }
+    }
+
+    // The app left alone (not in a call or a server) goes out of sight: only the small background service and the Node backend
+    // (friend discovery) matter now. The activity is sent to the back, not finished: opening the app again from the launcher
+    // or the notification then simply brings the same screen back, with nothing to start up again (an activity that is
+    // destroyed and made anew while Node still runs in this process is what used to crash the app). Checked again at the
+    // moment it fires.
+    private void closeIfStillHidden() {
+        Activity activity = getActivity();
+        if (!idleClose || started || activity == null || activity.isFinishing()) return;
+        activity.moveTaskToBack(true);
+    }
+
+    // Settings, System: the two checkboxes, and whether the app may close itself now. Kept in SharedPreferences too, because the
+    // boot receiver and the service need them when no page runs.
+    @PluginMethod
+    public void setBackground(PluginCall call) {
+        boolean keepOnline = call.getBoolean("keepOnline", false);
+        boolean showNotification = call.getBoolean("showNotification", true);
+        idleClose = keepOnline && call.getBoolean("idleClose", false);
+        if (bootLaunch && System.currentTimeMillis() - bootLaunchAt > BOOT_LAUNCH_VALID_MS) bootLaunch = false;
+        LibertadBackgroundPrefs.set(getContext(), keepOnline, showNotification);
+        if (!keepOnline) LibertadWatchdog.cancel(getContext());
+        if (!idleClose) {
+            main.removeCallbacks(closer);
+        } else if (bootLaunch) {
+            // Opened by the service and now online: close it again shortly
+            bootLaunch = false;
+            main.removeCallbacks(closer);
+            main.postDelayed(closer, BOOT_CLOSE_MS);
+            started = false;
+        } else if (!started) {
+            main.removeCallbacks(closer);
+            main.postDelayed(closer, CLOSE_AFTER_MS);
+        }
+        call.resolve();
+    }
+
+    // How this launch began: true when the service opened the app out of sight (the page then goes online by itself)
+    @PluginMethod
+    public void launchInfo(PluginCall call) {
+        LibertadForegroundService.pageSeen = true;
+        JSObject result = new JSObject();
+        result.put("background", bootLaunch);
+        result.put("keepOnline", LibertadBackgroundPrefs.keepOnline(getContext()));
+        call.resolve(result);
+    }
 
     @PluginMethod
     public void start(PluginCall call) {
@@ -79,15 +206,29 @@ public class LibertadServicePlugin extends Plugin {
             .putExtra(LibertadForegroundService.EXTRA_TITLE, call.getString("title", "Libertad"))
             .putExtra(LibertadForegroundService.EXTRA_TEXT, call.getString("text", "Connected"))
             .putExtra(LibertadForegroundService.EXTRA_MIC, mic)
-            .putExtra(LibertadForegroundService.EXTRA_SPEAKER, call.getBoolean("speaker", true));
+            .putExtra(LibertadForegroundService.EXTRA_SPEAKER, call.getBoolean("speaker", true))
+            .putExtra(LibertadForegroundService.EXTRA_QUIET, call.getBoolean("quiet", false));
+        LibertadForegroundService.pageSeen = true;
         try {
             ContextCompat.startForegroundService(getContext(), intent);
         } catch (RuntimeException e) {
             call.reject("Could not start the connection service: " + e.getMessage());
             return;
         }
+        resolveStarted(call, mic, 0);
+    }
+
+    // The service listens for the backend's "a friend is calling" on a port of its own: the page hands it (and the secret) to the
+    // backend. The port exists a moment after the service starts, so wait for it briefly rather than answer without.
+    private void resolveStarted(PluginCall call, boolean mic, int tries) {
+        if (LibertadForegroundService.ringPort == 0 && tries < 20) {
+            main.postDelayed(() -> resolveStarted(call, mic, tries + 1), 50);
+            return;
+        }
         JSObject result = new JSObject();
         result.put("microphone", mic);
+        result.put("ringPort", LibertadForegroundService.ringPort);
+        result.put("ringToken", LibertadForegroundService.ringToken);
         call.resolve(result);
     }
 
@@ -127,6 +268,34 @@ public class LibertadServicePlugin extends Plugin {
                     .putExtra("package_name", pkg).putExtra("package_label", appLabel()));
             }
             tries.add(new Intent(Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS));
+        } else if ("autostart".equals(what)) {
+            // The "autostart" list of makers that block apps from starting after a boot. Stock Android has no such page.
+            String maker = (Build.MANUFACTURER + " " + Build.BRAND).toLowerCase(Locale.ROOT);
+            if (maker.contains("xiaomi") || maker.contains("redmi") || maker.contains("poco")) {
+                tries.add(new Intent().setComponent(new ComponentName("com.miui.securitycenter", "com.miui.permcenter.autostart.AutoStartManagementActivity")));
+            } else if (maker.contains("huawei") || maker.contains("honor")) {
+                tries.add(new Intent().setComponent(new ComponentName("com.huawei.systemmanager", "com.huawei.systemmanager.startupmgr.ui.StartupNormalAppListActivity")));
+                tries.add(new Intent().setComponent(new ComponentName("com.huawei.systemmanager", "com.huawei.systemmanager.optimize.process.ProtectActivity")));
+            } else if (maker.contains("oppo") || maker.contains("realme") || maker.contains("oneplus")) {
+                tries.add(new Intent().setComponent(new ComponentName("com.coloros.safecenter", "com.coloros.safecenter.permission.startup.StartupAppListActivity")));
+                tries.add(new Intent().setComponent(new ComponentName("com.oppo.safe", "com.oppo.safe.permission.startup.StartupAppListActivity")));
+            } else if (maker.contains("vivo") || maker.contains("iqoo")) {
+                tries.add(new Intent().setComponent(new ComponentName("com.vivo.permissionmanager", "com.vivo.permissionmanager.activity.BgStartUpManagerActivity")));
+                tries.add(new Intent().setComponent(new ComponentName("com.iqoo.secure", "com.iqoo.secure.ui.phoneoptimize.AddWhiteListActivity")));
+            } else if (maker.contains("samsung")) {
+                tries.add(new Intent().setComponent(new ComponentName("com.samsung.android.lool", "com.samsung.android.sm.ui.battery.BatteryActivity")));
+            } else if (maker.contains("asus")) {
+                tries.add(new Intent().setComponent(new ComponentName("com.asus.mobilemanager", "com.asus.mobilemanager.autostart.AutoStartActivity")));
+            }
+        } else if ("app".equals(what)) {
+            String maker = (Build.MANUFACTURER + " " + Build.BRAND).toLowerCase(Locale.ROOT);
+            if (maker.contains("xiaomi") || maker.contains("redmi") || maker.contains("poco")) {
+                // MIUI / HyperOS: the permission list of this app, which has "Display pop-up windows while running in the
+                // background" (what lets the service open the app out of sight) and "Show on lock screen"
+                tries.add(new Intent("miui.intent.action.APP_PERM_EDITOR").setClassName("com.miui.securitycenter", "com.miui.permcenter.permissions.PermissionsEditorActivity")
+                    .putExtra("extra_pkgname", pkg));
+                tries.add(new Intent("miui.intent.action.APP_PERM_EDITOR").setPackage("com.miui.securitycenter").putExtra("extra_pkgname", pkg));
+            }
         } else if ("notifications".equals(what)) {
             if (Build.VERSION.SDK_INT >= 26) {
                 tries.add(new Intent(Settings.ACTION_APP_NOTIFICATION_SETTINGS).putExtra(Settings.EXTRA_APP_PACKAGE, pkg));
@@ -418,6 +587,8 @@ public class LibertadServicePlugin extends Plugin {
 
     @PluginMethod
     public void stop(PluginCall call) {
+        // The page asked for it (nothing is left to keep alive): the watchdog must not bring it back
+        LibertadWatchdog.cancel(getContext());
         getContext().stopService(new Intent(getContext(), LibertadForegroundService.class));
         call.resolve();
     }

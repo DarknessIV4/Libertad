@@ -1,0 +1,291 @@
+<script lang="ts">
+  import { onMount } from 'svelte';
+  import { desktop, type DeveloperReport, type DeveloperActivity, type DeveloperEnvironment } from '../lib/native.ts';
+  import { formatBytes } from '../lib/html.ts';
+  import { sessions } from '../lib/session.svelte.ts';
+  import { voice } from '../lib/audio/voice.svelte.ts';
+  import { store } from '../lib/settings.svelte.ts';
+  import { sounds, SOUND_EVENTS, type SoundEvent } from '../lib/audio/sounds.svelte.ts';
+  import { trayTest } from '../lib/tray.svelte.ts';
+  import { startMeters, readMeters, resetMeters, pageCounts, localStorageInfo, rtcSnapshot, stunTest, dataTotals, type RtcRow, type StunResult } from '../lib/dev-stats.ts';
+
+  // The rest of Settings > Developer: voice, network, video, torrents, performance, storage, health, tests and environment.
+  // Slow things (disk sizes, ffmpeg, portals) are read on Refresh; the moving numbers every 2 seconds while "Live" is ticked.
+  let { report }: { report: DeveloperReport | null } = $props();
+  const dev = desktop!.developer;
+  const clean = (e: unknown) => (e as Error).message.replace(/^Error invoking remote method '[^']+': (Error: )?/, '');
+
+  let liveOn = $state(true);
+  let activity = $state<DeveloperActivity | null>(null);
+  let rtc = $state<RtcRow[]>([]);
+  let meters = $state(readMeters());
+  let counts = $state(pageCounts());
+  let dht = $state<Awaited<ReturnType<typeof dev.dhtInfo>> | null>(null);
+  let audio = $state<{ rate: number; base: number; out: number } | null>(null);
+  let upMbit = $state(0);
+  let env = $state<DeveloperEnvironment | null>(null);
+  let ffmpeg = $state<Awaited<ReturnType<typeof dev.ffmpeg>> | null>(null);
+  let storage = $state<Awaited<ReturnType<typeof dev.storage>> | null>(null);
+  let crashes = $state<Awaited<ReturnType<typeof dev.crashes>> | null>(null);
+  let ls = $state(localStorageInfo());
+  let stun = $state<StunResult | null>(null);
+  let stunBusy = $state(false);
+  let msg = $state('');
+  let logLines = $state<string[]>([]);
+  let level = $state<'all' | 'warn' | 'error'>('all');
+  let search = $state('');
+  let confirm = $state('');
+  let viewJson = $state(false);
+  let soundId = $state<SoundEvent>(SOUND_EVENTS[0].id);
+
+  const say = (m: string) => { msg = m; };
+  async function act(fn: () => Promise<unknown>, ok = '') { msg = ''; try { const r = await fn(); say(typeof r === 'string' && r ? r : ok); } catch (e) { say(clean(e)); } }
+
+  // ─── Reading ───
+  let lastSent = 0, lastAt = 0;
+  async function tick() {
+    const [a, r, d, l] = await Promise.all([dev.activity().catch(() => null), rtcSnapshot(), dev.dhtInfo().catch(() => null), dev.logTail(400).catch(() => [] as string[])]);
+    activity = a; rtc = r; dht = d; logLines = l;
+    meters = readMeters(); counts = pageCounts();
+    const now = performance.now();
+    if (lastAt) upMbit = Math.round((dataTotals.sent - lastSent) * 8 / ((now - lastAt) / 1000) / 1e5) / 10;
+    lastSent = dataTotals.sent; lastAt = now;
+  }
+  async function slow() {
+    ls = localStorageInfo();
+    const [e, f, s, c] = await Promise.all([dev.environment().catch(() => null), dev.ffmpeg().catch(() => null), dev.storage().catch(() => null), dev.crashes().catch(() => null)]);
+    env = e; ffmpeg = f; storage = s; crashes = c;
+    try { const ctx = new AudioContext({ latencyHint: 'interactive' }); audio = { rate: ctx.sampleRate, base: ctx.baseLatency, out: ctx.outputLatency ?? 0 }; void ctx.close(); } catch { audio = null; }
+  }
+  onMount(() => {
+    const stop = startMeters();
+    void slow(); void tick();
+    const t = setInterval(() => { if (liveOn && !document.hidden) void tick(); }, 2000);
+    return () => { stop(); clearInterval(t); };
+  });
+
+  // ─── Derived views ───
+  const levelOf = (l: string) => /error|fail|gone|crash|uncaught|refused/i.test(l) ? 'error' : /warn|ignored|revert|took back|lost/i.test(l) ? 'warn' : 'info';
+  const shownLogs = $derived(logLines.filter(l => (level === 'all' || (level === 'warn' ? levelOf(l) !== 'info' : levelOf(l) === 'error')) && (!search || l.toLowerCase().includes(search.toLowerCase()))));
+  const connections = $derived(sessions.list.map(s => ({
+    server: s.server?.label ?? '(unknown)', status: s.status, ping: s.rtt, udp: s.voiceTransport.udp, udpRtt: s.voiceTransport.rtt,
+    cert: s.serverCert?.chain[0] ?? null, trusted: s.serverCert?.authorized ?? false, fp: s.serverCert?.fingerprint ?? ''
+  })));
+  const expiry = (to: string) => { const d = Math.round((Date.parse(to) - Date.now()) / 86400000); return Number.isNaN(d) ? to : d < 0 ? `expired ${-d} d ago` : `${d} d left`; };
+  const heapNow = $derived(meters.heap.at(-1) ?? 0);
+  const heapGrowth = $derived(meters.heap.length > 1 ? heapNow - meters.heap[0] : 0);
+  const spark = $derived.by(() => {
+    const h = meters.heap; if (h.length < 2) return '';
+    const lo = Math.min(...h), hi = Math.max(...h, lo + 1);
+    return h.map((v, i) => `${Math.round(i / (h.length - 1) * 240)},${Math.round(36 - (v - lo) / (hi - lo) * 34)}`).join(' ');
+  });
+  const video = $derived(rtc.find(r => r.video)?.video ?? null);
+  const dur = (s: number) => `${Math.floor(s / 60)} min ${s % 60} s`;
+
+  // ─── Report ───
+  function snapshot() {
+    return {
+      time: new Date().toISOString(), app: report?.app, device: report?.device, graphics: report?.graphics, system: report?.system,
+      voice: { level: voice.level, running: voice.running, stats: voice.stats, effectiveBitrate: voice.effectiveBitrate, settings: voice.settings, audio },
+      connections, webrtc: rtc, dataChannels: { ...dataTotals, uploadMbit: upMbit, limitMbit: store.settings.uploadLimit }, dht, stun,
+      activity, ffmpeg, environment: env, storage, crashes, performance: { ...meters, heap: undefined, heapNow, counts }, localStorageBytes: ls.bytes,
+      logTail: logLines.slice(-100)
+    };
+  }
+  const reportJson = () => JSON.stringify(snapshot(), null, 2);
+  async function copyJson() { await act(async () => { await navigator.clipboard.writeText(reportJson()); return 'Copied.'; }); }
+  async function saveReport() { await act(async () => { const p = await dev.saveText(`libertad-report-${new Date().toISOString().slice(0, 19).replace(/[:T]/g, '-')}.json`, reportJson()); return p ? `Saved to ${p}` : ''; }); }
+  async function exportSystem() { await act(async () => { const p = await dev.saveText('system.json', JSON.stringify(report?.system ?? {}, null, 2)); return p ? `Saved to ${p}` : ''; }); }
+
+  // ─── Tests ───
+  const resetAll = () => { try { localStorage.removeItem('libertad.settings'); } catch { /* nothing */ } location.reload(); };
+  const clearAll = () => { try { localStorage.clear(); } catch { /* nothing */ } location.reload(); };
+  function ask(kind: string, fn: () => void) { if (confirm === kind) { confirm = ''; fn(); } else confirm = kind; }
+  function fakeUpdateFailure() {
+    window.dispatchEvent(new CustomEvent('libertad:update-preview', { detail: { current: report?.app.version ?? '0.0.0', latest: '9.9.9', kind: 'appimage', size: 48 * 1024 * 1024, fail: true } }));
+  }
+  const toggleVerbose = () => act(async () => { const on = await dev.setVerbose(!activity?.verbose); if (activity) activity.verbose = on; return `Verbose logging ${on ? 'on' : 'off'} (until the app restarts).`; });
+  async function runStun() { stunBusy = true; try { stun = await stunTest(store.settings.stunServer.trim() || 'stun:stun.l.google.com:19302'); } catch (e) { say(clean(e)); } finally { stunBusy = false; } }
+  async function appImageStatus() {
+    const a = env?.appImage;
+    say(!a ? 'Not running as an AppImage.' : `AppImage ${a.file}. Mounted at ${a.mountedAt || 'unknown'}. Extract-and-run: ${a.extractAndRun ? 'on' : 'off'}. /dev/fuse: ${a.fuseDevice ? 'present' : 'missing'}. fusermount: ${a.fusermount ? 'found' : 'missing'}.`);
+  }
+  const ok = (b: boolean) => (b ? 'ok' : 'bad');
+</script>
+
+<div class="row buttons top">
+  <label class="check first"><input type="checkbox" bind:checked={liveOn} /> Live (every 2 seconds)</label>
+  <button class="btn" onclick={() => { void slow(); void tick(); }}>Refresh details</button>
+  <button class="btn" onclick={copyJson}>Copy report as JSON</button>
+  <button class="btn" onclick={saveReport}>Save report...</button>
+</div>
+{#if msg}<p class="help">{msg}</p>{/if}
+
+<h3>Voice and calls</h3>
+<dl class="kv">
+  <dt>Mic level</dt><dd><span class="bar"><i style="width:{Math.max(0, Math.min(100, (voice.level + 80) * 100 / 80))}%"></i></span> {voice.running ? `${Math.round(voice.level)} dBFS` : 'voice is not running'}</dd>
+  {#if audio}<dt>Audio device</dt><dd>{audio.rate} Hz, latency {Math.round(audio.base * 1000)} ms in, {Math.round(audio.out * 1000)} ms out</dd>{/if}
+  <dt>Opus</dt><dd>{Math.round(voice.settings.bitrate / 1000)} kbps set ({Math.round(voice.effectiveBitrate / 1000)} in use), {voice.settings.frameMs} ms frames</dd>
+  <dt>Voice packets</dt><dd>sent {voice.stats.sent}, received {voice.stats.received}, decoded {voice.stats.decoded}, lost {voice.stats.lost}</dd>
+  <dt>Audio service restarts</dt><dd>{activity?.audioRestarts ?? 0}</dd>
+</dl>
+{#if rtc.length}
+  <table>
+    <thead><tr><th>Connection</th><th>Path</th><th>RTT</th><th>Jitter</th><th>Lost</th><th>In</th><th>Out</th></tr></thead>
+    <tbody>
+      {#each rtc as r, i (i)}
+        <tr><td>{r.state}</td><td class={r.path === 'relay' ? 'bad' : r.path === 'direct' ? 'ok' : ''}>{r.path}</td><td>{r.rtt} ms</td><td>{r.jitter} ms</td><td>{r.lost}</td><td>{r.inKbps} kbps</td><td>{r.outKbps} kbps</td></tr>
+      {/each}
+    </tbody>
+  </table>
+{:else}<p class="help">No WebRTC connection is open (screen sharing, file transfer and device pairing use them).</p>{/if}
+
+<h3>Connections and network</h3>
+{#if connections.length}
+  <table>
+    <thead><tr><th>Server</th><th>State</th><th>Ping</th><th>Voice</th><th>Certificate</th></tr></thead>
+    <tbody>
+      {#each connections as c, i (i)}
+        <tr><td>{c.server}</td><td class={c.status === 'connected' ? 'ok' : ''}>{c.status}</td><td>{c.ping || '-'} ms</td><td>{c.udp ? `UDP (${c.udpRtt} ms)` : 'TCP'}</td>
+          <td>{c.cert ? `${c.cert.subject.replace(/\n/g, ' ')}, ${expiry(c.cert.validTo)}${c.trusted ? '' : ', not trusted'}` : '-'}</td></tr>
+      {/each}
+    </tbody>
+  </table>
+{:else}<p class="help">No Mumble connection is open.</p>{/if}
+<dl class="kv">
+  <dt>HyperDHT</dt><dd>{#if !dht?.running}not running (friends are off){:else}<span class={ok(dht.bootstrapped)}>{dht.bootstrapped ? 'bootstrapped' : 'not bootstrapped'}</span>, {dht.online} of {dht.friends} friends online, <span class={ok(!dht.firewalled)}>{dht.firewalled ? 'firewalled: hole punching may fail' : 'reachable: hole punching should work'}</span>{dht.host ? `, ${dht.host}:${dht.port}` : ''}{/if}</dd>
+  <dt>Data channels</dt><dd>{dataTotals.open} open, {formatBytes(dataTotals.sent)} out, {formatBytes(dataTotals.received)} in</dd>
+  <dt>Upload speed</dt><dd>{upMbit} Mbit/s now, limit {store.settings.uploadLimit ? `${store.settings.uploadLimit} Mbit/s` : 'none'}</dd>
+  <dt>STUN test</dt><dd>{#if stun}{stun.ip ? `Public IP ${stun.ip}. ` : ''}{stun.nat}{:else}not run{/if}</dd>
+</dl>
+<div class="row buttons"><button class="btn" disabled={stunBusy} onclick={runStun}>{stunBusy ? 'Asking...' : 'Run STUN test'}</button></div>
+
+<h3>Screen sharing and video</h3>
+<dl class="kv">
+  <dt>Encoding now</dt><dd>{#if video}{video.encoder || 'unknown encoder'}, {video.size}, {video.fps} fps, {video.kbps} kbps, {video.dropped} dropped frames{video.limited ? `, limited by ${video.limited}` : ''}{:else}no video is being sent{/if}</dd>
+  {#if env?.pipewire}<dt>PipeWire</dt><dd><span class={ok(env.pipewire.available)}>{env.pipewire.available ? 'available' : 'not found'}</span>, virtual mic {env.pipewire.virtualMic ? 'present' : 'not created (made when sharing with audio)'}</dd>{/if}
+  {#if env?.windowsAudio}<dt>Per-app audio capture</dt><dd><span class={ok(env.windowsAudio.perAppCapture)}>{env.windowsAudio.perAppCapture ? 'supported' : 'not supported'}</span> (Windows build {env.windowsAudio.build})</dd>{/if}
+</dl>
+
+<h3>Torrent Together</h3>
+<dl class="kv">
+  <dt>ffmpeg</dt><dd>{#if !ffmpeg}reading...{:else if !ffmpeg.length}<span class="bad">missing</span>{:else}{#each ffmpeg as f (f.ffmpeg)}<div><span class="ok">found</span> {f.version || f.ffmpeg}{f.hardware ? `, hardware encoder: ${f.hardware}` : ', no hardware encoder'}</div>{/each}{/if}</dd>
+  <dt>Torrent engine</dt><dd>{activity?.torrents?.started ? `running, port ${activity.torrents.port || 'unknown'}` : 'not started'}</dd>
+  <dt>Transcode jobs</dt><dd>{activity?.torrents?.transcodeJobs ?? 0} running</dd>
+</dl>
+{#if activity?.torrents?.torrents.length}
+  <table>
+    <thead><tr><th>Torrent</th><th>Peers</th><th>Down</th><th>Up</th></tr></thead>
+    <tbody>{#each activity.torrents.torrents as t, i (i)}<tr><td>{t.name}</td><td>{t.peers}</td><td>{formatBytes(t.down)}/s</td><td>{formatBytes(t.up)}/s</td></tr>{/each}</tbody>
+  </table>
+{/if}
+
+<h3>Performance</h3>
+<dl class="kv">
+  <dt>Frame rate</dt><dd>{meters.fps} fps</dd>
+  <dt>Long tasks</dt><dd>{meters.longTasks} ({Math.round(meters.longTaskMs)} ms in total)</dd>
+  <dt>Event-loop lag</dt><dd>{meters.lagMs} ms now, {meters.lagMax} ms worst</dd>
+  <dt>Heap</dt><dd>{formatBytes(heapNow)}, {heapGrowth >= 0 ? '+' : '-'}{formatBytes(Math.abs(heapGrowth))} over {dur(meters.heap.length * 2)}
+    {#if spark}<svg class="spark" viewBox="0 0 240 38" aria-hidden="true"><polyline points={spark} fill="none" stroke="currentColor" stroke-width="1.5" /></svg>{/if}</dd>
+  <dt>Page</dt><dd>{counts.dom} DOM nodes, about {counts.listeners} listeners, {counts.images} images ({counts.gifs} GIFs), {activity?.windows ?? 0} pop-out windows</dd>
+  <dt>Throttling</dt><dd>{counts.hidden ? 'hidden now' : 'visible'}, hidden for {dur(counts.hiddenSeconds)} in total{report?.system.throttleWhenHidden === false ? ' (throttling is off)' : ''}</dd>
+</dl>
+<div class="row buttons">
+  <button class="btn" onclick={() => act(() => dev.test('gc'), 'Garbage collected.')}>Force garbage collection</button>
+  <button class="btn" onclick={resetMeters}>Reset counters</button>
+</div>
+
+<h3>Storage</h3>
+{#if storage}
+  <dl class="kv">
+    {#each Object.entries(storage.buckets) as [k, v] (k)}<dt>{k}</dt><dd>{formatBytes(v)}</dd>{/each}
+    <dt>Data folder</dt><dd>{formatBytes(storage.total)} in {storage.dir}</dd>
+    <dt>Free disk space</dt><dd>{storage.disk ? `${formatBytes(storage.free)} of ${formatBytes(storage.disk)}` : 'unknown'}</dd>
+    <dt>localStorage</dt><dd>{formatBytes(ls.bytes)} in {ls.keys.length} keys</dd>
+  </dl>
+{:else}<p class="help">Reading...</p>{/if}
+<div class="row buttons">
+  <button class="btn" onclick={() => (viewJson = !viewJson)}>{viewJson ? 'Hide' : 'View'} settings JSON</button>
+  <button class="btn" disabled={!report} onclick={exportSystem}>Export system.json...</button>
+</div>
+{#if viewJson}<pre class="json">{(() => { try { return JSON.stringify(JSON.parse(localStorage.getItem('libertad.settings') ?? '{}'), null, 2); } catch { return 'Could not be read.'; } })()}</pre>{/if}
+
+<h3>App health</h3>
+<dl class="kv">
+  <dt>Uncaught errors</dt><dd>{(activity?.uncaught ?? 0) + counts.errors} ({activity?.uncaught ?? 0} in the main process, {counts.errors} in the page)</dd>
+  <dt>GPU process restarts</dt><dd>{crashes?.gpuRestarts ?? 0}</dd>
+</dl>
+{#if crashes?.list.length}
+  <h4>Crashes and helper processes gone</h4>
+  <pre class="json">{crashes.list.map(c => c.line).join('\n')}</pre>
+{:else}<p class="help">No crash or process-gone entries in the log.</p>{/if}
+
+<h4>Log, live</h4>
+<div class="row buttons">
+  <select bind:value={level} aria-label="Level"><option value="all">All</option><option value="warn">Warnings and errors</option><option value="error">Errors</option></select>
+  <input type="search" placeholder="Search the log" bind:value={search} />
+  <span class="help inline">{shownLogs.length} of {logLines.length} lines</span>
+</div>
+<div class="log" role="log">{#each shownLogs.slice(-300) as l, i (i)}<div class={levelOf(l)}>{l}</div>{:else}<div class="help">Nothing to show.</div>{/each}</div>
+
+<h3>Test tools</h3>
+<div class="row buttons">
+  <button class="btn" onclick={() => act(() => dev.test('notification'))}>Test notification</button>
+  <button class="btn" onclick={() => act(() => trayTest(), 'Tray icon states shown.')}>Test tray icon states</button>
+  <select bind:value={soundId} aria-label="Sound">{#each SOUND_EVENTS as s (s.id)}<option value={s.id}>{s.name}</option>{/each}</select>
+  <button class="btn" onclick={() => act(() => sounds.play(soundId, true))}>Play sound</button>
+</div>
+<div class="row buttons">
+  <button class="btn" onclick={fakeUpdateFailure}>Fake update failure</button>
+  <button class="btn" onclick={() => act(() => dev.test('errorDialog'))}>Fake error dialog</button>
+  <button class="btn" onclick={toggleVerbose}>Verbose logging: {activity?.verbose ? 'on' : 'off'}</button>
+  <button class="btn" onclick={appImageStatus}>AppImage extraction status</button>
+</div>
+<div class="row buttons">
+  <button class="btn" onclick={() => ask('gpu', () => void act(() => dev.test('gpuFailure')))}>{confirm === 'gpu' ? 'Restart the app and simulate a GPU failure?' : 'Simulate GPU failure'}</button>
+  <button class="btn" onclick={() => ask('reset', resetAll)}>{confirm === 'reset' ? 'Really reset settings?' : 'Reset settings'}</button>
+  <button class="btn" onclick={() => ask('clear', clearAll)}>{confirm === 'clear' ? 'Really clear localStorage?' : 'Clear localStorage'}</button>
+  {#if confirm}<button class="btn" onclick={() => (confirm = '')}>Cancel</button>{/if}
+</div>
+<p class="help">The GPU test restarts the app with a graphics choice that never showed a picture; the next start takes it back to automatic, as after a black window. Reset and clear reload the app and cannot be undone.</p>
+
+<h3>Environment</h3>
+{#if env}
+  <dl class="kv">
+    {#each Object.entries(env.permissions) as [k, v] (k)}<dt>{k} permission</dt><dd class={v === 'granted' ? 'ok' : v === 'denied' || v === 'restricted' ? 'bad' : ''}>{v}</dd>{/each}
+    <dt>Autostart</dt><dd>{env.autostart.enabled ? 'on' : 'off'}, {env.autostart.path}</dd>
+    <dt>Session</dt><dd>{env.session.type || 'unknown'}{env.session.waylandDisplay ? `, Wayland ${env.session.waylandDisplay}` : ''}{env.session.display ? `, X11 ${env.session.display}` : ''}{env.session.ozone ? `, Ozone ${env.session.ozone}` : ''}</dd>
+    {#if env.session.type}<dt>Portals</dt><dd>{env.session.portalRunning ? 'service running' : 'service not found'}; {env.session.portals.join(', ') || 'no portal files found'}</dd>{/if}
+    <dt>LIBVA_DRIVER_NAME</dt><dd>{env.env.libva || 'not set'}</dd>
+    {#each env.env.xdg as [k, v] (k)}<dt>{k}</dt><dd class="path">{v}</dd>{/each}
+    {#each env.env.proxy as [k, v] (k)}<dt>{k}</dt><dd class="path">{v}</dd>{/each}
+    <dt>Proxy for https</dt><dd class="path">{env.env.resolvedProxy}</dd>
+  </dl>
+{:else}<p class="help">Reading...</p>{/if}
+
+<style>
+  h3 { margin: 24px 0 0; font-size: 15px; font-weight: 650; }
+  h4 { margin: 18px 0 0; font-size: 13px; font-weight: 650; color: var(--text-dim); }
+  .help { margin: 10px 0 0; font-size: 13px; color: var(--text-dim); }
+  .help.inline { margin: 0; }
+  .row { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+  .row.buttons { margin-top: 10px; }
+  .row.top { margin-top: 18px; }
+  .check { display: flex; align-items: center; gap: 8px; font-size: 14px; margin-right: auto; }
+  .kv { display: grid; grid-template-columns: max-content minmax(0, 1fr); gap: 4px 16px; margin: 10px 0 0; font-size: 13px; }
+  .kv dt { color: var(--text-dim); }
+  .kv dd { margin: 0; overflow-wrap: anywhere; }
+  .kv dd.path { font-family: ui-monospace, monospace; font-size: 12px; user-select: text; }
+  table { width: 100%; margin-top: 8px; border-collapse: collapse; font-size: 13px; }
+  th { text-align: left; font-weight: 600; color: var(--text-dim); }
+  th, td { padding: 3px 12px 3px 0; border-bottom: 1px solid var(--line); }
+  .ok { color: var(--success); }
+  .bad { color: var(--danger); }
+  .bar { display: inline-block; width: 120px; height: 8px; border-radius: 4px; background: var(--line); vertical-align: middle; overflow: hidden; margin-right: 8px; }
+  .bar i { display: block; height: 100%; background: var(--success); }
+  .spark { display: block; width: 240px; height: 38px; margin-top: 4px; color: var(--text-dim); }
+  .json, .log { margin: 8px 0 0; padding: 8px 10px; max-height: 260px; overflow: auto; border: 1px solid var(--line); border-radius: 6px; font: 12px/1.45 ui-monospace, monospace; user-select: text; white-space: pre-wrap; overflow-wrap: anywhere; }
+  .log div.warn { color: var(--warning, #c90); }
+  .log div.error { color: var(--danger); }
+  select, input[type='search'] { max-width: 100%; }
+</style>

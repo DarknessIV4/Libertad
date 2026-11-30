@@ -12,7 +12,8 @@ export const CH = {
   call: 'mm:call',     // page -> backend, answered with `reply`
   reply: 'mm:reply',   // backend -> page
   cast: 'mm:cast',     // page -> backend, no answer (bytes to send, UDP keys)
-  event: 'mm:event'    // backend -> page: connection events
+  event: 'mm:event',   // backend -> page: connection events
+  p2p: 'mm:p2p'        // backend -> page: friends and calls over HyperDHT (state, call audio, call setup messages, profiles)
 } as const;
 
 // Calls that are answered (the Electron app's ipcRenderer.invoke)
@@ -29,15 +30,71 @@ export type CallMethod =
   | 'identities.findMumble'
   | 'identities.importMumble'
   | 'identities.exportP12'
+  | 'identities.exportShare'
+  | 'identities.importShare'
   | 'identities.setDefault'
   | 'identities.rename'
   | 'identities.remove'
   | 'identities.finishSetup'
+  | 'identities.pairJoin'
+  | 'identities.pairSend'
+  | 'identities.pairClose'
+  | 'identities.bundleIn'
+  | 'identities.bundleOut'
+  | 'identities.importBundle'
+  | DevicesCall
   | 'open'
-  | 'udpClientNonce';
+  | 'udpClientNonce'
+  | 'native.link'
+  | P2pCall
+  | TorrentCall;
+
+// Linked devices (the desktop app's `devices` IPC; see mobile/nodejs/src/devices.ts)
+export type DevicesCall = 'devices.state' | 'devices.start' | 'devices.add' | 'devices.remove' | 'devices.rename' | 'devices.send';
+
+// Friends and calls over HyperDHT (the desktop app's `p2p` IPC; see mobile/nodejs/src/p2p.ts). Pictures and call packets travel as base64.
+export type P2pCall =
+  | 'p2p.state'
+  | 'p2p.start'
+  | 'p2p.stop'
+  | 'p2p.addFriend'
+  | 'p2p.acceptRequest'
+  | 'p2p.declineRequest'
+  | 'p2p.removeFriend'
+  | 'p2p.renameFriend'
+  | 'p2p.setAcceptRequests'
+  | 'p2p.serverSent'
+  | 'p2p.serverRequest'
+  | 'p2p.serverAnswer'
+  | 'p2p.call'
+  | 'p2p.accept'
+  | 'p2p.decline'
+  | 'p2p.hangUp'
+  | 'p2p.sendChat'
+  | 'p2p.upload'
+  | 'p2p.setProfile'
+  | 'p2p.setPictureLimit'
+  | 'p2p.profile'
+  | 'p2p.profileBytes'
+  | 'p2p.sendSignal';
+
+// Torrent Together (the desktop app's `torrent` IPC, plus `inspectFile` and `subtitleUrl` for phones; see mobile/nodejs/src/torrent.ts)
+export type TorrentCall =
+  | 'torrent.inspect'
+  | 'torrent.inspectFile'
+  | 'torrent.play'
+  | 'torrent.stats'
+  | 'torrent.stop'
+  | 'torrent.subtitles'
+  | 'torrent.subtitleFile'
+  | 'torrent.subtitleUrl'
+  | 'torrent.findEpisodes'
+  | 'torrent.searchTitles'
+  | 'torrent.searchTorrents';
 
 // Messages that are not answered (the Electron app's ipcRenderer.send)
-export type CastMethod = 'send' | 'close' | 'udpSetup' | 'udpNonce' | 'udpSend';
+// p2pMute: my mute and deafen in the friend call; p2pAudio: one Opus frame of it
+export type CastMethod = 'send' | 'close' | 'udpSetup' | 'udpNonce' | 'udpSend' | 'p2pMute' | 'p2pAudio';
 
 // What a connection reports, the same events the Electron app's preload API has
 export type EventName = 'secure' | 'data' | 'close' | 'udpVoice' | 'udpState' | 'udpResync';
@@ -46,6 +103,11 @@ export interface CallMsg { id: number; method: CallMethod; args: unknown[] }
 export type ReplyMsg = { id: number; ok: true; value: unknown } | { id: number; ok: false; error: string };
 export interface CastMsg { method: CastMethod; args: unknown[] }
 export interface EventMsg { name: EventName; connId: string; args: unknown[] }
+
+// What the friend network reports (not tied to a connection): the state, the friend's audio frames and call setup messages
+// (bytes as base64), and a ping that a friend's profile changed, and a line from the device an identity is being received from (null: the link closed), and the linked devices (their state; a line from one of them: key, text)
+export type P2pEventName = 'state' | 'audio' | 'signal' | 'profile' | 'pair' | 'devicesState' | 'devicesLine';
+export interface P2pEventMsg { name: P2pEventName; args: unknown[] }
 
 // What `identities.exportP12` answers with: the page saves the file (Android has no save dialog in Node)
 export interface P12Backup { name: string; bytes: string }

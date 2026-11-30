@@ -56,6 +56,8 @@ export class TorrentPlay {
 
   private hls: { destroy(): void } | null = null;
   private conv: { base: string; info: MediaInfo; voice: number } | null = null;
+  // What the page needs to convert the video after all, if playing it as it is turns out not to work
+  private fallback: { base: string; info: MediaInfo } | null = null;
   private video: HTMLVideoElement | null = null;
   private meta: TorrentMeta | null = null;
   private track: TextTrack | null = null;
@@ -88,7 +90,24 @@ export class TorrentPlay {
 
     const onWaiting = () => { this.buffering = true; };
     const onFlowing = () => { this.buffering = false; };
-    const onError = () => { if (this.status === 'ready') this.fail(video); };
+    const onError = () => {
+      if (this.status !== 'ready') return;
+      // The page said it could play this (Chromium answers "maybe" for HEVC even where it has no decoder), loaded the header,
+      // and then could not decode the picture: 3 is a decode error, 4 an unsupported format. Convert it instead.
+      const fb = this.fallback, code = video.error?.code;
+      if (fb && !this.conv && (code === 3 || code === 4)) {
+        this.fallback = null;
+        const at = video.currentTime || 0, wasPlaying = !video.paused;
+        this.converting = 'this format';
+        this.offAudio?.();
+        this.offAudio = null;
+        this.loadConverted(video, fb.base, fb.info, pickAudio(fb.info.audio, preferredLangs(navigator.languages, '')), at, run)
+          .then(() => { if (run === this.run && wasPlaying) void video.play().catch(() => {}); })
+          .catch(e => { if (run === this.run) { this.status = 'failed'; this.error = torrentError(e); } });
+        return;
+      }
+      this.fail(video);
+    };
     video.addEventListener('waiting', onWaiting);
     for (const ev of ['playing', 'canplay', 'pause', 'seeked']) video.addEventListener(ev, onFlowing);
     video.addEventListener('error', onError);
@@ -107,6 +126,7 @@ export class TorrentPlay {
       if (run !== this.run) return;
       const info = probe?.info ?? null;
       const base = probe?.hls ?? null;
+      this.fallback = base && info ? { base, info } : null;
       const plan = info ? planPlayback(info, play.fileName, m => video.canPlayType(m) !== '') : { direct: true, reason: '' };
       if (!plan.direct && base && info) {
         this.converting = plan.reason;
@@ -229,6 +249,7 @@ export class TorrentPlay {
     this.offAudio = null;
     this.destroyHls();
     this.conv = null;
+    this.fallback = null;
     this.converting = '';
     this.embedded = [];
     this.embCues.clear();

@@ -20,6 +20,7 @@
   import ImageEditor from './ui/ImageEditor.svelte';
   import IdentityWizard from './ui/IdentityWizard.svelte';
   import QuickAudio from './ui/QuickAudio.svelte';
+  import ShareSoundMenu from './ui/ShareSoundMenu.svelte';
   import UserInfoDialog from './ui/UserInfoDialog.svelte';
   import ChannelDialog from './ui/ChannelDialog.svelte';
   import PublicServers from './ui/PublicServers.svelte';
@@ -37,7 +38,11 @@
   import Home from './ui/Home.svelte';
   import Friends from './ui/Friends.svelte';
   import CallBar from './ui/CallBar.svelte';
+  import CallScreen from './ui2/CallScreen.svelte';
+  import { isAndroid } from './lib/platform.ts';
+  import { startAndroidBackground } from './lib/android-background.ts';
   import { p2p } from './lib/p2p.svelte.ts';
+  import { devices } from './lib/devices.svelte.ts';
   import { share } from './lib/share.svelte.ts';
   import Shell from './ui2/Shell.svelte';
   import { identities } from './lib/identities.svelte.ts';
@@ -48,6 +53,10 @@
 
   // Connect on start: once per launch, back to the server and channel you were last in
   // (not when the page was only woken up after sleeping in the tray: that is not a launch)
+  // Linked devices (Settings > Devices) are reached again as soon as the app opens, so Sync is ready when both are on
+  onMount(() => { devices.init(); });
+  // Android: the background service choices, and the app closing itself while only friend discovery needs to run
+  onMount(() => { startAndroidBackground(); });
   onMount(() => { if (store.settings.connectOnStart && location.hash !== '#woke') sessions.restoreLast(); });
 
   let width = $state(window.innerWidth);
@@ -233,6 +242,7 @@
 {#if ui.serverInfo && session.status === 'connected'}<ServerInfoDialog onclose={() => (ui.serverInfo = false)} />{/if}
 {#if ui.settingsOpen}<SettingsDialog tab={ui.settingsTab} onclose={() => { ui.settingsOpen = false; ui.settingsTab = 'voice'; }} />{/if}
 {#if ui.quickAudio}<QuickAudio />{/if}
+{#if ui.shareSound && share.stream && share.kind === 'screen'}<ShareSoundMenu />{/if}
 {#if ui.userInfo != null && session.status === 'connected'}
   {#key ui.userInfo}<UserInfoDialog target={ui.userInfo} onclose={() => (ui.userInfo = null)} />{/key}
 {/if}
@@ -251,7 +261,8 @@
 {#if p2p.open}<Friends />{/if}
 <!-- After the windows it can be opened from (Friends, ...), so it is drawn over them -->
 {#if ui.prompt}<PromptDialog {...ui.prompt} onclose={() => { const p = ui.prompt; ui.prompt = null; p?.oncancel?.(); }} />{/if}
-<CallBar />
+<!-- A friend call: its own screen on a phone, the floating bar on a computer -->
+{#if isAndroid()}<CallScreen />{:else}<CallBar />{/if}
 <ImageViewer />
 <ContextMenu />
 <ColorPicker />

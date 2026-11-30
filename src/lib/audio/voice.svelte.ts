@@ -31,6 +31,13 @@ export interface VoiceSettings {
   rnnoiseStrength: number;   // 0..100 %
   speexLevel: number;        // dB, -60..-5
   dfLevel: number;           // dB, 6..100
+  enhance: boolean;          // DeepFilterNet3 only: EQ, compressor and automatic levelling after the noise removal
+  enhLowCut: number;         // Hz, 60..200
+  enhMud: number;            // dB, 0..6
+  enhClarity: number;        // dB, 0..8
+  enhComp: number;           // %, 0..100
+  enhTarget: number;         // dBFS, -35..-12
+  enhBoost: number;          // dB, 0..30
   autoGainControl: boolean;
   bitrate: number;           // Opus bits per second
   frameMs: 10 | 20 | 40 | 60;
@@ -64,6 +71,13 @@ const defaults: VoiceSettings = {
   rnnoiseStrength: 100,
   speexLevel: -25,
   dfLevel: 40,
+  enhance: false,
+  enhLowCut: 90,
+  enhMud: 2,
+  enhClarity: 3,
+  enhComp: 40,
+  enhTarget: -23,
+  enhBoost: 15,
   autoGainControl: true,
   bitrate: 40000,
   frameMs: 20,
@@ -81,6 +95,10 @@ const GATE_HYSTERESIS = 6;
 const GATE_ATTACK = 1 / 48;
 const GATE_RELEASE = 1 / 4800;
 const GATE_RELEASE_MS = 100;
+// Without the gate, a detector opens on a hard edge: the first frame sent starts mid-sound, which ticks at the receiver. So the
+// last few frames before the detector fired are kept and sent first, the oldest of them faded in (it is background, not speech).
+const PREROLL_FRAMES = 3;
+const PREROLL_FADE = 240; // samples, 5 ms
 // Rough per-packet cost of IP, TCP/TLS or UDP, and Mumble headers, for the bandwidth limit
 const PACKET_OVERHEAD_BYTES = 60;
 
@@ -162,6 +180,7 @@ class VoiceEngine {
   private open = false;          // gate state
   private stopping = false;      // flushing the last packet of a transmission
   private held: Uint8Array[] = [];
+  private preroll: Float32Array<ArrayBuffer>[] = []; // the latest frames not sent, for the start of the next transmission
   private levelRaw = -100;
   private analyser: AnalyserNode | null = null;
   private analyserBuf: Float32Array<ArrayBuffer> | null = null;
@@ -204,7 +223,7 @@ class VoiceEngine {
     if ('outputDevice' in patch) this.applyOutputDevice();
     if ('bitrate' in patch || 'frameMs' in patch) this.configureEncoder();
     if ('detector' in patch || 'mode' in patch) this.syncProbe();
-    if (['noiseSuppression', 'noiseEngine', 'rnnoiseStrength', 'speexLevel', 'dfLevel'].some(k => k in patch)) this.applyNoise();
+    if (['noiseSuppression', 'noiseEngine', 'rnnoiseStrength', 'speexLevel', 'dfLevel', 'enhance', 'enhLowCut', 'enhMud', 'enhClarity', 'enhComp', 'enhTarget', 'enhBoost'].some(k => k in patch)) this.applyNoise();
     if (['inputDevice', 'echoCancellation', 'autoGainControl'].some(k => k in patch)) { this.degraded = false; this.notice = ''; this.recoveries = 0; this.syncInput(true); }
     else if ('releaseMicMuted' in patch) this.syncInput();
   }
@@ -763,11 +782,35 @@ class VoiceEngine {
     }
     wanted &&= this.canTalk() && !!this.encoder && this.encoder.state === 'configured';
 
-    if (wanted && !this.open) { this.open = true; this.transmitting = true; }
-    if (!wanted && this.open) { this.endTransmission(); return; }
-    if (!this.open) return;
+    const lead = s.mode === 'vad' && s.detector !== 'gate';
+    if (wanted && !this.open) {
+      this.open = true;
+      this.transmitting = true;
+      // Start with the frames just before this one, the first of them fading in
+      const before = lead ? this.preroll.splice(0) : [];
+      if (lead) {
+        const first = before[0] ?? frame;
+        for (let i = 0, n = Math.min(PREROLL_FADE, first.length); i < n; i++) first[i] *= i / n;
+      }
+      for (const f of before) this.encodeFrame(f);
+    }
+    if (!wanted && this.open) { this.preroll.length = 0; this.endTransmission(); return; }
+    if (!this.open) {
+      if (lead) {
+        // Recycle the oldest copy once the list is full (the frame itself is the worklet's, so it is copied)
+        const keep = this.preroll.length >= PREROLL_FRAMES ? this.preroll.shift()! : new Float32Array(FRAME);
+        keep.set(frame);
+        this.preroll.push(keep);
+      }
+      return;
+    }
 
-    const encoder = this.encoder!;
+    this.encodeFrame(frame);
+  }
+
+  private encodeFrame(frame: Float32Array<ArrayBuffer>): void {
+    const encoder = this.encoder;
+    if (!encoder || encoder.state !== 'configured') return;
     if (encoder instanceof WasmEncoder) return encoder.push(frame);
     const data = new AudioData({
       format: 'f32-planar', sampleRate: SAMPLE_RATE, numberOfFrames: FRAME, numberOfChannels: 1,

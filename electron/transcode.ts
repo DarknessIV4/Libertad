@@ -126,7 +126,12 @@ export function createTranscoder(opts: TranscoderOptions) {
     let p = infos.get(key);
     if (!p) {
       p = run(opts.bin.ffprobe, ['-v', 'error', '-print_format', 'json', '-show_format', '-show_streams', url], 45000)
-        .then(out => parseProbe(JSON.parse(out)), () => null);
+        .then(out => {
+          const info = parseProbe(JSON.parse(out));
+          if (!info) console.warn(`[transcode] ffprobe read ${key} but found no streams`);
+          else if (!(info.duration > 0)) console.warn(`[transcode] ffprobe read ${key} but it has no duration, so it can not be converted`);
+          return info;
+        }, e => { console.warn(`[transcode] ffprobe failed on ${key}:`, String((e as Error).message).split('\n').slice(0, 3).join(' ')); return null; });
       infos.set(key, p);
       void p.then(v => { if (!v) infos.delete(key); });
     }
@@ -250,7 +255,10 @@ export function createTranscoder(opts: TranscoderOptions) {
     await fs.rm(opts.root, { recursive: true, force: true });
   }
 
-  return { probe, serve, release, shutdown, segSeconds: seg };
+  // Encoders running right now (for Settings > Developer)
+  const active = () => [...sessions.values()].filter(s => !s.exited).length;
+
+  return { probe, serve, release, shutdown, active, segSeconds: seg };
 }
 
 export type Transcoder = ReturnType<typeof createTranscoder>;

@@ -75,9 +75,10 @@ interface Show { kitsu?: string; names: string[]; english: string[]; year?: numb
 interface KitsuAnime { id?: string; attributes?: { canonicalTitle?: string; titles?: Record<string, string>; abbreviatedTitles?: string[]; startDate?: string } }
 interface JikanAnime { title?: string; title_english?: string; title_japanese?: string; title_synonyms?: string[]; titles?: { title?: string }[]; year?: number; aired?: { prop?: { from?: { year?: number } } } }
 
+// No \p{L} here: Node on the phone (nodejs-mobile) is built without ICU and rejects property escapes when the file loads
 // Spellings that are the same sound: "Toukutsu Ou" and "Tōkutsu-ō" and "Tokutsu O"
 const squash = (s: string) => s.normalize('NFD').replace(/[\u0300-\u036f]/g, '').toLowerCase()
-  .replace(/[^\p{L}\p{N}]+/gu, '').replace(/ou|oo/g, 'o').replace(/uu/g, 'u');
+  .replace(/[^a-z0-9\u00c0-\u1fff\u2c00-\uffff]+/g, '').replace(/ou|oo/g, 'o').replace(/uu/g, 'u');
 const strings = (xs: unknown[]) => xs.filter((n): n is string => typeof n === 'string' && !!n.trim());
 
 // The ways a title may be spelled by the site that knows the show: a search for one spelling misses the others

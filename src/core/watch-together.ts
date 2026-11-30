@@ -31,6 +31,7 @@ export const WATCH = {
   fileRequest: 31, // Viewer requests chunk: { offset, length }
   fileEnd: 32,     // End of file: { }
   next: 16,        // Torrent together: on to the next link of the queue, { index, rev }
+  ready: 17,       // Torrent together: whether my copy is ready to play, { ready, idx }
   quality: 15,     // Viewer of a stream to its host: the most I want to receive, { fps, height } (0 = no cap)
 } as const;
 
@@ -115,6 +116,12 @@ export interface StatePayload {
 export interface NextPayload {
   index: number;  // the queue position everybody moves to
   rev?: number;   // sync revision of the fresh (paused, at 0) state
+}
+
+export interface ReadyPayload {
+  ready: boolean; // the sender can start playing now (false: still connecting, or being converted); it says nothing about the download being complete
+  pct?: number;   // how much of the video the sender has downloaded, 0 to 100
+  idx: number;    // the queue position it is about, so a late message about the link before is ignored
 }
 
 export interface PlaylistPayload {

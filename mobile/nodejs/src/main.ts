@@ -7,7 +7,11 @@ import { AndroidIdentityStore } from './identities.ts';
 import { describeCert } from '../../../electron/certs.ts';
 import { pingServer, fetchPublicListWith } from '../../../electron/publist.ts';
 import { parseYoutubeResults, parseYoutubeData, youtubeSearchUrl, YOUTUBE_JSON_SEARCH, youtubeJsonBody } from '../../../src/core/youtube-search.ts';
-import { CH, type CallMethod, type CastMethod, type CallMsg, type CastMsg, type ReplyMsg, type P12Backup } from '../../shared/protocol.ts';
+import { createMobileP2p, loadFromDisk } from './p2p.ts';
+import { createRingNotifier } from './ring.ts';
+import { createMobileDevices } from './devices.ts';
+import { createMobileTorrent, torrentRoot, type MobileTorrent, type TorrentCallName } from './torrent.ts';
+import { CH, type CallMethod, type CastMethod, type CallMsg, type CastMsg, type ReplyMsg, type P12Backup, type P2pEventMsg } from '../../shared/protocol.ts';
 
 // Entry point of the Mumble backend for the Android app.
 //
@@ -15,8 +19,10 @@ import { CH, type CallMethod, type CastMethod, type CallMsg, type CastMsg, type 
 // bundles this into dist-android/nodejs/index.js, and Capacitor copies that folder into the APK next to the web
 // files. The page (Capacitor WebView, src/lib/native-android.ts) talks to it over the plugin's channel.
 //
-// Only Mumble server support lives here: connections (TLS + encrypted UDP voice), client certificates, server
-// pings and the public server list. Friends, calls, file sharing and torrents are not part of it yet.
+// Mumble server support lives here: connections (TLS + encrypted UDP voice), client certificates, server
+// pings and the public server list; and Torrent Together (torrent.ts: the desktop app's torrent engine, which serves the
+// video on 127.0.0.1 for the app to hand to an external player); and Friends with calls over HyperDHT (p2p.ts: the desktop app's
+// friend network, with the call's audio and setup messages going through this channel). File sharing is not part of it yet.
 
 // nodejs-mobile cannot restart its runtime without restarting the app, so a stray error must not end the process
 process.on('uncaughtException', e => console.error('[mobile] uncaught exception:', e));
@@ -31,7 +37,41 @@ const identities = () => (store ??= (async () => {
   return new AndroidIdentityStore(dir);
 })().catch(e => { store = null; throw e; }));
 
+// The torrent engine is made on first use: its folder is the app's data folder, and WebTorrent is only loaded when a torrent starts
+let torrents: MobileTorrent | null = null;
+const torrent = () => (torrents ??= createMobileTorrent({ root: torrentRoot(channel.dataPath()) }));
+const torrentCall = (name: TorrentCallName) => (...a: any[]) => (torrent().calls[name] as (...a: any[]) => unknown)(...a);
+
+// Friends and calls over HyperDHT. The network is joined only when the page asks (Friends > Go online); hyperdht is loaded then.
+// A friend calling while the page is closed (the app left alone with only the background service): the Android service is told, and
+// raises the "incoming call" notification that opens the answer screen
+const ring = createRingNotifier();
+const p2p = createMobileP2p({
+  dataDir: () => path.join(channel.dataPath(), 'libertad'),
+  identities,
+  emit: (e: P2pEventMsg) => channel.send(CH.p2p, e),
+  onRing: name => ring.update(name)
+});
+
+// Linked devices (Settings > Devices): the page starts the connection when the app opens and there is a device to reach
+const devices = createMobileDevices({
+  dataDir: () => path.join(channel.dataPath(), 'libertad'),
+  load: loadFromDisk,
+  emit: (e: P2pEventMsg) => channel.send(CH.p2p, e)
+});
+
 const connections = new Connections(e => channel.send(CH.event, e), identities);
+
+// Started by the Android service with no page (LIBERTAD_HEADLESS, see LibertadForegroundService): the phone ended the app's process
+// (clearing the recent apps) and the service came back. Opening a window from the background is blocked on many phones, so friend
+// discovery goes online from here: the same start the page asks for (Friends > Go online), then the service is told. When the page
+// opens later it finds this running (p2p.state) and takes over.
+if (process.env.LIBERTAD_HEADLESS === '1') {
+  try { ring.link(Number(process.env.LIBERTAD_RING_PORT), String(process.env.LIBERTAD_RING_TOKEN ?? '')); } catch { /* no incoming-call notification until a page opens */ }
+  void Promise.resolve(p2p.calls['p2p.start']())
+    .then(() => ring.online())
+    .catch(e => console.error('[mobile] going online without a page failed:', e));
+}
 
 const DESKTOP_AGENT = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36';
 const BROWSER_HEADERS = {
@@ -43,6 +83,9 @@ const BROWSER_HEADERS = {
 
 const calls: Record<CallMethod, (...a: any[]) => unknown> = {
   platformInfo: () => ({ os: 'android', osVersion: os.release() }),
+
+  // Where the Android service listens for "a friend is calling" (the page learned it when it started the service)
+  'native.link': (port: unknown, token: unknown) => { ring.link(Number(port), String(token)); },
 
   // This phone's own IPv4 addresses on its networks. The WebView hides them behind random ".local" names that no other
   // device can resolve, which breaks screen and camera streams on the same network (see src/lib/ice.ts).
@@ -111,13 +154,30 @@ const calls: Record<CallMethod, (...a: any[]) => unknown> = {
     const { bytes, name } = await (await identities()).exportP12(String(id), String(password ?? ''));
     return { name, bytes: toB64(bytes) };
   },
+  'identities.exportShare': async (id: unknown) => (await identities()).exportShare(String(id)),
+  'identities.importShare': async (text: unknown) => (await identities()).importShare(String(text)),
   'identities.setDefault': async (id: unknown) => (await identities()).setDefault(String(id)),
   'identities.rename': async (id: unknown, name: unknown) => (await identities()).rename(String(id), String(name)),
   'identities.remove': async (id: unknown) => (await identities()).remove(String(id)),
   'identities.finishSetup': async () => (await identities()).finishSetup(),
 
   open: (connId: unknown, host: unknown, port: unknown, identityId?: unknown) => connections.open(connId, host, port, identityId),
-  udpClientNonce: (connId: unknown) => connections.udpClientNonce(connId)
+  udpClientNonce: (connId: unknown) => connections.udpClientNonce(connId),
+
+  ...p2p.calls,
+  ...devices.calls,
+
+  'torrent.inspect': torrentCall('torrent.inspect'),
+  'torrent.inspectFile': torrentCall('torrent.inspectFile'),
+  'torrent.play': torrentCall('torrent.play'),
+  'torrent.stats': torrentCall('torrent.stats'),
+  'torrent.stop': torrentCall('torrent.stop'),
+  'torrent.subtitles': torrentCall('torrent.subtitles'),
+  'torrent.subtitleFile': torrentCall('torrent.subtitleFile'),
+  'torrent.subtitleUrl': torrentCall('torrent.subtitleUrl'),
+  'torrent.findEpisodes': torrentCall('torrent.findEpisodes'),
+  'torrent.searchTitles': torrentCall('torrent.searchTitles'),
+  'torrent.searchTorrents': torrentCall('torrent.searchTorrents')
 };
 
 // ─── Messages with no answer (bytes to send, UDP keys) ───────────────────────
@@ -127,7 +187,9 @@ const casts: Record<CastMethod, (...a: any[]) => void> = {
   close: connId => connections.close(connId),
   udpSetup: (connId, key, cn, sn, protobuf) => connections.udpSetup(connId, key, cn, sn, protobuf),
   udpNonce: (connId, sn) => connections.udpNonce(connId, sn),
-  udpSend: (connId, data) => connections.udpSend(connId, data)
+  udpSend: (connId, data) => connections.udpSend(connId, data),
+  p2pMute: (muted, deafened) => p2p.casts.p2pMute(muted, deafened),
+  p2pAudio: (frame, last, opus) => p2p.casts.p2pAudio(frame, last, opus)
 };
 
 channel.on(CH.call, async (msg: CallMsg) => {
@@ -155,6 +217,7 @@ channel.on(CH.hello, (token: unknown) => {
   if (token !== pageToken) {
     pageToken = token;
     connections.closeAll();
+    torrents?.newPage();
   }
   channel.send(CH.ready, token);
 });

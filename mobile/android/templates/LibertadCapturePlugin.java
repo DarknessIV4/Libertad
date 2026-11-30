@@ -69,6 +69,8 @@ public class LibertadCapturePlugin extends Plugin {
                 r.put("width", width);
                 r.put("height", height);
                 r.put("audio", audio);
+                // This build can make keyframes and change the bitrate on request, so the page may send the H.264 on as it is
+                r.put("raw", true);
                 call.resolve(r);
             }
 
@@ -111,6 +113,47 @@ public class LibertadCapturePlugin extends Plugin {
         } catch (RuntimeException e) {
             call.reject("Could not start screen capture: " + e.getMessage());
         }
+    }
+
+    // The phone's sound on or off while sharing: { on } -> { audio } (whether it is on now)
+    @PluginMethod
+    public void setAudio(PluginCall call) {
+        boolean on = call.getBoolean("on", false);
+        if (on && android.os.Build.VERSION.SDK_INT >= 29 && getPermissionState("microphone") != PermissionState.GRANTED) {
+            requestPermissionForAlias("microphone", call, "afterMicrophoneForAudio");
+        } else {
+            answerAudio(call, on);
+        }
+    }
+
+    @PermissionCallback
+    private void afterMicrophoneForAudio(PluginCall call) {
+        answerAudio(call, call.getBoolean("on", false));
+    }
+
+    private void answerAudio(PluginCall call, boolean on) {
+        LibertadCaptureService service = LibertadCaptureService.instance;
+        boolean ok = service != null && service.setAudio(on);
+        JSObject r = new JSObject();
+        r.put("audio", on && ok);
+        call.resolve(r);
+    }
+
+    // A keyframe as soon as possible (a viewer joined or lost a frame)
+    @PluginMethod
+    public void keyFrame(PluginCall call) {
+        LibertadCaptureService service = LibertadCaptureService.instance;
+        if (service != null) service.requestKeyFrame();
+        call.resolve();
+    }
+
+    // { bitrate } in bit/s for the encoder while it runs
+    @PluginMethod
+    public void setBitrate(PluginCall call) {
+        LibertadCaptureService service = LibertadCaptureService.instance;
+        Integer bps = call.getInt("bitrate");
+        if (service != null && bps != null && bps > 0) service.setVideoBitrate(bps);
+        call.resolve();
     }
 
     @PluginMethod

@@ -23,6 +23,7 @@ import android.media.MediaFormat;
 import android.media.projection.MediaProjection;
 import android.media.projection.MediaProjectionManager;
 import android.os.Build;
+import android.os.Bundle;
 import android.os.Handler;
 import android.os.HandlerThread;
 import android.os.IBinder;
@@ -66,6 +67,8 @@ public class LibertadCaptureService extends Service {
 
     // Set by the plugin before the service starts. One capture at a time.
     static volatile Listener listener;
+    // The running capture, so the page can switch the phone's sound on and off without starting the share again
+    static volatile LibertadCaptureService instance;
 
     private HandlerThread thread;
     private Handler handler;
@@ -84,6 +87,44 @@ public class LibertadCaptureService extends Service {
     @Override
     public IBinder onBind(Intent intent) {
         return null;
+    }
+
+    @Override
+    public void onCreate() {
+        super.onCreate();
+        instance = this;
+    }
+
+    // The next frame the encoder makes is a keyframe (a viewer lost a frame, or a new one joined). Harmless when called often.
+    void requestKeyFrame() {
+        MediaCodec c = encoder;
+        if (c == null || !running) return;
+        try {
+            Bundle b = new Bundle();
+            b.putInt(MediaCodec.PARAMETER_KEY_REQUEST_SYNC_FRAME, 0);
+            c.setParameters(b);
+        } catch (RuntimeException ignored) { }
+    }
+
+    // A new target bitrate for the running encoder, and for the one a rotation makes next. The page keeps it matched to what the
+    // connections to the viewers can carry.
+    void setVideoBitrate(int bps) {
+        bitrate = Math.max(300000, bps);
+        MediaCodec c = encoder;
+        if (c == null || !running) return;
+        try {
+            Bundle b = new Bundle();
+            b.putInt(MediaCodec.PARAMETER_KEY_VIDEO_BITRATE, bitrate);
+            c.setParameters(b);
+        } catch (RuntimeException ignored) { }
+    }
+
+    // Sound of the phone on or off while the screen is being captured. Returns whether it is on afterwards.
+    synchronized boolean setAudio(boolean on) {
+        if (!running || projection == null) return false;
+        if (on) return audioOn || startAudio();
+        stopAudio();
+        return false;
     }
 
     @Override
@@ -289,12 +330,20 @@ public class LibertadCaptureService extends Service {
             audioOn = true;
             final AudioRecord rec = recorder;
             audioThread = new Thread(() -> {
-                byte[] buf = new byte[chunk];
+                // Read in 20 ms steps but hand over 100 ms at a time: every hand-over is a call through the page bridge,
+                // and 50 of them a second next to the video frames made the picture stutter
+                final int batch = 5;
+                byte[] buf = new byte[chunk * batch];
+                int have = 0;
                 while (audioOn) {
-                    int n = rec.read(buf, 0, chunk);
+                    int n = rec.read(buf, have, chunk);
                     if (n <= 0) { if (n < 0) break; continue; }
-                    Listener l = listener;
-                    if (l != null) l.onAudio(n == chunk ? buf.clone() : java.util.Arrays.copyOf(buf, n));
+                    have += n;
+                    if (have >= chunk * batch) {
+                        Listener l = listener;
+                        if (l != null) l.onAudio(buf.clone());
+                        have = 0;
+                    }
                 }
             }, "libertad-capture-audio");
             audioThread.start();
@@ -311,7 +360,7 @@ public class LibertadCaptureService extends Service {
         else stopForeground(true);
     }
 
-    private void release() {
+    private void stopAudio() {
         audioOn = false;
         if (recorder != null) {
             try { recorder.stop(); } catch (RuntimeException ignored) { }
@@ -319,6 +368,10 @@ public class LibertadCaptureService extends Service {
             recorder = null;
         }
         audioThread = null;
+    }
+
+    private void release() {
+        stopAudio();
         try { if (display != null) display.release(); } catch (RuntimeException ignored) { }
         display = null;
         try { if (projection != null) projection.stop(); } catch (RuntimeException ignored) { }
@@ -344,6 +397,7 @@ public class LibertadCaptureService extends Service {
 
     @Override
     public void onDestroy() {
+        if (instance == this) instance = null;
         running = false;
         release();
         super.onDestroy();

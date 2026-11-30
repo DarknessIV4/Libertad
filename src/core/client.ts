@@ -2,7 +2,7 @@ import { Emitter } from './emitter.ts';
 import { FrameReader, frame, type Codec, type MessageName } from './proto.ts';
 import type { Transport } from './transport.ts';
 
-export const CLIENT_RELEASE = 'Libertad 0.5.0';
+export const CLIENT_RELEASE = 'Libertad 0.6.0';
 const VERSION = { major: 1, minor: 5, patch: 0 };
 const PING_INTERVAL_MS = 15000;
 
@@ -170,6 +170,7 @@ type ClientEvents = {
   voice: (packet: Uint8Array) => void;
   userStats: (stats: any) => void;
   udp: (ok: boolean, rtt: number) => void;
+  version: () => void;
   acl: (acl: ChannelAcl) => void;
   userNames: (names: Map<number, string>) => void;
   permissions: (channelId: number | null, bits: number) => void;
@@ -544,6 +545,8 @@ export class MumbleClient extends Emitter<ClientEvents> {
         } else if (msg.version_v1) {
           this.serverVersionNum = msg.version_v1;
         }
+        // The version can arrive after the login is done; views that gate features on it must re-check
+        this.emit('version');
         break;
       case 'Ping':
         if (msg.timestamp) {

@@ -1,4 +1,5 @@
 import { registerFileStore } from './filestore.ts';
+import { isIgnorable } from './error-noise.ts';
 import { registerTorrent } from './torrent.ts';
 import { registerProfiles } from './profiles.ts';
 import { app, BrowserWindow, desktopCapturer, dialog, globalShortcut, ipcMain, net, screen, shell, session, systemPreferences, type WebContents } from 'electron';
@@ -17,6 +18,8 @@ import { searchGiphy, fetchGif } from './giphy-search.ts';
 import { fetchPublicListWith, pingServer } from './publist.ts';
 import { openTls } from './tls-transport.ts';
 import { registerP2p } from './p2p.ts';
+import { registerDevices } from './devices.ts';
+import { registerDeveloper, devStats } from './developer.ts';
 import { listGpus, planGpu } from './gpu.ts';
 import { udpChannel } from './udp-voice.ts';
 import { registerYoutubeAccount } from './youtube-account.ts';
@@ -121,23 +124,25 @@ app.on('second-instance', () => {
   w.focus();
 });
 
-// Friends and calls run over UTP/UDP, where a peer vanishing mid-handshake (UTP_ECONNRESET and its kin) raises an
-// 'error' on a connection nobody owns yet. That is routine network noise, not a bug: it must not pop up a dialog
-// or take the main process down. Everything else is reported as before.
-const NETWORK_CODES = /^(UTP_|ECONNRESET|ECONNREFUSED|ECONNABORTED|EPIPE|ETIMEDOUT|EHOSTUNREACH|ENETUNREACH|ENETDOWN|EADDRNOTAVAIL|CHANNEL_CLOSED|STREAM_DESTROYED)/;
-function isNetworkNoise(err: unknown): boolean {
-  const e = err as { code?: unknown; message?: unknown; stack?: unknown } | null;
-  const code = typeof e?.code === 'string' ? e.code : '';
-  const text = `${typeof e?.message === 'string' ? e.message : ''}\n${typeof e?.stack === 'string' ? e.stack : ''}`;
-  return NETWORK_CODES.test(code) || /\b(UTP_[A-Z]+|ECONNRESET)\b/.test(text) || /node_modules\/(utp-native|udx-native|hyperdht|@hyperswarm)\b/.test(text) && /ECONN|EPIPE|ETIMEDOUT|reset|closed|destroyed/i.test(text);
-}
+// Friends, calls and torrents talk to other computers: a peer vanishing mid-handshake, or one that sends something just as its torrent is
+// let go, raises an 'error' on a connection nobody owns. That is routine noise, not a bug (see error-noise.ts): it must not pop up a
+// dialog or take the main process down. Everything else is reported as before.
+let errorDialogOpen = false;
 process.on('uncaughtException', err => {
-  if (isNetworkNoise(err)) { console.warn('Ignored network error:', (err as Error)?.message ?? err); return; }
+  devStats.uncaught++;
+  if (isIgnorable(err)) { console.warn('Ignored network error:', (err as Error)?.message ?? err); return; }
   console.error(err);
-  try { dialog.showErrorBox('A JavaScript error occurred in the main process', String((err as Error)?.stack ?? err)); } catch { /* app not ready */ }
+  // dialog.showErrorBox blocks the whole main process until it is closed, and the voice audio runs in it: a call went silent until the
+  // person clicked Ok. This one is asynchronous (the app keeps running while it is open), and one at a time.
+  if (errorDialogOpen) return;
+  errorDialogOpen = true;
+  try {
+    void dialog.showMessageBox({ type: 'error', title: 'Libertad', message: 'A JavaScript error occurred in the main process', detail: String((err as Error)?.stack ?? err), buttons: ['Ok'] })
+      .catch(() => {}).finally(() => { errorDialogOpen = false; });
+  } catch { errorDialogOpen = false; /* app not ready */ }
 });
 process.on('unhandledRejection', reason => {
-  if (isNetworkNoise(reason)) return;
+  if (isIgnorable(reason)) return;
   console.error(reason);
 });
 
@@ -189,6 +194,8 @@ function serveDist(): Promise<string> {
 const disabledFeatures = ['WebRtcHideLocalIpsWithMdns'];
 // Lets the page list and switch the audio tracks of a video (the voice-over menu of Torrent Together)
 app.commandLine.appendSwitch('enable-blink-features', 'AudioVideoTracks');
+// Lets Settings > Developer force a garbage collection in the page to hunt leaks
+app.commandLine.appendSwitch('js-flags', '--expose-gc');
 // Timers and process priority stay at full speed in the background through these switches, not through
 // backgroundThrottling:false. That option also stops Chromium from ever marking the page hidden, so the compositor and
 // the GPU process keep every tile and texture of a window nobody sees (the "Throttle when hidden" saving never happened).
@@ -278,6 +285,7 @@ log('start', { version: app.getVersion(), electron: process.versions.electron, p
 app.on('child-process-gone', (_e, d) => {
   log('child-process-gone', { type: d.type, name: d.name ?? '', reason: d.reason, exitCode: d.exitCode });
   if (d.type === 'Utility' && /audio/i.test(d.name ?? '')) {
+    devStats.audioRestarts++;
     // Every stream the page had on it is dead although the page does not know: it builds its audio again
     for (const w of BrowserWindow.getAllWindows()) if (!w.isDestroyed()) w.webContents.send('audio:serviceGone');
   }
@@ -492,12 +500,21 @@ registerProfiles();
 const torrentEngine = registerTorrent(hardwareAcceleration);
 // A call with a friend (no Mumble connection) still needs the page: see applyHidden and armSleep
 const p2pCall = registerP2p(identities, () => { log('friend call', p2pCall.inCall() ? 'active' : 'ended'); applyHidden('friend call'); });
+registerDevices();
+// Settings > Developer: logs, device and graphics details, test helpers
+registerDeveloper({
+  logFile, log, readSystem, hardwareAcceleration, systemFile,
+  autostart: () => ({ enabled: launchOnStartup(), path: process.platform === 'linux' ? autostartFile : startCommand() }),
+  torrents: () => torrentEngine.debug()
+});
 ipcMain.handle('identities:list', () => identities().list());
 ipcMain.handle('identities:create', (_e, name: string, email: string) => identities().create(String(name), String(email ?? '')));
 ipcMain.handle('identities:import', (_e, bytes: Uint8Array, password: string, name: string) =>
   identities().importP12(new Uint8Array(bytes), String(password ?? ''), String(name ?? '')));
 ipcMain.handle('identities:findMumble', () => identities().findMumbleCertificate().then(f => f && { name: f.name }));
 ipcMain.handle('identities:importMumble', (_e, name: string) => identities().importFromMumble(String(name ?? '')));
+ipcMain.handle('identities:exportShare', (_e, id: string) => identities().exportShare(String(id)));
+ipcMain.handle('identities:importShare', (_e, text: string) => identities().importShare(String(text)));
 ipcMain.handle('identities:setDefault', (_e, id: string) => identities().setDefault(String(id)));
 ipcMain.handle('identities:rename', (_e, id: string, name: string) => identities().rename(String(id), String(name)));
 ipcMain.handle('identities:remove', (_e, id: string) => identities().remove(String(id)));

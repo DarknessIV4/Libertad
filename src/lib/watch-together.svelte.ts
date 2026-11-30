@@ -3,14 +3,14 @@ import type { YtControls } from './yt-controls.ts';
 import { sessions } from './session.svelte.ts';
 import { share } from './share.svelte.ts';
 import { ui } from './ui.svelte.ts';
-import { WATCH, WATCH_DATA_ID, encodeWatchSignal, WatchAssembler, type WatchMode, type WatchPartyMeta, type FileMeta, type StatePayload, type NextPayload } from '../core/watch-together.ts';
+import { WATCH, WATCH_DATA_ID, encodeWatchSignal, WatchAssembler, type WatchMode, type WatchPartyMeta, type FileMeta, type StatePayload, type NextPayload, type ReadyPayload } from '../core/watch-together.ts';
 import { watchFileStream } from '../core/watch-stream.ts';
 import type { Session } from './session.svelte.ts';
 import { getBlob } from './blobstore.ts';
 import { files } from './files.svelte.ts';
 import { validMeta, type FileMeta as SharedFile } from '../core/file-transfer.ts';
 import { validTorrentMeta, validTorrentQueue, type TorrentMeta } from '../core/torrent-meta.ts';
-import { desktop } from './native.ts';
+import { torrentApi } from './native.ts';
 import { store } from './settings.svelte.ts';
 
 export type { WatchMode };
@@ -290,6 +290,7 @@ class WatchTogether {
 
   // Plugin data needs a 1.4 server; older ones would not pass the signals on
   supported(s: Session): boolean {
+    void s.tick; // reactive: the server version can arrive after login
     return !!s.client && s.client.serverVersionNum >= 0x010400;
   }
 
@@ -1195,6 +1196,54 @@ class WatchTogether {
     await this.sendWatchSignal(WATCH.next, { index, rev } satisfies NextPayload, s, undefined, true);
   }
 
+  // Torrent together: who has their copy ready to play, by session number. Someone who has not said is not listed.
+  peerReady = $state<Record<number, { ready: boolean; pct?: number }>>({});
+  private mine = { ready: false, pct: 0 };
+  private reportedAt = 0;
+  private reportTimer: ReturnType<typeof setTimeout> | undefined;
+
+  // This computer's own download is ready (or not): everybody in the party is told
+  // `ready`: it can be played now, whether or not it is all downloaded; `pct`: how much of the video is downloaded
+  setTorrentReady(ready: boolean, pct = 0): void {
+    const s = this.cur();
+    const party = this.getParty(s);
+    if (!party || party.meta.mode !== 3 || this.getState(s) !== 'watching' || !s.self) return;
+    pct = Math.max(0, Math.min(100, Math.floor(pct)));
+    const known = this.peerReady[s.self.session];
+    if (known && known.ready === ready && known.pct === pct) return;
+    const flipped = !known || known.ready !== ready;
+    this.mine = { ready, pct };
+    this.peerReady = { ...this.peerReady, [s.self.session]: { ready, pct } };
+    // A change of ready goes out at once; the percentage at most once a second (the last one always follows)
+    clearTimeout(this.reportTimer);
+    const wait = flipped ? 0 : this.reportedAt + 1000 - Date.now();
+    const send = () => {
+      this.reportTimer = undefined;
+      const now = this.cur();
+      const p = this.getParty(now);
+      if (!p || p.meta.mode !== 3 || this.getState(now) !== 'watching') return;
+      this.reportedAt = Date.now();
+      void this.sendWatchSignal(WATCH.ready, { ...this.mine, idx: p.currentIndex } satisfies ReadyPayload, now);
+    };
+    if (wait > 0) this.reportTimer = setTimeout(send, wait); else send();
+  }
+
+  // Somebody who just joined hears how ours is going; they cannot have heard it before
+  private sendReadyTo(s: Session, to: number): void {
+    const party = this.getParty(s);
+    if (!party || party.meta.mode !== 3 || this.getState(s) !== 'watching' || !s.self) return;
+    if (this.peerReady[s.self.session] === undefined) return;
+    void this.sendWatchSignal(WATCH.ready, { ...this.mine, idx: party.currentIndex } satisfies ReadyPayload, s, [to]);
+  }
+
+  private handleReady(s: Session, body: ReadyPayload, fromSession: number): void {
+    const party = this.getParty(s);
+    if (!party || party.meta.mode !== 3 || this.getState(s) !== 'watching') return;
+    if (!body || typeof body.ready !== 'boolean' || body.idx !== party.currentIndex) return;
+    const pct = typeof body.pct === 'number' && Number.isFinite(body.pct) ? Math.max(0, Math.min(100, Math.floor(body.pct))) : undefined;
+    this.peerReady = { ...this.peerReady, [fromSession]: { ready: body.ready, pct } };
+  }
+
   private handleNextTorrent(s: Session, body: NextPayload, fromSession: number) {
     const party = this.getParty(s);
     if (!party || this.getState(s) !== 'watching' || !party.participants.includes(fromSession)) return;
@@ -1213,6 +1262,9 @@ class WatchTogether {
     const prev = party.meta.torrent;
     const next = queue[index];
     party.currentIndex = index;
+    // Everybody starts on the new link: loading, until each says otherwise
+    this.mine = { ready: false, pct: 0 };
+    this.peerReady = Object.fromEntries(party.participants.map(p => [p, { ready: false, pct: 0 }]));
     party.meta = { ...party.meta, torrent: next, title: (next.fileName.split('/').pop() ?? next.name).slice(0, 300) };
     party.positionMs = 0;
     party.playing = false;
@@ -1222,7 +1274,7 @@ class WatchTogether {
     const newRev = Math.max(rev ?? 0, (cur?.rev ?? 0) + 1);
     this.setSyncState(s, { rev: newRev, origin: party.hostSession, playing: false, positionMs: 0, at: party.at, rate: cur?.rate });
     // The finished one is no longer shared or kept, unless a later link is a file of the same torrent
-    if (prev && !queue.slice(index).some(q => q.infoHash === prev.infoHash)) void desktop?.torrent?.stop(prev.infoHash).catch(() => {});
+    if (prev && !queue.slice(index).some(q => q.infoHash === prev.infoHash)) void torrentApi?.stop(prev.infoHash).catch(() => {});
     return newRev;
   }
 
@@ -1298,6 +1350,8 @@ class WatchTogether {
         this.handleStart(s, body as any, fromSession);
         break;
       case WATCH.join:
+        // A newcomer cannot have heard how our download is going
+        if (!isSelf) this.sendReadyTo(s, fromSession);
         this.handleJoin(s, fromSession, body as { note?: boolean });
         break;
       case WATCH.leave:
@@ -1328,6 +1382,9 @@ class WatchTogether {
         break;
       case WATCH.playlist:
         if (!isSelf) this.handlePlaylist(s, body as any, fromSession);
+        break;
+      case WATCH.ready:
+        if (!isSelf) this.handleReady(s, body as ReadyPayload, fromSession);
         break;
       case WATCH.next:
         if (!isSelf) this.handleNextTorrent(s, body as NextPayload, fromSession);
@@ -1559,7 +1616,7 @@ class WatchTogether {
     // Torrent together: whoever is done with the party stops downloading and sharing the torrent
     const meta = this.getParty(s)?.meta;
     for (const hash of new Set([...(meta?.queue ?? []), ...(meta?.torrent ? [meta.torrent] : [])].map(t => t.infoHash))) {
-      void desktop?.torrent?.stop(hash).catch(() => {});
+      void torrentApi?.stop(hash).catch(() => {});
     }
     // A viewer of a streamed picture lets go of it whichever way the party ended
     const viewed = this.getParty(s);
@@ -1573,6 +1630,10 @@ class WatchTogether {
     // where the old one stopped plus the time that has passed since
     this.syncState.delete(s);
     this.storedState.delete(s);
+    this.peerReady = {};
+    this.mine = { ready: false, pct: 0 };
+    clearTimeout(this.reportTimer);
+    this.reportTimer = undefined;
     this.pendingSeek = false;
     this.latencyEstimate = 0;
     this.expectedSeekMs = null;
@@ -1911,6 +1972,10 @@ class WatchTogether {
 
     party.participants = party.participants.filter(ses => ses !== fromSession);
     this.setParty(s, party);
+    if (fromSession in this.peerReady) {
+      const { [fromSession]: _gone, ...rest } = this.peerReady;
+      this.peerReady = rest;
+    }
 
     // Host leaving does NOT end the session for everyone - only end() does that
     // Host can leave and rejoin without affecting other participants

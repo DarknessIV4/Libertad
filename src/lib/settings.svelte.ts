@@ -75,6 +75,7 @@ export interface Settings {
   stunServer: string;     // helps screen sharing connect through routers; empty contacts nobody
   shareNoticeSeen: boolean; // the note that screen sharing reveals IP addresses was confirmed
   hints: boolean;         // tooltips (title attributes) when resting the pointer on buttons
+  developerMenu: boolean;  // desktop app: Settings > Developer is shown (the switch is the last item of Settings > System)
   connectOnStart: boolean; // at app start, connect to the server and channel you were last in
   subtitleLang: string;   // Torrent Together: the subtitle language to start with ('' = the system's languages, 'off' = none)
   subtitleSize: number;   // Torrent Together: subtitle text size, percent of the normal size
@@ -146,6 +147,7 @@ const defaults: Settings = {
   stunServer: '',
   shareNoticeSeen: false,
   hints: false,
+  developerMenu: false,
   connectOnStart: false,
   subtitleLang: '',
   subtitleSize: 100,

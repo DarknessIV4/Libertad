@@ -132,7 +132,7 @@ export function streamsToFound(streams: readonly AddonStream[]): FoundTorrent[] 
     seen.add(torrent.infoHash);
     const stats = readStats(s.title ?? '');
     const lines = (s.title ?? '').split('\n');
-    const flags = lines.find(l => /\p{Regional_Indicator}/u.test(l) && !/[👤💾⚙]/u.test(l)) ?? '';
+    const flags = lines.find(l => /\uD83C[\uDDE6-\uDDFF]/.test(l) && !/[👤💾⚙]/u.test(l)) ?? '';
     out.push({
       torrent, provider: stats.provider, seeders: stats.seeders, size: stats.size || torrent.size,
       quality: clip((s.name ?? '').split('\n').slice(1).join(' '), 30), languages: clip(flags, 40), title: clip(lines[0], 200) || torrent.name

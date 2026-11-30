@@ -1,5 +1,6 @@
 <script lang="ts">
   import { untrack, onDestroy } from 'svelte';
+  import { soundMenu } from '../lib/sound-menu.ts';
   import { titlebar } from '../lib/titlebar.svelte.ts';
   import Icon from './Icon.svelte';
   import Avatar from './Avatar.svelte';
@@ -349,8 +350,8 @@
     <div class="side" data-dir={shown.l} class:pulling={pulling.l}>
       <button class="round" class:live={sharingNow} disabled={!sharingNow && !canShare} aria-pressed={sharingNow}
         aria-label={screenOn ? 'Stop sharing your screen' : cameraOn ? 'Stop sharing your camera' : 'Share your screen or camera'}
-        title={screenOn ? 'Stop sharing your screen' : cameraOn ? 'Stop sharing your camera' : 'Share your screen or camera'}
-        onclick={() => callMedia.toggle(cameraOn ? 'camera' : 'screen')}><Icon name="screen" size={20} /></button>
+        title={screenOn ? 'Stop sharing your screen (right-click or hold for sound)' : cameraOn ? 'Stop sharing your camera' : 'Share your screen or camera'}
+        onclick={() => callMedia.toggle(cameraOn ? 'camera' : 'screen')} oncontextmenu={e => soundMenu(e, screenOn)}><Icon name="screen" size={20} /></button>
       <button class="round watchbtn" class:live={watchOn} class:invite={watchInvite} disabled={!watchOn && !watchInvite && !canShare} aria-pressed={watchOn}
         aria-label={watchOn ? (watchTogether.isHostWithParty ? 'End watch together' : 'Leave watch together') : watchInvite ? 'Join watch together' : 'Start a watch together'}
         title={watchOn ? (watchTogether.isHostWithParty ? 'End watch together' : 'Leave watch together') : watchInvite ? `Join watch together with ${who}` : 'Start a watch together'}

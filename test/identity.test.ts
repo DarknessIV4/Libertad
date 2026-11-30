@@ -68,3 +68,33 @@ test('imports the desktop Mumble client certificate', async () => {
     }
   }
 });
+
+test('an identity shared as a QR code arrives with the same certificate, key and name', async () => {
+  const from = new IdentityStore(tmp());
+  const made = await from.create('Phone twin', 'a@example.com');
+  await from.rename(made.id, 'Renamed here');
+  const text = await from.exportShare(made.id);
+  assert.ok(text.startsWith('LIBERTAD-ID1:'));
+  assert.ok(text.length < 1800, `the code holds ${text.length} characters: too many for an easy scan`);
+
+  const to = new IdentityStore(tmp());
+  const got = await to.importShare(text);
+  assert.equal(got.fingerprint, made.fingerprint);
+  assert.equal(got.name, 'Renamed here');
+  // The key works: a backup made from the imported copy opens and is the same certificate
+  const { bytes } = await to.exportP12(got.id, 'hunter22');
+  assert.equal(identityFromP12(bytes, 'hunter22').fingerprint, made.fingerprint);
+  // Scanning the same code twice does not make a second copy
+  await assert.rejects(() => to.importShare(text), /already stored/);
+});
+
+test('a QR code that is not a Libertad identity, or is damaged, is refused', async () => {
+  const store = new IdentityStore(tmp());
+  const made = await store.create('x', '');
+  const text = await store.exportShare(made.id);
+  const other = new IdentityStore(tmp());
+  for (const bad of ['', 'https://example.com', 'LIBERTAD-ID1:', 'LIBERTAD-ID1:AAAA', text.slice(0, -30), text.slice(0, 40) + 'AAAA' + text.slice(44)]) {
+    await assert.rejects(() => other.importShare(bad), /not a Libertad identity|damaged/, bad.slice(0, 30));
+  }
+  assert.equal((await other.list()).identities.length, 0);
+});

@@ -1,9 +1,12 @@
 <script lang="ts">
+  import { untrack } from 'svelte';
   import Icon from './Icon.svelte';
   import Avatar from './Avatar.svelte';
   import { p2p } from '../lib/p2p.svelte.ts';
   import { followPointer } from '../lib/popout-follow.ts';
   import { desktop } from '../lib/native.ts';
+  import { share } from '../lib/share.svelte.ts';
+  import ShareSoundPanel from './ShareSoundPanel.svelte';
 
   // The call bar as a window of its own, over every window on the desktop (opened by CallBar when it is dragged out of the app).
   // Like the bar inside the app it is just the friend's picture; the buttons come out beside it while the mouse is over it. The window
@@ -11,10 +14,14 @@
   let { who, callKey, clock, ondock }: { who: string; callKey: string; clock: string; ondock: () => void } = $props();
 
   const WINDOW = 'libertad-overlay';
-  // The picture's box (CallBar opens the window this size) and the buttons' panel beside it: four buttons of 40px, three gaps of 8px,
-  // 8px of padding on both ends, and a border on the far end
+  // The picture's box (CallBar opens the window this size) and the buttons' panel beside it: four buttons of 40px (five while a screen
+  // is shared: its button comes in), a gap of 8px between them, 8px of padding on both ends, and a border on the far end
   const BAR = 56;
-  const SIDE_W = 4 * 40 + 3 * 8 + 16 + 1;
+  // While a screen is shared its button is here: click stops sharing, right-click opens the sound panel under the bar
+  const screenOn = $derived(!!share.stream && share.kind === 'screen');
+  const sideW = $derived((screenOn ? 5 : 4) * 40 + (screenOn ? 4 : 3) * 8 + 16 + 1);
+  let soundOpen = $state(false);
+  let panelH = $state(0);
 
   let frame = $state<HTMLElement>();
   let pfp = $state<HTMLElement>();
@@ -26,12 +33,13 @@
   let busy = false;
   let leaveTimer: ReturnType<typeof setTimeout> | undefined;
 
-  async function resize(width: number, to: 'auto' | 'left' | 'right'): Promise<'left' | 'right'> {
+  // height: the picture's, and under it the sound panel while that is open
+  async function resize(width: number, to: 'auto' | 'left' | 'right', height = BAR): Promise<'left' | 'right'> {
     try {
-      if (desktop?.resizePopout) return await desktop.resizePopout(WINDOW, width, BAR, to);
+      if (desktop?.resizePopout) return await desktop.resizePopout(WINDOW, width, height, to);
       // In a browser: the window's own outer size is bigger than its page by the browser's frame
       const w = frame?.ownerDocument.defaultView;
-      if (w) w.resizeTo(width + (w.outerWidth - w.innerWidth), BAR + (w.outerHeight - w.innerHeight));
+      if (w) w.resizeTo(width + (w.outerWidth - w.innerWidth), height + (w.outerHeight - w.innerHeight));
     } catch (err) { console.warn('[popout] resize failed', err); }
     return to === 'left' ? 'left' : 'right';
   }
@@ -39,7 +47,7 @@
     clearTimeout(leaveTimer);
     if (out || busy || dragging) return;
     busy = true;
-    const s = await resize(BAR + SIDE_W, 'auto');
+    const s = await resize(BAR + sideW, 'auto', BAR + (soundOpen ? panelH : 0));
     busy = false;
     // The pointer went away (or took hold of the bar) while the window was growing
     if (!pointerIn || dragging) { void resize(BAR, s); return; }
@@ -48,7 +56,8 @@
   }
   function hide() {
     clearTimeout(leaveTimer);
-    if (!out) return;
+    // The sound panel stays until it is closed: it has things to choose in it
+    if (!out || soundOpen) return;
     out = false;
     void resize(BAR, side);
   }
@@ -56,6 +65,15 @@
   // A short wait before the buttons go back in, so a pointer that slips off the edge for a moment does not make the window flicker
   const leave = () => { pointerIn = false; clearTimeout(leaveTimer); leaveTimer = setTimeout(hide, 120); };
   $effect(() => () => clearTimeout(leaveTimer));
+  const closeSound = () => { soundOpen = false; if (!pointerIn) leave(); };
+  // The buttons are out: the window follows the screen button coming or going, and the sound panel opening or changing size
+  $effect(() => {
+    if (!out) return;
+    const w = BAR + sideW, h = BAR + (soundOpen && screenOn ? panelH : 0);
+    untrack(() => { void resize(w, side, h); });
+  });
+  // The share ended: nothing to show
+  $effect(() => { if (!screenOn && soundOpen) closeSound(); });
 
   // The bar is moved by the app itself, not by the window manager's own window drag (-webkit-app-region). A native drag gives the page
   // no events at all, so the app could only guess that it was over, from the next mouse move, and a bar let go over the app only went
@@ -65,7 +83,7 @@
     const el = frame;
     if (!el) return;
     const down = (e: PointerEvent) => {
-      if (e.button !== 0 || (e.target as Element | null)?.closest?.('button')) return;
+      if (e.button !== 0 || (e.target as Element | null)?.closest?.('button, .sound')) return;
       const w = el.ownerDocument.defaultView;
       if (!w) return;
       const id = e.pointerId, sx = e.clientX, sy = e.clientY;
@@ -84,7 +102,7 @@
         const dx = sx - (box?.left ?? 0) + 4, dy = sy - (box?.top ?? 0) + 4;
         dragging = true;
         clearTimeout(leaveTimer);
-        if (out) { out = false; await resize(BAR, side); }
+        if (out) { out = false; soundOpen = false; await resize(BAR, side); }
         followPointer(el, id, [{ name: WINDOW, w, dx, dy }], inside => {
           dragging = false;
           if (inside) ondock();
@@ -121,11 +139,18 @@
         <button class="round" class:on={p2p.deafened} aria-label={p2p.deafened ? 'Undeafen' : 'Deafen'} title={p2p.deafened ? 'Undeafen' : 'Deafen'} onclick={() => p2p.setDeafened(!p2p.deafened)}>
           <Icon name={p2p.deafened ? 'headphones-off' : 'headphones'} size={20} />
         </button>
+        {#if screenOn}
+          <button class="round live" aria-label="Stop sharing your screen" title="Stop sharing your screen (right-click for sound)" onclick={() => share.stop()}
+            oncontextmenu={e => { e.preventDefault(); soundOpen = !soundOpen; }}><Icon name="screen" size={20} /></button>
+        {/if}
         <button class="round end" aria-label="End call" title="End call" onclick={() => p2p.hangUp()}><Icon name="phone-off" size={20} /></button>
         <button class="round" aria-label="Back into the app" title="Back into the app" onclick={ondock}><Icon name="popout" size={18} /></button>
       </div>
     {/if}
   </div>
+  {#if out && screenOn && soundOpen}
+    <div class="sound" bind:clientHeight={panelH}><ShareSoundPanel closable onclose={closeSound} /></div>
+  {/if}
 </div>
 
 <style>
@@ -161,4 +186,11 @@
   .round:hover { background: var(--bg-hover); }
   .round.on { background: var(--danger); color: #fff; }
   .round.end { background: var(--danger); color: #fff; }
+  .round.live { background: var(--speaking); color: var(--bg-0); }
+  /* The sound panel, under the picture and its buttons: the window grows to hold it */
+  .sound {
+    position: absolute; top: 56px; left: 0; right: 0; cursor: default; box-sizing: border-box;
+    background-color: color-mix(in srgb, var(--bg-2) var(--panel-solid, 100%), transparent);
+    border: 1px solid var(--line-strong); border-top: 0;
+  }
 </style>

@@ -37,8 +37,15 @@ export interface WtClient {
 // WebTorrent empties the torrent's store on destroy, but a peer request that is already buffered
 // is still handled afterwards and crashes with "Cannot read properties of null (reading 'get')".
 // Stop listening to the peers before destroying.
+// The same goes for a peer that is still connecting (an encrypted one finishing its padding): its handshake reads the torrent's client,
+// which is null once the torrent is destroyed ("Cannot read properties of null (reading 'dht')").
 export function silencePeers(t: WtTorrent) {
-  for (const w of t.wires ?? []) { try { w.removeAllListeners('request'); w.destroy(); } catch { /* already gone */ } }
+  const wires = new Set<{ removeAllListeners(e: string): unknown; destroy(): unknown }>(t.wires ?? []);
+  const peers = (t as unknown as { _peers?: Record<string, { wire?: typeof wires extends Set<infer W> ? W : never }> })._peers;
+  for (const p of Object.values(peers ?? {})) if (p?.wire) wires.add(p.wire);
+  for (const w of wires) {
+    try { w.removeAllListeners('request'); w.removeAllListeners('handshake'); w.destroy(); } catch { /* already gone */ }
+  }
 }
 export type WtConstructor = new (opts?: object) => WtClient;
 
@@ -415,7 +422,8 @@ export function createTorrentEngine(opts: EngineOptions) {
   // What is in the played file, and where its converted form is served from (null: nothing can convert it here)
   async function probe(infoHash: string, fileIdx: number): Promise<{ info: MediaInfo | null; hls: string | null }> {
     const tc = opts.transcoder;
-    if (!tc || !fileOf(torrents.get(infoHash), fileIdx)) return { info: null, hls: null };
+    if (!tc) { console.warn('[transcode] probe: no transcoder is set up'); return { info: null, hls: null }; }
+    if (!fileOf(torrents.get(infoHash), fileIdx)) { console.warn(`[transcode] probe: ${infoHash}:${fileIdx} is not an active torrent file (known: ${[...torrents.keys()].join(', ') || 'none'})`); return { info: null, hls: null }; }
     const srv = await ensureServer();
     const base = `http://127.0.0.1:${srv.port}/${srv.token}/${infoHash}/${fileIdx}`;
     const info = await tc.probe(`${infoHash}:${fileIdx}`, base);
@@ -581,7 +589,18 @@ export function createTorrentEngine(opts: EngineOptions) {
     await fs.rm(opts.root, { recursive: true, force: true });
   }
 
-  return { inspect, play, probe, stats, fileFacts, embeddedTracks, embeddedScan, embeddedStop, stop, release, shutdown, isVideoName };
+  // What Settings > Developer shows: the torrents held right now, the port, and the transcode jobs running
+  async function debug() {
+    const client = clientP ? await clientP.catch(() => null) : null;
+    return {
+      started: !!client,
+      port: (client as unknown as { torrentPort?: number } | null)?.torrentPort ?? 0,
+      torrents: [...torrents.values()].map(e => ({ name: e.t.name || e.t.infoHash, peers: e.t.numPeers, down: e.t.downloadSpeed, up: e.t.uploadSpeed, ready: e.t.ready })),
+      transcodeJobs: (opts.transcoder as unknown as { active?: () => number } | null | undefined)?.active?.() ?? 0
+    };
+  }
+
+  return { debug, inspect, play, probe, stats, fileFacts, embeddedTracks, embeddedScan, embeddedStop, stop, release, shutdown, isVideoName };
 }
 
 export type TorrentEngine = ReturnType<typeof createTorrentEngine>;

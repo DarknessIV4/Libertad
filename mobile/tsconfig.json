@@ -1,5 +1,5 @@
 {
   "extends": "../tsconfig.json",
   "compilerOptions": { "types": ["node"], "lib": ["ES2022", "DOM"] },
-  "include": ["./**/*", "../src/lib/native-android.ts", "../src/lib/android-capture.ts"]
+  "include": ["./**/*", "../src/lib/native-android.ts", "../src/lib/android-capture.ts", "../src/types/hyperdht.d.ts"]
 }

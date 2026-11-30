@@ -50,25 +50,26 @@ Open **Friends** on the start screen, choose **View Code**, and send your code t
 | Linux, any distribution | `Libertad-x86_64.AppImage` (make it executable, then run it) |
 | Debian, Ubuntu | `Libertad-amd64.deb` |
 | Linux, portable | `Libertad-x64.tar.gz` (includes `install.sh` and `uninstall.sh`) |
-| Android | `Libertad.apk` (under development) |
+| Android | `Libertad.apk` |
 
 Settings and identities live in `~/.config/Libertad`; back up your identity before uninstalling. There is no macOS build yet; it can be built on a Mac from source.
 
-## Android (under development)
+## Android (Works Under my tests)
 
-The Android version is **still under development**. It is the same app in a Capacitor WebView with a Node backend. Right now it supports:
+The Android version is **Up Do date** with the desktop version. It is the same app in a Capacitor WebView with a Node backend. Right now it supports:
 
-- **Mumble servers only.** Friends, private calls, file sharing and torrents are not on Android yet.
-- **Screen share: watching only.** You can watch someone's screen, but not share your phone's screen yet.
+- **Mumble servers.** Works with mumble servers normally like any other mumble client.
+- **Friend Calling.** Supports friend calling now, can run discovery in the background to recieve calls while the app is closed.
+- **Screen share.** You can watch someone's screen, and share your own screen.
 - **Camera** sharing from the phone.
 - **YouTube Watch Together**, in sync with everyone in the room.
+- **Torrent Together.** You can now watch torrents with others normally.
 - **Picture-in-picture**: a camera, share or video keeps playing in a small window when you leave the app, and the connection stays alive in the background.
+- **Sync With desktop** you can now sync it with desktop or other mobiles with a QR code.
 
 | Rooms interface | Camera | Watching a screen share | YouTube Watch Together | Picture-in-picture |
 |:---:|:---:|:---:|:---:|:---:|
 | <img src="mobile/docs/screenshots/server-ui.jpg" width="150" alt="Rooms interface on a phone"> | <img src="mobile/docs/screenshots/camera.jpg" width="150" alt="Sharing the phone camera"> | <img src="mobile/docs/screenshots/watch-share.jpg" width="150" alt="Watching a screen share"> | <img src="mobile/docs/screenshots/youtube-together.jpg" width="150" alt="YouTube Watch Together"> | <img src="mobile/docs/screenshots/pip-mobile.jpg" width="150" alt="Picture-in-picture over the home screen"> |
-
-There is no Android release yet. To try it, build it yourself (see [Building](#building)); this needs **JDK 21**. It is a debug build for sideloading and has only been tried on a few devices. See [`mobile/README.md`](mobile/README.md) for how it works and what is untested.
 
 ## Everything else it does
 
@@ -130,6 +131,7 @@ There is no Android release yet. To try it, build it yourself (see [Building](#b
 - **Some extras only work between Libertad users:** screen and camera sharing, Watch Together, text channels, profile backgrounds, `@all` mentions and players for shared files. Everyone else sees a normal channel, a normal link, or nothing.
 - **Not in Libertad yet:** push to talk while in the background, whisper and shout, positional audio, the in-game overlay, recording, and the ban list and registered-user editors.
 - **Back up your identity.** It is how servers recognize you.
+- **Sync your mobile** Syncs wioth mobiles correctly.
 
 ### STUN and relay
 
@@ -148,10 +150,12 @@ Files go directly between Libertad users over encrypted WebRTC, with no file hos
 - Server certificates are pinned on first connect; if one changes, Libertad stops before sending your password.
 - Chats don't phone home: media is only loaded from hosts you add, and YouTube players are off by default.
 - Strict content security policy, and all message HTML is sanitized.
+- Most features that expose your ip or information about you, has an acception to use one time before being enabled
+- Background Features and auto stuff, are mostly off by default, you have to enable them manually.
 
 ### Roadmap
 
-- Finish the Android version: friends, calls, file sharing and sharing the phone screen
+- Finish the Android version: new UI.
 - System-wide push to talk and whisper/shout
 - Rich chat between Libertad users: replies, reactions, typing indicators
 - Better file sharing and screen sharing (every extra viewer currently splits your upload)
@@ -178,7 +182,7 @@ Start from a clean tree for each target, since the three builds use different na
 **Linux** (AppImage, .deb and .tar.gz):
 
 ```bash
-rm -rf node_modules dist dist-electron release
+rm -rf node_modules dist dist-electron
 npm install --foreground-scripts
 npm run dist:linux
 ```
@@ -200,7 +204,7 @@ npx cap run android                                    # optional: install and r
 **Windows installer, built on Linux** (needs Wine):
 
 ```bash
-rm -rf node_modules dist dist-electron release
+rm -rf node_modules dist dist-electron
 npm_config_platform=win32 npm_config_arch=x64 npm install --foreground-scripts
 npm run dist:win
 ```

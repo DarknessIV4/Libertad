@@ -6,11 +6,15 @@ import { SHARE, SHARE_DATA_ID, encodeShare, ShareAssembler, type ShareType } fro
 import type { User } from '../core/client.ts';
 import type { Session } from './session.svelte.ts';
 import { desktop } from './native.ts';
+import { isAndroid } from './platform.ts';
 import { rtcConfig, gathered, unmaskLocal, describeIce } from './ice.ts';
 import { store } from './settings.svelte.ts';
 import { ui } from './ui.svelte.ts';
 import { sounds } from './audio/sounds.svelte.ts';
-import { NO_CAP, parseCap, capFps, capScale, type ViewerCap } from './stream-quality.ts';
+import { soundInfo, captureSound, releaseSound, type SoundInfo } from './share-sound.ts';
+import { NO_CAP, parseCap, capFps, capScale, isCapped, type ViewerCap } from './stream-quality.ts';
+import { androidVideo } from './android-capture.ts';
+import { RawSender, RawReceiver, RAW_LABEL, rawDecodable, type Row } from './raw-video.ts';
 
 // Every viewer is a separate upload from the sharer
 const MAX_VIEWERS = 8;
@@ -155,6 +159,14 @@ class ScreenShare {
   dialog = $state.raw<Session | null>(null);
   private usesVirtualMic = false;
   private cfg: ShareSettings = shareSettings();
+  // The sound of a screen share can be switched on and off while it runs (the screen button's menu). What can capture it here
+  // (null for a camera, or before it is known), what is being sent now ('' none, 'all', or 'app:<name>'), and the screen or window
+  // that was picked (some systems tie the sound to it)
+  sound = $state.raw<SoundInfo | null>(null);
+  soundChoice = $state('');
+  soundBusy = $state(false);
+  private sourceId = '';
+  private soundReady: Promise<void> = Promise.resolve();
 
   private peers = new Map<number, RTCPeerConnection>();
   private watchPcs = new Map<number, RTCPeerConnection>();
@@ -167,6 +179,7 @@ class ScreenShare {
 
   // Plugin data needs a 1.4 server; older ones would not pass the signals on
   supported(s: Session): boolean {
+    void s.tick; // reactive: the server version can arrive after login
     return !!s.client && s.client.serverVersionNum >= 0x010400 && typeof RTCPeerConnection !== 'undefined';
   }
 
@@ -206,7 +219,7 @@ class ScreenShare {
     const no = all.filter(id => !yes.includes(id));
     this.send(s, yes, SHARE.on, this.kind);
     this.send(s, no, SHARE.off);
-    for (const id of no) { this.caps.delete(id); this.dropPeer(id); }
+    for (const id of no) { this.forget(id); this.dropPeer(id); }
   }
 
   // The switch in the sharing dialog was changed
@@ -248,7 +261,7 @@ class ScreenShare {
   }
 
   // The dialog hands over what it captured
-  go(s: Session, stream: MediaStream, usesVirtualMic: boolean, kind: ShareKind = 'screen'): void {
+  go(s: Session, stream: MediaStream, usesVirtualMic: boolean, kind: ShareKind = 'screen', extra: { soundChoice?: string; sourceId?: string } = {}): void {
     this.dialog = null;
     // Disconnected while the dialog was open
     if (!s.client) {
@@ -264,17 +277,26 @@ class ScreenShare {
       // The dialog may have captured before the frame rate was changed there
       t.applyConstraints({ frameRate: { ideal: this.cfg.fps } }).catch(() => {});
       // Prefer FPS: motion, the encoder favours smoothness. Prefer quality: detail, it favours sharp text.
-      t.contentHint = this.cfg.mode === 'fps' ? 'motion' : 'detail';
+      t.contentHint = kind === 'camera' || this.cfg.mode === 'fps' ? 'motion' : 'detail';
       // The system's "stop sharing" control
       t.addEventListener('ended', () => this.stop());
     }
     this.usesVirtualMic = usesVirtualMic;
+    this.sourceId = extra.sourceId ?? '';
+    this.soundChoice = stream.getAudioTracks().length ? (extra.soundChoice || 'all') : '';
+    this.sound = null;
+    this.soundBusy = false;
+    // Known a moment later; a viewer's connection waits for it (offerTo) so it is made with room for sound
+    this.soundReady = kind === 'screen'
+      ? soundInfo().then(i => { if (this.stream === stream) this.sound = i; }).catch(() => {})
+      : Promise.resolve();
     this.kind = kind;
     this.mirror = kind === 'camera' && stream.getVideoTracks()[0]?.getSettings().facingMode !== 'environment';
     this.cameras = 0;
     if (kind === 'camera') navigator.mediaDevices.enumerateDevices().then(d => { this.cameras = d.filter(x => x.kind === 'videoinput').length; }).catch(() => {});
     this.host = s;
     this.stream = stream;
+    this.syncRaw();
     this.idle = false;
     this.codecPick = null;
     if (kind === 'screen') {
@@ -284,6 +306,56 @@ class ScreenShare {
     this.announce(s);
     s.setSharing(s.client.session!, kind);
     sounds.play('shareStarted');
+  }
+
+  // A screen share whose sound can be switched while it runs
+  canSound(): boolean {
+    return !!this.stream && this.kind === 'screen' && !!this.sound && this.sound.audio !== 'none';
+  }
+
+  // Sound on, off, or another program's, without starting the share again. choice: '' none, 'all', or 'app:<name>'.
+  // Viewers keep their connection: the sound goes through the audio line every offer already has.
+  async setSound(choice: string): Promise<void> {
+    const stream = this.stream;
+    if (!stream || !this.canSound() || this.soundBusy) return;
+    this.soundBusy = true;
+    this.error = '';
+    const info = this.sound!;
+    const audioSenders = () => [...this.peers.values()].flatMap(pc => pc.getTransceivers().filter(t => t.receiver.track.kind === 'audio').map(t => t.sender));
+    try {
+      // What is sent now goes first (a capture that is replaced has to end before the next one starts)
+      const old = stream.getAudioTracks();
+      if (old.length) {
+        await Promise.all(audioSenders().map(x => x.replaceTrack(null).catch(() => {})));
+        for (const t of old) { stream.removeTrack(t); t.stop(); }
+        const virtual = this.usesVirtualMic;
+        this.usesVirtualMic = false;
+        await releaseSound(info, virtual);
+        this.soundChoice = '';
+      }
+      if (!choice) return;
+      const got = await captureSound(info, choice, this.sourceId);
+      // Stopped sharing while the capture was starting
+      if (this.stream !== stream) {
+        got.track.stop();
+        await releaseSound(info, got.usesVirtualMic);
+        return;
+      }
+      this.usesVirtualMic = got.usesVirtualMic;
+      stream.addTrack(got.track);
+      got.track.addEventListener('ended', () => { if (stream.getAudioTracks().includes(got.track)) void this.setSound(''); });
+      const senders = audioSenders();
+      const failed = (await Promise.all(senders.map(x => x.replaceTrack(got.track).then(() => false, () => true)))).filter(Boolean).length;
+      this.soundChoice = choice;
+      if (failed) this.error = 'Some viewers did not get the sound. They can leave and watch again.';
+    } catch (e) {
+      const name = (e as Error).name;
+      // Not choosing anything in the browser's picker is not an error
+      if (name !== 'NotAllowedError' && name !== 'AbortError') this.error = `Could not share the sound: ${(e as Error).message}`;
+      this.soundChoice = '';
+    } finally {
+      this.soundBusy = false;
+    }
   }
 
   // The next camera of this device (front and back on a phone), without interrupting the stream
@@ -421,6 +493,9 @@ class ScreenShare {
       const caps = (navigator as unknown as { mediaCapabilities?: { encodingInfo(c: unknown): Promise<{ supported: boolean; powerEfficient: boolean }> } }).mediaCapabilities;
       if (!caps) return null;
       const c = this.cfg;
+      // The Android WebView does not report its MediaCodec encoder as power efficient, but H.264 is the one it can do in hardware
+      // (it is not offered at all when the phone has none, and then the default order stays)
+      if (isAndroid()) return 'video/H264';
       for (const mime of ['video/H264', 'video/VP9', 'video/VP8']) {
         try {
           const info = await caps.encodingInfo({ type: 'webrtc', video: { contentType: mime, width: Math.round(c.height * 16 / 9), height: c.height, bitrate: c.bitrate * 1_000_000, framerate: c.fps } });
@@ -443,6 +518,9 @@ class ScreenShare {
     this.host = null;
     if (this.usesVirtualMic) desktop?.shareAudioStop();
     this.usesVirtualMic = false;
+    this.sound = null;
+    this.soundChoice = '';
+    this.soundBusy = false;
   }
 
   stop(): void {
@@ -460,9 +538,35 @@ class ScreenShare {
   private caps = new Map<number, ViewerCap>();
   quality = $state<Record<number, ViewerCap>>({});
 
+  // Android screen share only: viewers that can decode the phone's H.264 themselves get it as it is, over a data channel
+  // (raw-video.ts), which is far lighter for the phone than a video track. Everyone else, and anyone who asked for a capped
+  // picture, gets the ordinary video track; a viewer that cannot show the raw stream asks for that one.
+  private rawCapable = new Set<number>();
+  private rawSenders = new Map<number, RawSender>();
+  private rawReceivers = new Map<number, RawReceiver>();
+  // Streams we watch that failed as raw: they stay on the video track
+  private rawOff = new Set<number>();
+
+  private forget(viewer: number): void {
+    this.caps.delete(viewer);
+    this.rawCapable.delete(viewer);
+  }
+
+  private wantsRaw(viewer: number): boolean {
+    return this.kind === 'screen' && this.rawCapable.has(viewer) && androidVideo.active() && !isCapped(this.caps.get(viewer));
+  }
+
+  // The preview is all the canvas has to show when every viewer gets the encoder's frames directly
+  private syncRaw(): void {
+    androidVideo.setFullRate(this.peers.size > this.rawSenders.size);
+  }
+
   private dropPeers(): void {
     for (const pc of this.peers.values()) pc.close();
     this.peers.clear();
+    for (const tx of this.rawSenders.values()) tx.close();
+    this.rawSenders.clear();
+    this.rawCapable.clear();
     this.caps.clear();
     this.live.clear();
     this.viewers = 0;
@@ -472,6 +576,8 @@ class ScreenShare {
   private dropPeer(session: number): void {
     this.peers.get(session)?.close();
     this.peers.delete(session);
+    this.rawSenders.get(session)?.close();
+    this.rawSenders.delete(session);
     if (this.live.delete(session)) sounds.play('viewerLeft');
     this.setViewers();
   }
@@ -479,6 +585,7 @@ class ScreenShare {
   // Who watches us: kept here and told to the viewers, who show it on their indicator
   private setViewers(): void {
     this.viewers = this.peers.size;
+    this.syncRaw();
     this.viewerSessions = [...this.peers.keys()];
     const s = this.host;
     if (s?.client && this.viewerSessions.length) void this.send(s, this.viewerSessions, SHARE.viewers, JSON.stringify(this.viewerSessions));
@@ -545,8 +652,27 @@ class ScreenShare {
     delete this.hidden[this.who(s, session)];
     this.watches = [...this.watches, { host: s, session, kind, stream: null, state: 'connecting', ...(auto ? { auto: true } : {}) }];
     if (kind === 'screen' && this.stream && this.kind === 'screen' && this.host === s) this.asideRequest++;
-    this.send(s, [session], SHARE.watch);
+    void this.askWatch(s, session);
     this.watchTimers.set(session, setTimeout(() => this.setWatchState(session, 'failed'), 20000));
+  }
+
+  // Asks the sharer to start (or restart) sending. A screen is asked for as the sharer's own H.264 when this device can decode
+  // it (the sharer only does that for an Android screen share); raw: false asks for the ordinary video track.
+  private async askWatch(s: Session, session: number, raw?: boolean): Promise<void> {
+    const want = raw ?? (s.sharing[session] === 'screen' && !this.rawOff.has(session) && !isCapped(this.quality[session]) && await rawDecodable());
+    this.send(s, [session], SHARE.watch, want ? JSON.stringify({ raw: 1 }) : undefined);
+  }
+
+  // The raw stream does not work here (decoder trouble, or it never started): the same stream again as a video track
+  private rawFallback(s: Session, session: number): void {
+    const w = this.watchOf(session);
+    if (!w || w.host !== s) return;
+    this.rawOff.add(session);
+    this.rawReceivers.get(session)?.close();
+    this.rawReceivers.delete(session);
+    clearTimeout(this.watchTimers.get(session));
+    this.watchTimers.set(session, setTimeout(() => this.setWatchState(session, 'failed'), 20000));
+    void this.askWatch(s, session, false);
   }
 
   // One stream, or all of them
@@ -574,6 +700,9 @@ class ScreenShare {
     this.watchTimers.delete(session);
     this.watchPcs.get(session)?.close();
     this.watchPcs.delete(session);
+    this.rawReceivers.get(session)?.close();
+    this.rawReceivers.delete(session);
+    this.rawOff.delete(session);
     this.watches = this.watches.filter(w => w.session !== session);
   }
 
@@ -603,12 +732,18 @@ class ScreenShare {
     const stream = this.stream;
     if (!stream || this.host !== s) return;
     const config = await this.rtcConfig();
+    await this.soundReady;
     if (this.stream !== stream || this.host !== s) return;
     this.dropPeer(viewer);
     if (this.peers.size >= MAX_VIEWERS) return;
+    const raw = this.wantsRaw(viewer);
     const pc = new RTCPeerConnection(config);
     this.peers.set(viewer, pc);
     this.setViewers();
+    if (raw) {
+      this.rawSenders.set(viewer, new RawSender(pc.createDataChannel(RAW_LABEL, { ordered: true, maxRetransmits: 0 }), this.cfg.bitrate * 1_000_000));
+      this.syncRaw();
+    }
     pc.addEventListener('connectionstatechange', () => {
       if (this.peers.get(viewer) !== pc) return;
       if (pc.connectionState === 'connected' && !this.live.has(viewer)) {
@@ -617,6 +752,8 @@ class ScreenShare {
       } else if (pc.connectionState === 'failed' || pc.connectionState === 'closed') this.dropPeer(viewer);
     });
     for (const track of stream.getTracks()) {
+      // The picture of a raw viewer is not a track
+      if (raw && track.kind === 'video') continue;
       const sender = pc.addTrack(track, stream);
       if (track.kind !== 'video') continue;
       const params = sender.getParameters();
@@ -642,6 +779,9 @@ class ScreenShare {
         try { transceiver.setCodecPreferences([...offered.codecs.filter(x => x.mimeType === hw), ...offered.codecs.filter(x => x.mimeType !== hw)]); } catch { /* keep the default order */ }
       }
     }
+    // A screen share that starts without sound can get it later: its audio line is in the offer from the start (sending nothing),
+    // and switching the sound on only puts a track into it, so nobody has to connect again
+    if (!stream.getAudioTracks().length && this.canSound()) pc.addTransceiver('audio', { direction: 'sendonly', streams: [stream] });
     await pc.setLocalDescription({ type: 'offer', sdp: tuneVideo(stereo((await pc.createOffer()).sdp ?? ''), ratesFor(this.cfg.bitrate)) });
     await this.gathered(pc);
     if (this.peers.get(viewer) === pc && pc.localDescription) await this.send(s, [viewer], SHARE.offer, await unmaskLocal(pc.localDescription.sdp));
@@ -653,17 +793,44 @@ class ScreenShare {
     const config = await this.rtcConfig();
     if (!mine()) return;
     this.watchPcs.get(sharer)?.close();
+    this.rawReceivers.get(sharer)?.close();
+    this.rawReceivers.delete(sharer);
     const pc = new RTCPeerConnection(config);
     this.watchPcs.set(sharer, pc);
     const current = () => this.watchPcs.get(sharer) === pc;
+    // The picture comes over a data channel (a description with an application section) and is put together here with the sound
+    const raw = /^m=application /m.test(sdp);
+    const out = raw ? new MediaStream() : null;
+    if (raw) {
+      pc.addEventListener('datachannel', e => {
+        if (!current() || e.channel.label !== RAW_LABEL) return;
+        const rx: RawReceiver = new RawReceiver(e.channel, {
+          first: () => {
+            if (!current() || this.rawReceivers.get(sharer) !== rx) return;
+            out!.addTrack(rx.track);
+            this.setWatchState(sharer, 'live', out!);
+          },
+          fail: why => {
+            if (!current() || this.rawReceivers.get(sharer) !== rx) return;
+            console.warn('[share] raw stream failed, using the video track:', why);
+            this.rawFallback(s, sharer);
+          }
+        });
+        this.rawReceivers.set(sharer, rx);
+        // A picture that never comes (blocked path, no keyframe): ask for the ordinary stream
+        setTimeout(() => { if (current() && this.rawReceivers.get(sharer) === rx && !out!.getVideoTracks().length) this.rawFallback(s, sharer); }, 15000);
+      });
+    }
     // The track is announced with the description, before any route exists: the stream only
     // counts as live once the connection is up, otherwise the viewer stares at a black picture
     pc.addEventListener('track', e => {
+      if (raw) { if (current() && e.track.kind === 'audio' && !out!.getTracks().includes(e.track)) out!.addTrack(e.track); return; }
       if (current()) this.setWatchState(sharer, pc.connectionState === 'connected' ? 'live' : 'connecting', e.streams[0]);
     });
     pc.addEventListener('connectionstatechange', () => {
       if (!current()) return;
-      if (pc.connectionState === 'connected') this.setWatchState(sharer, 'live');
+      // A raw stream is live when its first picture is there
+      if (pc.connectionState === 'connected') { if (!raw) this.setWatchState(sharer, 'live'); }
       else if (pc.connectionState === 'failed') {
         console.warn('[share] connection failed:', describeIce(pc, pc.localDescription?.sdp ?? '', sdp));
         this.setWatchState(sharer, 'failed');
@@ -680,6 +847,13 @@ class ScreenShare {
       console.warn('[share] could not answer:', e);
       if (current()) this.setWatchState(sharer, 'failed');
     }
+  }
+
+  // What the raw (native H.264) stream adds to the overlay: ours, one per viewer, or the one we watch
+  rawRows(own: boolean, session?: number): { viewer: number | null; rows: Row[] }[] {
+    if (own) return [...this.rawSenders].map(([viewer, tx]) => ({ viewer, rows: tx.rows() }));
+    const rx = session != null ? this.rawReceivers.get(session) : undefined;
+    return rx ? [{ viewer: null, rows: rx.rows() }] : [];
   }
 
   // Raw WebRTC statistics for the overlay: of a stream we watch, or one per viewer of ours
@@ -716,10 +890,23 @@ class ScreenShare {
         if (this.watchOf(sender)?.host === s) this.endWatch(sender);
         break;
       case SHARE.who: if (this.host === s && this.allowed(s, sender)) this.send(s, [sender], SHARE.on, this.kind); break;
-      case SHARE.watch: if (this.host === s && this.allowed(s, sender)) this.offerTo(s, sender).catch(() => this.dropPeer(sender)); break;
-      case SHARE.leave: if (this.host === s) { this.caps.delete(sender); this.dropPeer(sender); } break;
+      case SHARE.watch:
+        if (this.host === s && this.allowed(s, sender)) {
+          // The viewer says whether it can take the phone's H.264 as it is
+          let raw = false;
+          try { raw = JSON.parse(msg.text ?? '{}')?.raw === 1; } catch { /* a plain request */ }
+          if (raw) this.rawCapable.add(sender); else this.rawCapable.delete(sender);
+          this.offerTo(s, sender).catch(() => this.dropPeer(sender));
+        }
+        break;
+      case SHARE.leave: if (this.host === s) { this.forget(sender); this.dropPeer(sender); } break;
       case SHARE.quality:
-        if (this.host === s) { this.caps.set(sender, parseCap(msg.text)); this.reshape(sender); }
+        if (this.host === s) {
+          this.caps.set(sender, parseCap(msg.text));
+          this.reshape(sender);
+          // A capped picture needs the video track (it can be scaled); without a cap a raw viewer gets the raw stream again
+          if (this.peers.has(sender) && this.wantsRaw(sender) !== this.rawSenders.has(sender)) this.offerTo(s, sender).catch(() => this.dropPeer(sender));
+        }
         break;
       case SHARE.viewers: {
         // Only from the sharer we watch
@@ -777,7 +964,7 @@ class ScreenShare {
       // A sharer who disconnected is gone, and so is whoever watched us from the same connection
       if (s.sharing[user.session]) sounds.play('shareStopped');
       s.setSharing(user.session, false);
-      if (this.host === s) { this.caps.delete(user.session); this.dropPeer(user.session); }
+      if (this.host === s) { this.forget(user.session); this.dropPeer(user.session); }
       if (this.watchOf(user.session)?.host === s) this.endWatch(user.session);
       return;
     }
@@ -790,7 +977,7 @@ class ScreenShare {
     // They went to another room: with cross-room watching off, what we share is not for them any more
     if (this.host === s && !this.allowed(s, user.session)) {
       this.send(s, [user.session], SHARE.off);
-      this.caps.delete(user.session); this.dropPeer(user.session);
+      this.forget(user.session); this.dropPeer(user.session);
     }
     // Whoever shares there goes on sharing, and whoever watches us goes
     // on watching, except a camera that only came on because we were together.

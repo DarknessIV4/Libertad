@@ -1,4 +1,4 @@
-// Builds the debug APK with Gradle and copies it to release/Libertad-<version>-android.apk.
+// Builds the debug APKs with Gradle (universal, arm64-v8a, armeabi-v7a) and copies them to release/.
 // Run by `npm run build:android` after the page, the Node backend and the native files are in android/.
 // Gradle only rebuilds what changed, so running this again with no edits takes a few seconds.
 import { spawnSync } from 'node:child_process';
@@ -29,10 +29,15 @@ if (gradle.status !== 0) fail('Gradle failed, see the output above.');
 const apkDir = join(androidDir, 'app', 'build', 'outputs', 'apk', 'debug');
 const apks = existsSync(apkDir) ? readdirSync(apkDir).filter((f) => f.endsWith('.apk')) : [];
 if (apks.length === 0) fail(`no APK found in ${apkDir}`);
-apks.sort((a, b) => statSync(join(apkDir, b)).mtimeMs - statSync(join(apkDir, a)).mtimeMs);
 
+// One APK per processor type plus a universal one (see `splits` in android/app/build.gradle):
+// Libertad-<version>-universal.apk, ...-arm64-v8a.apk, ...-armeabi-v7a.apk
 const outDir = join(root, 'release');
 mkdirSync(outDir, { recursive: true });
-const out = join(outDir, `Libertad-${version}-android.apk`);
-copyFileSync(join(apkDir, apks[0]), out);
-console.log(`\nAPK ready: ${out}\n`);
+console.log('');
+for (const apk of apks.sort()) {
+  const out = join(outDir, apk);
+  copyFileSync(join(apkDir, apk), out);
+  console.log(`APK ready: ${out}`);
+}
+console.log('');

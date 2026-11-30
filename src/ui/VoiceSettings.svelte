@@ -170,6 +170,43 @@
     <input id="v-ns-set" type="range" min="6" max="100" step="1" value={s.dfLevel} disabled={!s.noiseSuppression}
       oninput={e => voice.update({ dfLevel: Number(e.currentTarget.value) })} />
     <p class="help">The most noise the model may remove. Higher is cleaner; around 100 can sound choppy. Needs the most processing.</p>
+    <label class="check"><input type="checkbox" checked={s.enhance} disabled={!s.noiseSuppression} onchange={e => voice.update({ enhance: e.currentTarget.checked })} /> Enhance voice</label>
+    <p class="help">For poor microphones: trims rumble and mud, adds clarity, evens out loud and quiet speech and raises a quiet voice to a steady level. Works best with automatic gain control off.</p>
+    {#if s.enhance}
+      <div class="grid">
+        <div>
+          <label for="v-enh-low">Low cut: {s.enhLowCut} Hz</label>
+          <input id="v-enh-low" type="range" min="60" max="200" step="5" value={s.enhLowCut} disabled={!s.noiseSuppression}
+            oninput={e => voice.update({ enhLowCut: Number(e.currentTarget.value) })} />
+        </div>
+        <div>
+          <label for="v-enh-mud">Less muddiness: {s.enhMud} dB</label>
+          <input id="v-enh-mud" type="range" min="0" max="6" step="0.5" value={s.enhMud} disabled={!s.noiseSuppression}
+            oninput={e => voice.update({ enhMud: Number(e.currentTarget.value) })} />
+        </div>
+        <div>
+          <label for="v-enh-clar">Clarity: +{s.enhClarity} dB</label>
+          <input id="v-enh-clar" type="range" min="0" max="8" step="0.5" value={s.enhClarity} disabled={!s.noiseSuppression}
+            oninput={e => voice.update({ enhClarity: Number(e.currentTarget.value) })} />
+        </div>
+        <div>
+          <label for="v-enh-comp">Evening out: {s.enhComp}%</label>
+          <input id="v-enh-comp" type="range" min="0" max="100" step="5" value={s.enhComp} disabled={!s.noiseSuppression}
+            oninput={e => voice.update({ enhComp: Number(e.currentTarget.value) })} />
+        </div>
+        <div>
+          <label for="v-enh-target">Target level: {s.enhTarget} dB</label>
+          <input id="v-enh-target" type="range" min="-35" max="-12" step="1" value={s.enhTarget} disabled={!s.noiseSuppression}
+            oninput={e => voice.update({ enhTarget: Number(e.currentTarget.value) })} />
+        </div>
+        <div>
+          <label for="v-enh-boost">Most it may raise: {s.enhBoost} dB</label>
+          <input id="v-enh-boost" type="range" min="0" max="30" step="1" value={s.enhBoost} disabled={!s.noiseSuppression}
+            oninput={e => voice.update({ enhBoost: Number(e.currentTarget.value) })} />
+        </div>
+      </div>
+      <p class="help">Low cut and less muddiness remove boom; clarity adds presence. Evening out compresses loud peaks (0% is off). Target level and most it may raise set how loud a quiet voice is brought up to; raise the target if you still sound quiet, lower the maximum if background noise comes up between words.</p>
+    {/if}
   {/if}
   <label class="check"><input type="checkbox" checked={s.echoCancellation} onchange={e => voice.update({ echoCancellation: e.currentTarget.checked })} /> Echo cancellation (for speakers instead of headphones)</label>
   <label class="check"><input type="checkbox" checked={s.autoGainControl} onchange={e => voice.update({ autoGainControl: e.currentTarget.checked })} /> Automatic gain control</label>

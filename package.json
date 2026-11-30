@@ -1,7 +1,7 @@
 {
   "name": "Libertad",
   "productName": "Libertad",
-  "version": "0.5.1",
+  "version": "0.6.0",
   "description": "A modern Mumble client: Supports screen sharing, watch together, and more.",
   "license": "MIT",
   "type": "module",
@@ -128,7 +128,8 @@
     "svelte": "^5.57.1",
     "svelte-check": "^4.7.6",
     "typescript": "^6.0.3",
-    "vite": "^8.3.5"
+    "vite": "^8.3.5",
+    "webtorrent-node18": "npm:webtorrent@^2.8.5"
   },
   "dependencies": {
     "@capacitor/android": "^8.0.0",
@@ -145,9 +146,11 @@
     "gifenc": "^1.0.3",
     "hls.js": "^1.6.0",
     "hyperdht": "^6.36.0",
+    "jsqr": "^1.4.0",
     "node-forge": "^1.4.0",
     "onnxruntime-web": "1.31.1",
     "protobufjs": "^8.8.0",
+    "qrcode-generator": "^1.4.4",
     "webtorrent": "^3.0.21"
   },
   "optionalDependencies": {
@@ -170,5 +173,10 @@
     "url": "gitea@git.lat:kibi/Libertad.git"
   },
   "homepage": "https://git.lat/kibi/Libertad",
-  "desktopName": "Libertad.desktop"
+  "desktopName": "Libertad.desktop",
+  "overrides": {
+    "webtorrent-node18": {
+      "uint8-util": "2.2.5"
+    }
+  }
 }

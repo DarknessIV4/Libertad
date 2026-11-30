@@ -1,5 +1,5 @@
 import forge from 'node-forge';
-import { createHash } from 'node:crypto';
+import { createHash, X509Certificate } from 'node:crypto';
 
 export interface Identity {
   certPem: string;
@@ -71,3 +71,63 @@ export function certCommonName(certPem: string): string {
   return cn ? String(cn.value) : '';
 }
 
+
+// ─── Sharing an identity as a QR code ──────────────────────────────────────
+// A PKCS#12 file is too big for a QR code (about 3 kB, and a code holds under 3 kB with room to scan). The certificate and the two
+// primes of the RSA key hold all there is: the rest of the private key (d, dP, dQ, qInv) is computed from them, so that is what
+// goes in, as: version, name, certificate (DER), p, q. The result is the same certificate and the same key, so a server sees the
+// same user.
+export const SHARE_PREFIX = 'LIBERTAD-ID1:';
+
+const bytesOf = (n: forge.jsbn.BigInteger): Buffer => {
+  const hex = n.toString(16);
+  return Buffer.from(hex.length % 2 ? '0' + hex : hex, 'hex');
+};
+
+export function identityToShare(id: Identity, name: string): string {
+  const key = forge.pki.privateKeyFromPem(id.keyPem) as forge.pki.rsa.PrivateKey;
+  const cert = Buffer.from(forge.asn1.toDer(forge.pki.certificateToAsn1(forge.pki.certificateFromPem(id.certPem))).getBytes(), 'binary');
+  const label = Buffer.from(name.trim().slice(0, 60), 'utf8');
+  const p = bytesOf(key.p), q = bytesOf(key.q);
+  const out = Buffer.concat([
+    Buffer.from([1, label.length]), label,
+    Buffer.from([cert.length >> 8, cert.length & 255]), cert,
+    Buffer.from([p.length]), p, Buffer.from([q.length]), q
+  ]);
+  return SHARE_PREFIX + out.toString('base64url');
+}
+
+export function identityFromShare(text: string): { identity: Identity; name: string } {
+  const bad = () => new Error('This is not a Libertad identity code.');
+  if (typeof text !== 'string' || !text.startsWith(SHARE_PREFIX) || text.length > 8000) throw bad();
+  const buf = Buffer.from(text.slice(SHARE_PREFIX.length), 'base64url');
+  let at = 0;
+  const take = (n: number): Buffer => {
+    if (n < 0 || at + n > buf.length) throw bad();
+    const part = buf.subarray(at, at + n);
+    at += n;
+    return part;
+  };
+  try {
+    const version = take(1)[0];
+    if (version > 1) throw new Error('This code was made by a newer Libertad. Update this app and scan it again.');
+    if (version !== 1) throw bad();
+    const name = take(take(1)[0]).toString('utf8');
+    const certLen = take(2);
+    const der = take((certLen[0] << 8) | certLen[1]);
+    const p = new forge.jsbn.BigInteger(take(take(1)[0]).toString('hex'), 16);
+    const q = new forge.jsbn.BigInteger(take(take(1)[0]).toString('hex'), 16);
+    const cert = forge.pki.certificateFromAsn1(forge.asn1.fromDer(forge.util.createBuffer(der.toString('binary'))));
+    const pub = cert.publicKey as forge.pki.rsa.PublicKey;
+    if (!p.multiply(q).equals(pub.n)) throw new Error('The code is damaged: its key does not belong to its certificate.');
+    const one = forge.jsbn.BigInteger.ONE;
+    const d = pub.e.modInverse(p.subtract(one).multiply(q.subtract(one)));
+    const key = forge.pki.rsa.setPrivateKey(pub.n, pub.e, d, p, q, d.mod(p.subtract(one)), d.mod(q.subtract(one)), q.modInverse(p));
+    const certPem = forge.pki.certificateToPem(cert);
+    // A certificate the rest of the app can not read must not get into the store
+    new X509Certificate(certPem);
+    return { identity: { certPem, keyPem: forge.pki.privateKeyToPem(key), fingerprint: certFingerprint(certPem) }, name };
+  } catch (e) {
+    throw e instanceof Error && /Libertad|damaged/.test(e.message) ? e : bad();
+  }
+}

@@ -1,3 +1,5 @@
+import { CODE_PAGES } from './code-pages.ts';
+
 // Subtitles for Torrent Together: the OpenSubtitles file hash, reading release names, decoding and
 // parsing subtitle files. Pure functions; the network part lives in electron/subtitles.ts.
 
@@ -177,20 +179,72 @@ const LEGACY: Record<string, string> = {
   vie: 'windows-1258', tha: 'windows-874', jpn: 'shift_jis', kor: 'euc-kr', chi: 'gbk'
 };
 
+// Nothing below may depend on ICU. nodejs-mobile (the phone's backend) is built without it, and there `new TextDecoder(x)` only
+// knows 'utf-8' and 'utf-16le', and `{ fatal: true }` throws. The desktop (Electron) has ICU, so its native decoder is tried
+// first; the code below is what runs when that is not possible.
+
+// True when every byte sequence is well-formed UTF-8 (what `fatal: true` would check)
+export function isUtf8(b: Uint8Array): boolean {
+  let i = 0;
+  const n = b.length;
+  while (i < n) {
+    const c = b[i];
+    if (c < 0x80) { i++; continue; }
+    let need: number, min: number;
+    if (c >= 0xc2 && c <= 0xdf) { need = 1; min = 0x80; }
+    else if (c >= 0xe0 && c <= 0xef) { need = 2; min = 0x800; }
+    else if (c >= 0xf0 && c <= 0xf4) { need = 3; min = 0x10000; }
+    else return false;
+    if (i + need >= n) return false; // cut off in the middle of a character
+    let cp = c & (0x3f >> need);
+    for (let k = 1; k <= need; k++) {
+      const d = b[i + k];
+      if ((d & 0xc0) !== 0x80) return false;
+      cp = (cp << 6) | (d & 0x3f);
+    }
+    if (cp < min || cp > 0x10ffff || (cp >= 0xd800 && cp <= 0xdfff)) return false;
+    i += need + 1;
+  }
+  return true;
+}
+
+// A string from a decoder that exists on every platform (UTF-8 and UTF-16LE are always there)
+function utf8(bytes: Uint8Array): string { return new TextDecoder('utf-8').decode(bytes); }
+
+function utf16be(bytes: Uint8Array): string {
+  const swapped = new Uint8Array(bytes.length - (bytes.length % 2));
+  for (let i = 0; i + 1 < bytes.length; i += 2) { swapped[i] = bytes[i + 1]; swapped[i + 1] = bytes[i]; }
+  return new TextDecoder('utf-16le').decode(swapped);
+}
+
+// A single-byte code page from the table, in chunks (a string built from 3 MB of char codes in one call overflows the stack)
+function fromCodePage(bytes: Uint8Array, charset: string): string | null {
+  const table = CODE_PAGES[charset] ?? (charset === 'latin1' ? CODE_PAGES['windows-1252'] : undefined);
+  if (!table) return null;
+  const parts: string[] = [];
+  const CHUNK = 8192;
+  for (let from = 0; from < bytes.length; from += CHUNK) {
+    const end = Math.min(bytes.length, from + CHUNK);
+    let out = '';
+    for (let i = from; i < end; i++) { const c = bytes[i]; out += c < 0x80 ? String.fromCharCode(c) : table[c - 0x80]; }
+    parts.push(out);
+  }
+  return parts.join('');
+}
+
 // Subtitle files are UTF-8 or UTF-16 when somebody cared, and otherwise whatever their language's
 // old code page was: the language says which
 export function decodeSubtitle(bytes: Uint8Array, lang = ''): string {
-  if (bytes[0] === 0xef && bytes[1] === 0xbb && bytes[2] === 0xbf) return new TextDecoder('utf-8').decode(bytes.subarray(3));
+  if (bytes[0] === 0xef && bytes[1] === 0xbb && bytes[2] === 0xbf) return utf8(bytes.subarray(3));
   if (bytes[0] === 0xff && bytes[1] === 0xfe) return new TextDecoder('utf-16le').decode(bytes.subarray(2));
-  if (bytes[0] === 0xfe && bytes[1] === 0xff) return new TextDecoder('utf-16be').decode(bytes.subarray(2));
-  try {
-    return new TextDecoder('utf-8', { fatal: true }).decode(bytes);
-  } catch { /* not UTF-8 */ }
-  try {
-    return new TextDecoder(LEGACY[normLang(lang)] ?? 'windows-1252').decode(bytes);
-  } catch {
-    return new TextDecoder('windows-1252').decode(bytes);
-  }
+  if (bytes[0] === 0xfe && bytes[1] === 0xff) return utf16be(bytes.subarray(2));
+  if (isUtf8(bytes)) return utf8(bytes);
+  const charset = LEGACY[normLang(lang)] ?? 'windows-1252';
+  // The native decoder knows every code page (desktop); without ICU it throws and the tables take over
+  try { return new TextDecoder(charset).decode(bytes); } catch { /* no ICU, or not a name it knows */ }
+  // Two-byte code pages (Japanese, Korean, Chinese) have no table here: Latin-1 keeps the timing and the lines, letters
+  // outside ASCII are wrong, but the file loads
+  return fromCodePage(bytes, charset) ?? fromCodePage(bytes, 'windows-1252') ?? utf8(bytes);
 }
 
 // ─── Parsing (SubRip and WebVTT) ──────────────────────────────────────────────

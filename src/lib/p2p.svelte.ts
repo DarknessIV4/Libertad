@@ -1,6 +1,6 @@
 // Friends and calls over HyperDHT, from the page's side. The network lives in the main process (electron/p2p.ts);
 // this keeps what the windows show, and connects a call to the voice engine.
-import { desktop } from './native.ts';
+import { p2pApi } from './native.ts';
 import { voice, type CallLink } from './audio/voice.svelte.ts';
 import { sounds } from './audio/sounds.svelte.ts';
 import { identities } from './identities.svelte.ts';
@@ -39,7 +39,7 @@ const END_TEXT = {
 } as const;
 
 class P2pStore {
-  supported = !!desktop;
+  supported = !!p2pApi;
   state = $state<P2pState>(emptyP2pState());
   // Joined the network on purpose (kept between launches)
   enabled = $state(readFlag());
@@ -66,17 +66,17 @@ class P2pStore {
   readonly link: CallLink = {
     get muted() { return p2p.muted; },
     get deafened() { return p2p.deafened; },
-    send: (opus, frame, last) => desktop?.p2p.sendAudio(frame, last, opus)
+    send: (opus, frame, last) => p2pApi?.sendAudio(frame, last, opus)
   };
 
   // Called once at start-up
   boot(): void {
-    if (!desktop || this.booted) return;
+    if (!p2pApi || this.booted) return;
     this.booted = true;
-    desktop.p2p.onState(s => this.apply(s));
-    desktop.p2p.onAudio((_key, frame, last, opus) => voice.receiveCall(frame, last, opus));
-    desktop.p2p.onProfile(key => { void this.loadProfile(key); });
-    desktop.p2p.state().then(s => this.apply(s)).catch(() => {});
+    p2pApi.onState(s => this.apply(s));
+    p2pApi.onAudio((_key, frame, last, opus) => voice.receiveCall(frame, last, opus));
+    p2pApi.onProfile(key => { void this.loadProfile(key); });
+    p2pApi.state().then(s => this.apply(s)).catch(() => {});
     if (this.startup) { this.enabled = true; writeFlag(true); }
     if (this.enabled) this.start();
     // Friends' pictures follow the limit in Settings (Largest profile picture, banner or card to fetch): the main process fetches
@@ -84,7 +84,7 @@ class P2pStore {
     $effect.root(() => {
       $effect(() => {
         const mbit = Number(store.settings.bannerMaxMbit) || 0;
-        void desktop!.p2p.setPictureLimit(Math.max(0, mbit) * 1_000_000 / 8).catch(() => {});
+        void p2pApi!.setPictureLimit(Math.max(0, mbit) * 1_000_000 / 8).catch(() => {});
       });
     });
     // My picture, banner, card backgrounds and description go to friends whenever one of them changes
@@ -104,7 +104,7 @@ class P2pStore {
         const first = !this.identityId;
         this.identityId = id;
         if (first) return;
-        if (this.enabled) this.start(); else desktop!.p2p.state().then(s => this.apply(s)).catch(() => {});
+        if (this.enabled) this.start(); else p2pApi!.state().then(s => this.apply(s)).catch(() => {});
       });
     });
   }
@@ -112,7 +112,7 @@ class P2pStore {
   get call() { return this.state.call; }
   get requests() { return this.state.requests; }
   get chat() { return this.state.chat; }
-  sendChat = async (text: string): Promise<boolean> => (await desktop?.p2p.sendChat(text)) === true;
+  sendChat = async (text: string): Promise<boolean> => (await p2pApi?.sendChat(text)) === true;
 
   nameOf(key: string): string {
     const f = this.state.friends.find(x => x.key === key) ?? this.state.requests.find(x => x.key === key);
@@ -124,12 +124,21 @@ class P2pStore {
     return e && !this.call ? `${this.nameOf(e.key)}: ${END_TEXT[e.reason]}` : '';
   }
 
+  // Friends were added to an identity from outside (another device sent them): shows them now. The node is the one of the default identity,
+  // so it is started again when that is a different one, and the pictures are read again, the new friends' ones included.
+  async refresh(): Promise<void> {
+    if (!p2pApi) return;
+    this.asked.clear();
+    if (this.enabled) { await this.start(); return; }
+    try { this.apply(await p2pApi.state()); } catch { /* the next state shows them */ }
+  }
+
   // ─── Network ────────────────────────────────────────────────────────────────
 
   async start(): Promise<void> {
-    if (!desktop) return;
+    if (!p2pApi) return;
     this.busy = true;
-    try { this.apply(await desktop.p2p.start()); } catch (e) { this.state = { ...this.state, error: (e as Error).message }; } finally { this.busy = false; }
+    try { this.apply(await p2pApi.start()); } catch (e) { this.state = { ...this.state, error: (e as Error).message }; } finally { this.busy = false; }
   }
 
   setStartup(on: boolean): void {
@@ -146,19 +155,19 @@ class P2pStore {
   async disable(): Promise<void> {
     this.enabled = false;
     writeFlag(false);
-    if (!desktop) return;
+    if (!p2pApi) return;
     this.busy = true;
-    try { this.apply(await desktop.p2p.stop()); } catch { /* already stopped */ } finally { this.busy = false; }
+    try { this.apply(await p2pApi.stop()); } catch { /* already stopped */ } finally { this.busy = false; }
   }
 
   // ─── Friends ────────────────────────────────────────────────────────────────
 
   // Returns what to tell the person, or '' when it worked
   async add(code: string, name: string): Promise<string> {
-    if (!desktop) return '';
+    if (!p2pApi) return '';
     if (!parseFriendCode(code)) return 'That is not a friend code. It is 64 letters and digits (0-9, a-f).';
     try {
-      await desktop.p2p.addFriend(code, name);
+      await p2pApi.addFriend(code, name);
       this.enabled = true;
       writeFlag(true);
       return '';
@@ -169,28 +178,28 @@ class P2pStore {
   // Told to answer a request that came through a server: (their certificate hash, my friend code)
   onAccepted: ((hash: string, myKey: string) => void) | null = null;
   async accept(key: string): Promise<void> {
-    if (!desktop) return;
+    if (!p2pApi) return;
     const r = this.state.requests.find(x => x.key === key);
-    await desktop.p2p.acceptRequest(key);
+    await p2pApi.acceptRequest(key);
     const mine = this.state.self?.key;
     if (r?.hash && mine) this.onAccepted?.(r.hash, mine);
   }
-  decline = (key: string) => desktop?.p2p.declineRequest(key);
-  remove = (key: string) => { this.forgetProfile(key); return desktop?.p2p.removeFriend(key); };
-  rename = (key: string, name: string) => desktop?.p2p.renameFriend(key, name);
-  acceptRequests = (on: boolean) => desktop?.p2p.setAcceptRequests(on);
+  decline = (key: string) => p2pApi?.declineRequest(key);
+  remove = (key: string) => { this.forgetProfile(key); return p2pApi?.removeFriend(key); };
+  rename = (key: string, name: string) => p2pApi?.renameFriend(key, name);
+  acceptRequests = (on: boolean) => p2pApi?.setAcceptRequests(on);
 
   // ─── Requests through a Mumble server ─────────────────────────────────────
 
   isFriend = (hash: string): boolean => !!hash && this.state.friendHashes.includes(hash.toLowerCase());
   isRequested = (hash: string): boolean => !!hash && this.state.sentHashes.includes(hash.toLowerCase());
   // Each of these says whether the saved friend list changed (false: it was ignored)
-  async markSent(hash: string, nonce: string): Promise<void> { try { await desktop?.p2p.serverSent(hash, nonce); } catch { /* nothing saved */ } }
+  async markSent(hash: string, nonce: string): Promise<void> { try { await p2pApi?.serverSent(hash, nonce); } catch { /* nothing saved */ } }
   async receiveRequest(code: string, name: string, hash: string, nonce: string): Promise<boolean> {
-    try { return !!desktop && (await desktop.p2p.serverRequest(code, name, hash, nonce)) !== 'none'; } catch { return false; }
+    try { return !!p2pApi && (await p2pApi.serverRequest(code, name, hash, nonce)) !== 'none'; } catch { return false; }
   }
   async receiveAnswer(code: string, name: string, hash: string): Promise<boolean> {
-    try { return !!desktop && (await desktop.p2p.serverAnswer(code, name, hash)) !== 'none'; } catch { return false; }
+    try { return !!p2pApi && (await p2pApi.serverAnswer(code, name, hash)) !== 'none'; } catch { return false; }
   }
 
   // ─── Profiles ───────────────────────────────────────────────────────────────
@@ -214,7 +223,7 @@ class P2pStore {
   private pushAfterCall = false;
   private loadAfterCall = new Set<string>();
   private async pushProfile(): Promise<void> {
-    if (!desktop) return;
+    if (!p2pApi) return;
     // Megabytes of pictures through the page and the main process are not sent while a call is on
     if (this.joined) { this.pushAfterCall = true; return; }
     const run = ++this.pushRun;
@@ -231,15 +240,15 @@ class P2pStore {
       }
       // A newer change started while the pictures were being read: that one sends
       if (run !== this.pushRun) return;
-      await desktop.p2p.setProfile({ text: this.description, slots });
+      await p2pApi.setProfile({ text: this.description, slots });
     } catch { /* the next change sends it again */ }
   }
 
   async loadProfile(key: string): Promise<void> {
-    if (!desktop) return;
+    if (!p2pApi) return;
     if (this.joined) { this.loadAfterCall.add(key); return; }
     let data: FriendProfileData | null = null;
-    try { data = await desktop.p2p.profile(key); } catch { return; }
+    try { data = await p2pApi.profile(key); } catch { return; }
     if (!data) return;
     const urls: string[] = [];
     const view = (slot: ProfileSlot): BannerView | null => {
@@ -274,9 +283,9 @@ class P2pStore {
   // ─── Calls ──────────────────────────────────────────────────────────────────
 
   async callFriend(key: string): Promise<void> {
-    if (!desktop || this.call) return;
+    if (!p2pApi || this.call) return;
     this.muted = this.deafened = false;
-    await desktop.p2p.call(key);
+    await p2pApi.call(key);
   }
   // Set by the servers (session.svelte.ts, which this file can not import): leaves every server, since the microphone and the
   // speakers belong to one thing at a time
@@ -288,10 +297,10 @@ class P2pStore {
     // Before the call is accepted: the servers let go of the voice first, so they can not take it back from the call
     this.leaveServers();
     this.muted = this.deafened = false;
-    await desktop?.p2p.accept();
+    await p2pApi?.accept();
   }
-  async refuse(): Promise<void> { await desktop?.p2p.decline(); }
-  async hangUp(): Promise<void> { await desktop?.p2p.hangUp(); }
+  async refuse(): Promise<void> { await p2pApi?.decline(); }
+  async hangUp(): Promise<void> { await p2pApi?.hangUp(); }
 
   setMuted(on: boolean): void {
     this.muted = on;
@@ -304,7 +313,7 @@ class P2pStore {
     this.pushMute();
   }
   private pushMute(): void {
-    desktop?.p2p.setMute(this.muted, this.deafened);
+    p2pApi?.setMute(this.muted, this.deafened);
     voice.refresh();
   }
 

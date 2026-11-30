@@ -1,4 +1,5 @@
 import { desktop } from './native.ts';
+type TrayState = Parameters<NonNullable<typeof desktop>['updateTray']>[0];
 import { ICON_PATHS } from './icons.ts';
 import { session, sessions } from './session.svelte.ts';
 import { voice, type TransmitMode } from './audio/voice.svelte.ts';
@@ -38,13 +39,24 @@ function drawIcon(look: TrayLook): string {
   return url;
 }
 
+let trayCurrent: (() => TrayState) | null = null;
+// Settings > Developer: shows each look of the tray icon for a moment, then puts the real one back
+export async function trayTest(): Promise<void> {
+  if (!desktop || !trayCurrent) throw new Error('The tray is not running.');
+  const base = trayCurrent();
+  try {
+    for (const look of ['offline', 'idle', 'talking', 'muted', 'deafened'] as TrayLook[]) {
+      desktop.updateTray({ ...base, icon: drawIcon(look), tooltip: `Test: ${look}` });
+      await new Promise(r => setTimeout(r, 1200));
+    }
+  } finally { desktop.updateTray(trayCurrent()); }
+}
 // Mirrors voice state into the system tray and handles its menu
 export function startTray(): void {
   if (!desktop) return;
   const api = desktop;
 
-  $effect.root(() => {
-    $effect(() => {
+  const current = (): TrayState => {
       const self = session.self;
       const voiceSession = sessions.voiceSession;
       const connected = session.status === 'connected';
@@ -55,7 +67,7 @@ export function startTray(): void {
         : deafened ? 'deafened' : muted ? 'muted' : voice.transmitting ? 'talking' : 'idle';
       const server = voiceSession?.server?.label ?? session.server?.label ?? '';
       const state = { offline: 'not connected', idle: 'connected', talking: 'talking', muted: 'muted', deafened: 'deafened' }[look];
-      api.updateTray({
+      return {
         icon: drawIcon(look),
         tooltip: server ? `Libertad: ${state} on ${server}` : 'Libertad: not connected',
         connected: !!(voiceSession?.status === 'connected' || connected),
@@ -63,8 +75,12 @@ export function startTray(): void {
         muted,
         deafened,
         mode: voice.settings.mode
-      });
-    });
+      };
+  };
+  trayCurrent = current;
+
+  $effect.root(() => {
+    $effect(() => { api.updateTray(current()); });
   });
 
   api.onTrayAction(action => {

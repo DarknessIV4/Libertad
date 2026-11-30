@@ -4,11 +4,12 @@
   import Rooms from './Rooms.svelte';
   import ChatScreen from './ChatScreen.svelte';
   import VoiceScreen from './VoiceScreen.svelte';
-  import People from './People.svelte';
+  import FriendsScreen from './FriendsScreen.svelte';
   import You from './You.svelte';
   import Dock from './Dock.svelte';
   import { session } from '../lib/session.svelte.ts';
   import { ui } from '../lib/ui.svelte.ts';
+  import { p2p } from '../lib/p2p.svelte.ts';
   import type { SavedServer } from '../lib/settings.svelte.ts';
 
   // The Rooms interface: one screen at a time with a bar to move between them, made for
@@ -16,7 +17,7 @@
   // state, dialogs and menus as the standard interface; only the arrangement of the screens differs.
   let { onadd, onedit, onbrowse }: { onadd: () => void; onedit: (s: SavedServer) => void; onbrowse: () => void } = $props();
 
-  type Screen = 'rooms' | 'chat' | 'voice' | 'people' | 'you';
+  type Screen = 'rooms' | 'chat' | 'voice' | 'friends' | 'you';
   let width = $state(window.innerWidth);
   const wide = $derived(width >= 900);
   let chosen = $state<Screen>('rooms');
@@ -26,12 +27,16 @@
   const connected = $derived(session.status === 'connected');
   const unread = $derived(Object.values(session.unread).reduce((a, b) => a + b, 0));
   const inVoice = $derived(!!session.self);
+  // Friend requests waiting, and a friend ringing: the Friends tab says so from anywhere
+  const requests = $derived(p2p.requests.length);
+  const ringing = $derived(p2p.call?.dir === 'in' && p2p.call.state === 'ringing');
+  const inCall = $derived(p2p.call?.state === 'active');
 
   const ITEMS: { id: Screen; name: string; icon: string }[] = [
     { id: 'rooms', name: 'Rooms', icon: 'rooms' },
     { id: 'chat', name: 'Chat', icon: 'message' },
     { id: 'voice', name: 'Voice', icon: 'channel' },
-    { id: 'people', name: 'People', icon: 'users' },
+    { id: 'friends', name: 'Friends', icon: 'users' },
     { id: 'you', name: 'You', icon: 'user' }
   ];
   const items = $derived(wide ? ITEMS.filter(i => i.id !== 'rooms') : ITEMS);
@@ -45,6 +50,9 @@
     lastView = view;
     if (view.startsWith('dm:') || session.isText(Number(view.slice(3)))) chosen = 'chat';
   });
+
+  // The Friends window (opened from a menu or a profile) is this tab here
+  $effect(() => { if (p2p.open) { p2p.open = false; chosen = 'friends'; } });
 
   // Profiles and channel details open over the screen
   const sheet = $derived(ui.panelOpen && connected && session.panel.kind !== 'members');
@@ -64,6 +72,11 @@
           <Icon name={item.icon} size={22} />
           {#if item.id === 'chat' && unread}<span class="count">{unread > 99 ? '99+' : unread}</span>{/if}
           {#if item.id === 'voice' && inVoice}<span class="on"></span>{/if}
+          {#if item.id === 'friends'}
+            {#if ringing}<span class="count ring">1</span>
+            {:else if requests}<span class="count">{requests > 99 ? '99+' : requests}</span>
+            {:else if inCall}<span class="on"></span>{/if}
+          {/if}
         </span>
         <span class="cap">{item.name}</span>
       </button>
@@ -82,7 +95,7 @@
       {#if screen === 'rooms'}<Rooms {onadd} {onedit} {onbrowse} onchat={() => (chosen = 'chat')} />
       {:else if screen === 'chat'}<ChatScreen back={!wide} onback={() => (chosen = 'rooms')} />
       {:else if screen === 'voice'}<VoiceScreen onrooms={() => (chosen = 'rooms')} onchat={() => (chosen = 'chat')} />
-      {:else if screen === 'people'}<People onchat={() => (chosen = 'chat')} />
+      {:else if screen === 'friends'}<FriendsScreen onchat={() => (chosen = 'chat')} />
       {:else}<You {onadd} {onedit} {onbrowse} />{/if}
     </div>
     {#if !wide && screen !== 'voice'}<Dock onopen={() => (chosen = 'voice')} />{/if}
@@ -108,6 +121,8 @@
   .cap { font-size: 11px; font-weight: 600; }
   .count { position: absolute; top: -6px; left: 14px; min-width: 18px; padding: 0 4px; line-height: 16px; font-size: 10px; font-weight: 700; text-align: center; background: var(--danger); color: #fff; }
   .on { position: absolute; top: -2px; right: -4px; width: 8px; height: 8px; background: var(--speaking); }
+  .count.ring { background: var(--success); animation: ringing 1s ease-in-out infinite; }
+  @keyframes ringing { 50% { opacity: 0.45; } }
 
   /* Wide windows: the bar on the left edge, the rooms next to it, the screen takes the rest */
   .shell.wide { flex-direction: row; }

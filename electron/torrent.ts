@@ -24,8 +24,8 @@ export function registerTorrent(hardware = true): TorrentEngine {
     return all[0] ?? null;
   };
   const transcoderReady = pick().then(
-    bin => { if (bin) engineOpts.transcoder = createTranscoder({ bin, root: path.join(app.getPath('userData'), 'transcode'), hardware }); },
-    () => {});
+    bin => { console.log(bin ? `[transcode] using ${bin.ffmpeg} and ${bin.ffprobe}` : '[transcode] no working ffmpeg + ffprobe pair was found'); if (bin) engineOpts.transcoder = createTranscoder({ bin, root: path.join(app.getPath('userData'), 'transcode'), hardware }); },
+    e => { console.warn('[transcode] looking for ffmpeg failed:', e); });
   const engine = createTorrentEngine(engineOpts);
 
   // Everything a window asked for goes when the window does
@@ -77,8 +77,9 @@ export function registerTorrent(hardware = true): TorrentEngine {
 
   // What the played file holds, and the address of its converted form (info is null when ffmpeg is missing or can not read it)
   ipcMain.handle('torrent:probe', async (_e, infoHash: unknown, fileIdx: unknown) => {
-    if (!okHash(infoHash) || !okIdx(fileIdx)) throw new Error('bad request');
+    if (!okHash(infoHash) || !okIdx(fileIdx)) { console.warn('[transcode] probe: bad request', infoHash, fileIdx); throw new Error('bad request'); }
     await transcoderReady;
+    console.log(`[transcode] probing ${infoHash}:${fileIdx}`);
     return engine.probe(infoHash, fileIdx);
   });
 

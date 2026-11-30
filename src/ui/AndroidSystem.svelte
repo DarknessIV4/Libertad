@@ -2,10 +2,28 @@
   // The System tab of Settings on Android (the desktop one is about Chromium start-up flags, GPUs and updates, none of which
   // exist here). Speaker choice, and shortcuts to the Android pages that decide whether a connection survives in the background.
   import { store } from '../lib/settings.svelte.ts';
-  import { speakerPref, capacitorConnectionService, setAndroidImmersive } from '../lib/android-service.ts';
+  import { speakerPref, backgroundPref, capacitorConnectionService, setAndroidImmersive } from '../lib/android-service.ts';
+  import { keepOnlineInBackground } from '../lib/android-background.ts';
   import { setAndroidSpeakerphone } from '../lib/native-android.ts';
   import { rawPipPlugin, enterPip, watchPip, pipProblem } from '../lib/android-pip.ts';
   import { withTimeout } from '../lib/capacitor-plugin.ts';
+  import { checkAndroidUpdate, installAndroidUpdate, androidAutoUpdate } from '../lib/android-update.ts';
+
+  // Updates: the same as on the desktop (Auto update asks at start-up; the Update button checks and installs right away)
+  let autoUpdate = $state(androidAutoUpdate.get());
+  let updBusy = $state(false);
+  let updMsg = $state('');
+  async function updateNow() {
+    updBusy = true; updMsg = 'Checking for updates...';
+    try {
+      const u = await checkAndroidUpdate();
+      if (!u.available) { updMsg = `Libertad ${u.current} is up to date.`; return; }
+      updMsg = `Found ${u.latest} (${u.flavor}). Downloading...`;
+      await installAndroidUpdate(u, (done, total) => { updMsg = total ? `Downloading... ${Math.round(done / total * 100)}%` : 'Downloading...'; });
+      updMsg = 'The installer is open; follow it to finish.';
+    } catch (e) { updMsg = `Update failed: ${(e as Error).message}`; }
+    finally { updBusy = false; }
+  }
 
   let loud = $state(speakerPref.get());
   let error = $state('');
@@ -17,7 +35,17 @@
     try { await setAndroidSpeakerphone(loud); }
     catch (e) { error = `Could not switch the sound: ${(e as Error).message}`; }
   }
-  const PAGES = { battery: 'Battery settings', notifications: 'Notification settings', app: 'App permissions' } as const;
+  // The two background choices (kept on this phone; the native side keeps a copy for the boot receiver)
+  let keepOnline = $state(backgroundPref.keepOnline());
+  let showNote = $state(backgroundPref.showNotification());
+  async function setKeepOnline() {
+    error = '';
+    try { await keepOnlineInBackground(keepOnline); }
+    catch (e) { error = `Could not go online: ${msg(e)}`; }
+  }
+  function setShowNote() { backgroundPref.setShowNotification(showNote); }
+
+  const PAGES = { battery: 'Battery settings', notifications: 'Notification settings', autostart: 'Autostart settings', app: 'App permissions' } as const;
   async function open(what: keyof typeof PAGES) {
     error = '';
     note = '';
@@ -96,6 +124,14 @@
   }
 </script>
 
+<h3>Updates</h3>
+<div class="actions">
+  <label class="check"><input type="checkbox" bind:checked={autoUpdate} onchange={() => androidAutoUpdate.set(autoUpdate)} /> Auto update</label>
+  <button class="btn" disabled={updBusy} onclick={updateNow}>Update</button>
+</div>
+<p class="help">Checks GitHub when Libertad starts (it compares the release file's checksum with yours) and asks before downloading it. It installs the same kind of APK you have now (universal, arm64-v8a or armeabi-v7a), checked against its published checksum. The Update button checks and installs right away. The first time, Android asks you to allow installing from Libertad.</p>
+{#if updMsg}<p class="help">{updMsg}</p>{/if}
+
 <h3>Sound output</h3>
 <label class="check"><input type="checkbox" bind:checked={loud} onchange={setLoud} /> Play through the loudspeaker</label>
 <p class="help">Off: the earpiece, like a phone call. A headset, wired or Bluetooth, is always used when it is connected. The change applies at once while you are connected.</p>
@@ -105,6 +141,7 @@
 <div class="actions">
   <button class="btn" onclick={() => open('battery')}>Battery settings</button>
   <button class="btn" onclick={() => open('notifications')}>Notification settings</button>
+  <button class="btn" onclick={() => open('autostart')}>Autostart settings</button>
   <button class="btn" onclick={() => open('app')}>App permissions</button>
 </div>
 {#if error}<p class="help warn">{error}</p>{:else if note}<p class="help">{note}</p>{/if}
@@ -119,6 +156,10 @@
 {#if report}<pre class="report">{report}</pre>{/if}
 
 <h3>Startup</h3>
+<label class="check"><input type="checkbox" bind:checked={keepOnline} onchange={setKeepOnline} /> Keep the app online for friend discovery in the background</label>
+<p class="help">Friends can call you at any time, even when Libertad is closed. A small background service keeps you online; when you leave the app while you are not in a call or on a server, the app closes itself after 15 seconds and only that service stays. A call opens the app on the answer / decline screen. This also turns on \"Go online when the app starts\", and after a restart, or after you clear the recent apps, the phone brings the service back (phones with an autostart list need Libertad allowed there). On Xiaomi / HyperOS two more things are needed: lock Libertad in the recent apps (long-press its card, tap the lock), and turn on \"Display pop-up windows while running in the background\" under App permissions. That second one is what lets the service open the app out of sight to go online again by itself after the phone ended it (for example after you clear the recent apps); with it off, the notification asks you to tap it instead.</p>
+<label class="check"><input type="checkbox" bind:checked={showNote} disabled={!keepOnline} onchange={setShowNote} /> Show a notification while online in the background</label>
+<p class="help">Shows that you are online even when the app is closed. Android requires some notification for a background service, so with this off it is kept as a minimal, silent one at the bottom of the notification shade, without a status bar icon.</p>
 <label class="check"><input type="checkbox" bind:checked={store.settings.connectOnStart} onchange={() => store.saveSettings()} /> Connect to the last channel on app startup</label>
 <p class="help">When Libertad opens, it connects to the server you were last on and joins the channel you were last in.</p>
 

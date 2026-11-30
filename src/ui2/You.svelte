@@ -5,8 +5,9 @@
   import { store, type SavedServer } from '../lib/settings.svelte.ts';
   import { ui } from '../lib/ui.svelte.ts';
   import { changeNamePrompt, openProfile } from '../lib/actions.ts';
+  import { OFFLINE_SESSION, offlineName, offlineAvatar } from '../lib/offline-self.ts';
   import { voice } from '../lib/audio/voice.svelte.ts';
-  import { desktop } from '../lib/native.ts';
+  import { desktop, native } from '../lib/native.ts';
   import { isAndroid } from '../lib/platform.ts';
 
   // Yourself, your servers and the settings, in one place
@@ -22,6 +23,7 @@
     { tab: 'accessibility', name: 'Accessibility', note: '' },
     { tab: 'files', name: 'Chat and files', note: 'Files, previews, embeds' },
     ...(desktop || isAndroid() ? [{ tab: 'system' as Tab, name: 'System', note: 'Battery, notifications, background' }] : []),
+    ...(native?.devices ? [{ tab: 'devices' as Tab, name: 'Devices', note: 'Your linked devices, sync' }] : []),
     { tab: 'identities', name: 'Identities', note: 'Your certificates' }
   ];
   const openSettings = (tab: Tab) => { ui.settingsTab = tab; ui.settingsOpen = true; };
@@ -36,18 +38,24 @@
 <section class="you" aria-label="You">
   <div class="scroll">
     <div class="card">
-      {#if self}
-        <Avatar name={self.name} size={64} speaking={voice.transmitting} src={session.avatar(self.session)} />
-        <div class="who">
+      <!-- Your picture opens your profile card, connected or not; your name (the default identity's when offline) is beside it -->
+      <button class="pfp" aria-label="Your profile" title="Your profile"
+        onclick={e => openProfile(self ? self.session : OFFLINE_SESSION, e.currentTarget)}>
+        {#if self}
+          <Avatar name={self.name} size={64} speaking={voice.transmitting} src={session.avatar(self.session)} />
+        {:else}
+          <Avatar name={offlineName()} size={64} src={offlineAvatar()} />
+        {/if}
+      </button>
+      <div class="who">
+        {#if self}
           <h1>{self.name}</h1>
           <span>{self.userId != null ? 'Registered' : 'Guest'} on {session.server?.label}, in {session.channel(self.channelId)?.name || 'Root'}</span>
-        </div>
-      {:else}
-        <div class="who">
-          <h1>You</h1>
+        {:else}
+          <h1>{offlineName()}</h1>
           <span>{session.status === 'connecting' ? 'Connecting...' : 'Not connected'}</span>
-        </div>
-      {/if}
+        {/if}
+      </div>
     </div>
     {#if self}
       <div class="acts">
@@ -102,6 +110,7 @@
   .you { height: 100%; min-height: 0; display: flex; flex-direction: column; background: var(--bg-1); }
   .scroll { flex: 1; min-height: 0; overflow-y: auto; padding: 0 8px 24px; }
   .card { display: flex; align-items: center; gap: 16px; padding: 20px 8px 12px; }
+  .pfp { flex: none; padding: 0; line-height: 0; cursor: pointer; }
   .who { min-width: 0; }
   h1 { margin: 0; font-size: 24px; line-height: 1.2; letter-spacing: -0.01em; overflow-wrap: anywhere; }
   .who span { font-size: 13px; color: var(--text-dim); }
