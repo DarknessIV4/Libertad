@@ -11,6 +11,7 @@ https://github.com/user-attachments/assets/832434a1-2b63-4d36-b25f-2f67f1e0feed
 - **Talk.** Clear, low-delay voice with push to talk, voice activity or always on. Three noise suppression engines (Speex, RNNoise, DeepFilterNet3), four ways to detect speech (down to Silero VAD), echo cancellation, and per-person volume up to 300%.
 - **Chat like you are used to.** Messages, pictures, GIFs, files, link previews and YouTube cards, in every channel and in private. Rich text, `@name` and `@all` mentions, edit and delete your own messages.
 - **Call friends directly.** Add a friend by their code and call them peer to peer, with chat, screen share, camera and Watch Together inside the call. No server, no account, no IP address to swap.
+- **Have Saved Groups**: Without a mumble server, they act nearly like servers, but with even more stff, better caht, chat history, roles, and more to be added
 - **Share your screen or your camera** with the people in your channel, with per-viewer quality caps, stats for nerds, zoom and a save-frame button.
 - **Watch with your friends**: YouTube, local files or torrents, in sync. Everyone controls playback, with subtitles and playback speed.
 - **Send files**, up to 100 GB, straight from computer to computer through WebRTC. No upload sites.
@@ -49,6 +50,16 @@ Choose **Group call** in Friends, pick the friends who are online, and start. Fr
 
 Group calls have been tested in simulation and between local test instances on a local network, not yet with real people over the internet. Calls of up to 100 people are what the code allows; the room's real limit is what the relays' upload can carry, and the call says so.
 
+### Saved Groups
+
+Click **New Group** in Friends, choose who to add, you cana dd people alter, assign roles to them.
+
+- No server, the groups act nearly like servers, but no server is needed, you cans ee who is online, and who is in call.
+- Chat history, you can have caht history, sync it from others, and share it to others.
+- Lively caht, you can see who is writing, replies, and send files, images, and gifs.
+- Private, your secret key for groups is different from you secret key for friend calls, so strangers dont see your friend key, but you can still add new friends in groups.
+- Roles, you can create roles with specific permissions, and assign them to people.
+
 ## Get started
 
 1. **Download Libertad** from the [releases page](https://github.com/DarknessIV4/Libertad/releases) and install it (the AppImage might require fuse2).
@@ -69,12 +80,14 @@ Settings and identities live in `~/.config/Libertad`; back up your identity befo
 
 The Android version is **Up Do date** with the desktop version. It is the same app in a Capacitor WebView with a Node backend. Right now it supports:
 
-- **Mumble servers.** Works with mumble servers normally like any other mumble client.
-- **Friend Calling.** Supports friend calling now, can run discovery in the background to recieve calls while the app is closed.
-- **Screen share.** You can watch someone's screen, and share your own screen.
+- **Mumble servers** Works with mumble servers normally like any other mumble client.
+- **Friend Calling** Supports friend calling now, can run discovery in the background to recieve calls while the app is closed.
+- **Group Calls**, Supports group calls like friend calls.
+- **Saved Groups**, Supports saved groups.
+- **Screen share** You can watch someone's screen, and share your own screen.
 - **Camera** sharing from the phone.
 - **YouTube Watch Together**, in sync with everyone in the room.
-- **Torrent Together.** You can now watch torrents with others normally.
+- **Torrent Together** You can now watch torrents with others normally.
 - **Picture-in-picture**: a camera, share or video keeps playing in a small window when you leave the app, and the connection stays alive in the background.
 - **Sync With desktop** you can now sync it with desktop or other mobiles with a QR code.
 
@@ -143,6 +156,7 @@ The Android version is **Up Do date** with the desktop version. It is the same a
 - **Not in Libertad yet:** push to talk while in the background, whisper and shout, positional audio, the in-game overlay, recording, and the ban list and registered-user editors.
 - **Back up your identity.** It is how servers recognize you.
 - **Sync your mobile** Syncs wioth mobiles correctly.
+- **Groups and Chat history**, Chat history only exists in groups.
 
 ### STUN and relay
 
@@ -168,9 +182,6 @@ Files go directly between Libertad users over encrypted WebRTC, with no file hos
 
 - Finish the Android version: new UI.
 - System-wide push to talk and whisper/shout
-- Rich chat between Libertad users: replies, reactions, typing indicators
-- Better file sharing and screen sharing (every extra viewer currently splits your upload). AV1 (used when your graphics card can encode it) and sharing a stream between viewers (up to 16 viewers by default, changeable in the Share dialog) are on by default but experimental: tested in simulation and one browser, not yet with real groups. Both can be turned off in the Share dialog
-- Group chats independent from Mumble servers
 - More polish and quality-of-life improvements
 
 ## For developers
