@@ -96,7 +96,7 @@ public class LibertadForegroundService extends Service {
         super.onCreate();
         try {
             ringServer = new LibertadRingServer(new LibertadRingServer.Listener() {
-                @Override public void onRing(String name) { main.post(() -> showIncomingCall(name)); }
+                @Override public void onRing(String name, boolean group, String from) { main.post(() -> showIncomingCall(name, group, from)); }
                 @Override public void onCancel() { main.post(() -> NotificationManagerCompat.from(LibertadForegroundService.this).cancel(CALL_NOTIFICATION_ID)); }
                 @Override public void onOnline() { main.post(() -> showBackendOnline()); }
             });
@@ -311,17 +311,19 @@ public class LibertadForegroundService extends Service {
 
     // ─── Incoming call while the app is closed ────────────────────────────────────
 
-    private void showIncomingCall(String name) {
+    private void showIncomingCall(String name, boolean group, String from) {
         // The page is on screen: it rings by itself
         if (uiVisible) return;
         ensureChannel();
-        String who = name == null || name.trim().isEmpty() ? "A friend" : name.trim();
+        String who = name == null || name.trim().isEmpty() ? (group ? "A group call" : "A friend") : name.trim();
         if (who.length() > 60) who = who.substring(0, 60);
+        String inviter = from == null ? "" : from.trim();
+        if (inviter.length() > 60) inviter = inviter.substring(0, 60);
         PendingIntent open = openApp(true);
         NotificationCompat.Builder b = new NotificationCompat.Builder(this, CALL_CHANNEL_ID)
             .setSmallIcon(android.R.drawable.stat_sys_phone_call)
-            .setContentTitle("Incoming call")
-            .setContentText(who + " is calling you")
+            .setContentTitle(group ? "Incoming group call" : "Incoming call")
+            .setContentText(group ? (inviter.isEmpty() ? who : who + ", from " + inviter) : who + " is calling you")
             .setContentIntent(open)
             // Opens the answer / decline screen straight away when the phone is locked; otherwise it shows as a heads-up
             .setFullScreenIntent(open, true)

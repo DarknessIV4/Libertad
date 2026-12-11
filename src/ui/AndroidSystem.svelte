@@ -1,4 +1,5 @@
 <script lang="ts">
+  import Help from './Help.svelte';
   // The System tab of Settings on Android (the desktop one is about Chromium start-up flags, GPUs and updates, none of which
   // exist here). Speaker choice, and shortcuts to the Android pages that decide whether a connection survives in the background.
   import { store } from '../lib/settings.svelte.ts';
@@ -128,16 +129,20 @@
 <div class="actions">
   <label class="check"><input type="checkbox" bind:checked={autoUpdate} onchange={() => androidAutoUpdate.set(autoUpdate)} /> Auto update</label>
   <button class="btn" disabled={updBusy} onclick={updateNow}>Update</button>
+  <Help>Checks GitHub when Libertad starts (it compares the release file's checksum with yours) and asks before downloading it. It installs the same kind of APK you have now (universal, arm64-v8a or armeabi-v7a), checked against its published checksum. The Update button checks and installs right away. The first time, Android asks you to allow installing from Libertad.</Help>
 </div>
-<p class="help">Checks GitHub when Libertad starts (it compares the release file's checksum with yours) and asks before downloading it. It installs the same kind of APK you have now (universal, arm64-v8a or armeabi-v7a), checked against its published checksum. The Update button checks and installs right away. The first time, Android asks you to allow installing from Libertad.</p>
 {#if updMsg}<p class="help">{updMsg}</p>{/if}
 
 <h3>Sound output</h3>
-<label class="check"><input type="checkbox" bind:checked={loud} onchange={setLoud} /> Play through the loudspeaker</label>
-<p class="help">Off: the earpiece, like a phone call. A headset, wired or Bluetooth, is always used when it is connected. The change applies at once while you are connected.</p>
+<div class="hrow">
+  <label class="check"><input type="checkbox" bind:checked={loud} onchange={setLoud} /> Play through the loudspeaker</label>
+  <Help>Off: the earpiece, like a phone call. A headset, wired or Bluetooth, is always used when it is connected. The change applies at once while you are connected.</Help>
+</div>
 
-<h3>Staying connected in the background</h3>
-<p class="help">While connected, Libertad runs a notification service so Android keeps it alive. Some phones (Xiaomi, Samsung, Huawei, OnePlus and others) still stop apps that are not "unrestricted". If you drop off when the screen is off, set Libertad to unrestricted under battery, and allow notifications.</p>
+<div class="hfield head">
+  <h3>Staying connected in the background</h3>
+  <Help>While connected, Libertad runs a notification service so Android keeps it alive. Some phones (Xiaomi, Samsung, Huawei, OnePlus and others) still stop apps that are not "unrestricted". If you drop off when the screen is off, set Libertad to unrestricted under battery, and allow notifications.</Help>
+</div>
 <div class="actions">
   <button class="btn" onclick={() => open('battery')}>Battery settings</button>
   <button class="btn" onclick={() => open('notifications')}>Notification settings</button>
@@ -146,8 +151,10 @@
 </div>
 {#if error}<p class="help warn">{error}</p>{:else if note}<p class="help">{note}</p>{/if}
 
-<h3>Full screen and small window</h3>
-<p class="help">If full screen keeps the status bar, or the pop-out button does nothing, these ask this phone and say what it answers.</p>
+<div class="hfield head">
+  <h3>Full screen and small window</h3>
+  <Help>If full screen keeps the status bar, or the pop-out button does nothing, these ask this phone and say what it answers.</Help>
+</div>
 <div class="actions">
   <button class="btn" disabled={busy} onclick={check}>Check this phone</button>
   <button class="btn" disabled={busy} onclick={testFullscreen}>Test full screen</button>
@@ -156,12 +163,24 @@
 {#if report}<pre class="report">{report}</pre>{/if}
 
 <h3>Startup</h3>
-<label class="check"><input type="checkbox" bind:checked={keepOnline} onchange={setKeepOnline} /> Keep the app online for friend discovery in the background</label>
-<p class="help">Friends can call you at any time, even when Libertad is closed. A small background service keeps you online; when you leave the app while you are not in a call or on a server, the app closes itself after 15 seconds and only that service stays. A call opens the app on the answer / decline screen. This also turns on \"Go online when the app starts\", and after a restart, or after you clear the recent apps, the phone brings the service back (phones with an autostart list need Libertad allowed there). On Xiaomi / HyperOS two more things are needed: lock Libertad in the recent apps (long-press its card, tap the lock), and turn on \"Display pop-up windows while running in the background\" under App permissions. That second one is what lets the service open the app out of sight to go online again by itself after the phone ended it (for example after you clear the recent apps); with it off, the notification asks you to tap it instead.</p>
-<label class="check"><input type="checkbox" bind:checked={showNote} disabled={!keepOnline} onchange={setShowNote} /> Show a notification while online in the background</label>
-<p class="help">Shows that you are online even when the app is closed. Android requires some notification for a background service, so with this off it is kept as a minimal, silent one at the bottom of the notification shade, without a status bar icon.</p>
-<label class="check"><input type="checkbox" bind:checked={store.settings.connectOnStart} onchange={() => store.saveSettings()} /> Connect to the last channel on app startup</label>
-<p class="help">When Libertad opens, it connects to the server you were last on and joins the channel you were last in.</p>
+<div class="hrow">
+  <label class="check"><input type="checkbox" bind:checked={keepOnline} onchange={setKeepOnline} /> Keep the app online for friend discovery in the background</label>
+  <Help>Friends can call you at any time, even when Libertad is closed. A small background service keeps you online; when you leave the app while you are not in a call or on a server, the app closes itself after 15 seconds and only that service stays. A call opens the app on the answer / decline screen. This also turns on \"Go online when the app starts\", and after a restart, or after you clear the recent apps, the phone brings the service back (phones with an autostart list need Libertad allowed there). On Xiaomi / HyperOS two more things are needed: lock Libertad in the recent apps (long-press its card, tap the lock), and turn on \"Display pop-up windows while running in the background\" under App permissions. That second one is what lets the service open the app out of sight to go online again by itself after the phone ended it (for example after you clear the recent apps); with it off, the notification asks you to tap it instead.</Help>
+</div>
+<div class="hrow">
+  <label class="check"><input type="checkbox" bind:checked={showNote} disabled={!keepOnline} onchange={setShowNote} /> Show a notification while online in the background</label>
+  <Help>Shows that you are online even when the app is closed. Android requires some notification for a background service, so with this off it is kept as a minimal, silent one at the bottom of the notification shade, without a status bar icon.</Help>
+</div>
+<div class="hrow">
+  <label class="check"><input type="checkbox" bind:checked={store.settings.connectOnStart} onchange={() => store.saveSettings()} /> Connect to the last channel on app startup</label>
+  <Help>When Libertad opens, it connects to the server you were last on and joins the channel you were last in.</Help>
+</div>
+
+<!-- KEEP THIS LAST: "Developer Menu" must stay at the very bottom of the System tab, as on the desktop. Anything new for System goes above it. -->
+<div class="hrow">
+  <label class="check"><input type="checkbox" bind:checked={store.settings.developerMenu} onchange={() => store.saveSettings()} /> Developer Menu</label>
+  <Help>Adds a Developer tab under System with tools for testing and finding problems: saving the app logs, device and WebView details, codec checks, friend network (DHT) and torrent status, and live memory numbers.</Help>
+</div>
 
 <style>
   h3 { margin: 24px 0 0; font-size: 15px; font-weight: 650; }

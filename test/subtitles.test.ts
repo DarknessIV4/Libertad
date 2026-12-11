@@ -1,6 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { readQuery, decodeSubtitle, normLang, openSubtitlesHash, parseReleaseName, parseSubtitles, pickSubtitle, preferredLangs, subtitlesPath } from '../src/core/subtitles.ts';
+import { isGzip, legacySearchPath, parseLegacyRows, absoluteToSeasonEpisode, looksLikeAnime, seasonSizes, splitByProbing, seasonEpisodeToAbsolute, readQuery, decodeSubtitle, normLang, openSubtitlesHash, parseReleaseName, parseSubtitles, pickSubtitle, preferredLangs, subtitlesPath } from '../src/core/subtitles.ts';
 
 test('the OpenSubtitles hash: size plus the 64-bit words of both ends', () => {
   assert.equal(openSubtitlesHash(new Uint8Array(65536), new Uint8Array(65536), 200000), '0000000000030d40');
@@ -146,4 +146,184 @@ test('the code page tables agree with the native decoder', () => {
     try { table = decodeSubtitle(all, lang); } finally { globalThis.TextDecoder = Real; }
     assert.equal(table, native, label);
   }
+});
+
+// Black Clover as IMDb lists it: season 1 has 51 episodes, season 2 starts at the 52nd; season 0 holds a special
+const BLACK_CLOVER = [
+  { season: 0, episode: 1 },
+  ...Array.from({ length: 51 }, (_, i) => ({ season: 1, episode: i + 1 })),
+  ...Array.from({ length: 13 }, (_, i) => ({ season: 2, episode: i + 1 }))
+];
+
+test('a straight-through episode number becomes IMDb\'s season and episode', () => {
+  assert.deepEqual(absoluteToSeasonEpisode(BLACK_CLOVER, 1), { season: 1, episode: 1 });
+  assert.deepEqual(absoluteToSeasonEpisode(BLACK_CLOVER, 51), { season: 1, episode: 51 });
+  assert.deepEqual(absoluteToSeasonEpisode(BLACK_CLOVER, 52), { season: 2, episode: 1 });
+  assert.deepEqual(absoluteToSeasonEpisode(BLACK_CLOVER, 64), { season: 2, episode: 13 });
+  assert.equal(absoluteToSeasonEpisode(BLACK_CLOVER, 65), null, 'past the last episode');
+  assert.equal(absoluteToSeasonEpisode(BLACK_CLOVER, 0), null);
+  assert.equal(absoluteToSeasonEpisode(BLACK_CLOVER, 1.5), null);
+  assert.equal(absoluteToSeasonEpisode([], 1), null);
+});
+
+test('the list may come in any order, with the number under either name', () => {
+  const shuffled = [{ season: 2, number: 1 }, { season: 1, episode: 2 }, { season: 1, episode: 1 }];
+  assert.deepEqual(absoluteToSeasonEpisode(shuffled, 3), { season: 2, episode: 1 });
+  assert.deepEqual(absoluteToSeasonEpisode(shuffled, 1), { season: 1, episode: 1 });
+});
+
+test('season and episode become the straight-through number', () => {
+  assert.equal(seasonEpisodeToAbsolute(BLACK_CLOVER, 2, 1), 52);
+  assert.equal(seasonEpisodeToAbsolute(BLACK_CLOVER, 1, 51), 51);
+  assert.equal(seasonEpisodeToAbsolute(BLACK_CLOVER, 2, 99), null);
+  assert.equal(seasonEpisodeToAbsolute(BLACK_CLOVER, 0, 1), null, 'specials are not counted');
+  for (const n of [1, 25, 51, 52, 64]) {
+    const se = absoluteToSeasonEpisode(BLACK_CLOVER, n)!;
+    assert.equal(seasonEpisodeToAbsolute(BLACK_CLOVER, se.season, se.episode), n, 'both ways agree');
+  }
+});
+
+test('an anime is told from a series that only has seasons', () => {
+  assert.equal(looksLikeAnime({ genres: ['Animation', 'Action'], country: 'Japan' }), true);
+  assert.equal(looksLikeAnime({ genre: ['Anime'], language: 'Japanese' }), true);
+  assert.equal(looksLikeAnime({ genres: ['Animation', 'Comedy'], country: 'United States' }), false, 'The Simpsons');
+  assert.equal(looksLikeAnime({ genres: ['Drama'], country: 'Japan' }), false);
+  assert.equal(looksLikeAnime({}), false);
+});
+
+test('a fansub file is read as episode 52 and the lookup finds season 2 episode 1 for it', () => {
+  const rel = parseReleaseName('[SubsPlease] Black Clover - 52 (1080p) [ABCD1234].mkv');
+  assert.deepEqual(rel, { title: 'Black Clover', season: 1, episode: 52 });
+  assert.deepEqual(absoluteToSeasonEpisode(BLACK_CLOVER, rel.episode!), { season: 2, episode: 1 });
+  assert.equal(subtitlesPath('series', 'tt7322224:2:1', {}), '/subtitles/series/tt7322224%3A2%3A1.json');
+});
+
+test('the episodes per season are counted without specials', () => {
+  assert.deepEqual(seasonSizes(BLACK_CLOVER), { 1: 51, 2: 13 });
+  assert.deepEqual(seasonSizes([]), {});
+});
+
+test('IMDb\'s season split is found by asking which episodes exist', async () => {
+  // Black Clover as OpenSubtitles files it: 50 + 51 + ...
+  const sizes = [50, 51, 51, 18];
+  let asks = 0;
+  const has = async (s: number, e: number) => { asks++; return s >= 1 && s <= sizes.length && e >= 1 && e <= sizes[s - 1]; };
+  assert.deepEqual(await splitByProbing(71, has), { season: 2, episode: 21 });
+  assert.ok(asks < 20, `${asks} questions`);
+  assert.deepEqual(await splitByProbing(50, has), { season: 1, episode: 50 });
+  assert.deepEqual(await splitByProbing(51, has), { season: 2, episode: 1 });
+  assert.deepEqual(await splitByProbing(152, has), { season: 3, episode: 51 });
+  assert.deepEqual(await splitByProbing(153, has), { season: 4, episode: 1 });
+  assert.equal(await splitByProbing(171, has), null, 'past the last episode');
+  assert.equal(await splitByProbing(0, has), null);
+});
+
+test('the public search is asked with its names in alphabetical order', () => {
+  assert.equal(legacySearchPath({ imdb: 'tt7441658', season: 2, episode: 20 }), '/search/episode-20/imdbid-7441658/season-2/sublanguageid-all');
+  assert.equal(legacySearchPath({ hash: '269d3bff7327c684', size: 441163421 }), '/search/moviebytesize-441163421/moviehash-269d3bff7327c684/sublanguageid-all');
+  assert.equal(legacySearchPath({ imdb: 'tt0903747', season: 1, episode: 6, hash: 'abcdabcdabcdabcd', size: 5 }),
+    '/search/episode-6/imdbid-903747/moviebytesize-5/moviehash-abcdabcdabcdabcd/season-1/sublanguageid-all');
+  assert.equal(legacySearchPath({}), null);
+});
+
+test('rows of the public search become options: other episodes and odd formats go, the exact file comes first', () => {
+  const rows = [
+    { IDSubtitleFile: '1', SubLanguageID: 'eng', SubDownloadLink: 'https://dl.opensubtitles.org/a.gz', SubDownloadsCnt: '900', SubFormat: 'srt', SeriesSeason: '2', SeriesEpisode: '20' },
+    { IDSubtitleFile: '2', SubLanguageID: 'ara', SubDownloadLink: 'https://dl.opensubtitles.org/b.gz', SubDownloadsCnt: '5', MatchedBy: 'moviehash', SubFormat: 'srt', SeriesSeason: '2', SeriesEpisode: '20' },
+    { IDSubtitleFile: '3', SubLanguageID: 'eng', SubDownloadLink: 'https://dl.opensubtitles.org/c.gz', SubFormat: 'srt', SeriesSeason: '2', SeriesEpisode: '21' },
+    { IDSubtitleFile: '4', SubLanguageID: 'fre', SubDownloadLink: 'https://dl.opensubtitles.org/d.gz', SubFormat: 'sub', SeriesSeason: '2', SeriesEpisode: '20' },
+    { IDSubtitleFile: '5', SubLanguageID: 'spa' }
+  ];
+  const got = parseLegacyRows(rows, { season: 2, episode: 20 });
+  assert.deepEqual(got.map(o => [o.lang, o.url.slice(-4)]), [['ara', 'b.gz'], ['eng', 'a.gz']]);
+  assert.deepEqual(parseLegacyRows('nope'), []);
+});
+
+test('a gzip-packed subtitle file is recognised', () => {
+  assert.equal(isGzip(Uint8Array.from([0x1f, 0x8b, 8, 0])), true);
+  assert.equal(isGzip(new TextEncoder().encode('1\n00:00:01,000 --> 00:00:02,000\nHi')), false);
+});
+
+test('a subtitle inside a zip is unpacked and parsed', async () => {
+  const { unzipSubtitle, isZip } = await import('../electron/zip.ts');
+  const zip = Uint8Array.from(Buffer.from('UEsDBBQAAAAIALeIhV2sKpPYBAAAAAIAAAAKAAAAcmVhZG1lLnR4dMvIBABQSwMEFAAAAAgAt4iFXfyoRLM4AAAAVAAAABcAAABCbGFjay5DbG92ZXIuUzAyRTIwLnNydDPkMjCwAiFDHQMDAwVdXTsFqICRjqmBAZdHak5OvkJJRmpRKheXEUyxMbpiE5AAV3Bqcn5eChcAUEsBAhQDFAAAAAgAt4iFXawqk9gEAAAAAgAAAAoAAAAAAAAAAAAAAIABAAAAAHJlYWRtZS50eHRQSwECFAMUAAAACAC3iIVd/KhEszgAAABUAAAAFwAAAAAAAAAAAAAAgAEsAAAAQmxhY2suQ2xvdmVyLlMwMkUyMC5zcnRQSwUGAAAAAAIAAgB9AAAAmQAAAAAA', 'base64'));
+  assert.equal(isZip(zip), true);
+  const cues = parseSubtitles(decodeSubtitle(unzipSubtitle(zip)!));
+  assert.deepEqual(cues.map(c => c.text), ['Hello there', 'Second']);
+  assert.equal(unzipSubtitle(Uint8Array.from([1, 2, 3, 4, 5])), null);
+});
+
+// ─── subtitles shared in a party ──────────────────────────────────────────────
+
+const srtOf = (n: number) => Array.from({ length: n }, (_, i) => {
+  const t = (ms: number) => new Date(ms).toISOString().slice(11, 23).replace('.', ',');
+  return `${i + 1}\n${t(i * 3000 + 1000)} --> ${t(i * 3000 + 3500)}\nLine ${i} of the show: ${(i * 7919).toString(36)} ${(i * 104729).toString(36)} and some words\nto fill a second row ${i % 13}\n`;
+}).join('\n');
+
+test('a shared subtitle is checked before it is taken in', async () => {
+  const { readSubtitlePayload } = await import('../src/core/shared-subs.ts');
+  const text = srtOf(5);
+  assert.ok(readSubtitlePayload({ id: 'a1', idx: 2, name: 'C:\\subs\\ep.srt', text }, 2));
+  assert.equal(readSubtitlePayload({ id: 'a1', idx: 2, name: 'x', text }, 2)?.name, 'x');
+  assert.equal(readSubtitlePayload({ id: 'a1', idx: 2, name: 'C:\\subs\\ep.srt', text }, 2)?.name, 'ep.srt');
+  assert.equal(readSubtitlePayload({ id: 'a1', idx: 1, name: 'x', text }, 2), null, 'another episode');
+  assert.equal(readSubtitlePayload({ id: 'bad id!', idx: 2, name: 'x', text }, 2), null);
+  assert.equal(readSubtitlePayload({ id: 'a1', idx: 2, name: 'x', text: 'not a subtitle at all' }, 2), null);
+  assert.equal(readSubtitlePayload({ id: 'a1', idx: 2, name: 'x', text: 'x'.repeat(400_000) }, 2), null, 'too large');
+  assert.equal(readSubtitlePayload(null, 2), null);
+  assert.equal(readSubtitlePayload({ id: 'a1', idx: 2, name: 'x', text: 5 }, 2), null);
+});
+
+test('the shared list keeps one of each file and cannot be flooded', async () => {
+  const { addShared, forEpisode, MAX_SHARED, MAX_SHARED_PER_PERSON } = await import('../src/core/shared-subs.ts');
+  const mk = (from: number, n: number, idx = 0) => ({ key: `${from}:${n}`, idx, name: `f${n}`, text: 'x', from, mine: false });
+  let list: ReturnType<typeof addShared> = [];
+  list = addShared(list, mk(1, 1));
+  list = addShared(list, mk(1, 1));
+  assert.equal(list.length, 1, 'the same file twice is one');
+  for (let n = 2; n <= 6; n++) list = addShared(list, mk(1, n));
+  assert.equal(list.filter(x => x.from === 1).length, MAX_SHARED_PER_PERSON, 'one person keeps their newest few');
+  assert.deepEqual(list.map(x => x.name), ['f4', 'f5', 'f6']);
+  for (let p = 2; p <= 9; p++) list = addShared(list, mk(p, 1));
+  assert.ok(list.length <= MAX_SHARED);
+  assert.equal(forEpisode([mk(1, 1, 0), mk(1, 2, 1)], 1).length, 1);
+});
+
+test('a whole episode of subtitles fits the party message, and arrives whole', async () => {
+  const { encodeWatchSignal, WatchAssembler, WATCH } = await import('../src/core/watch-together.ts');
+  const text = srtOf(700); // about 90 thousand characters, a long episode
+  const packets = await encodeWatchSignal(WATCH.subtitle, { id: 'a1', idx: 0, name: 'ep.srt', text });
+  assert.ok(packets.every(p => p.length <= 1000), 'every packet is under the 1000 bytes the server allows');
+  assert.ok(packets.length <= 32, `${packets.length} packets`);
+  const asm = new WatchAssembler();
+  let got: { type: number; text?: string } | null = null;
+  for (const p of packets) got = (await asm.push(1, p)) ?? got;
+  assert.equal(got?.type, WATCH.subtitle);
+  assert.equal(JSON.parse(got!.text!).text, text);
+});
+
+// ─── the OpenSubtitles login ──────────────────────────────────────────────────
+
+const KEY32 = 'w5ED7o0cjQoDYBKLi82tmLeRoUXIRHPa';
+
+test('a pasted OpenSubtitles login is read in the three shapes it may come in', async () => {
+  const { parseLogin } = await import('../src/core/opensubtitles-login.ts');
+  const want = { apiKey: KEY32, username: 'me', password: 'p@ss word' };
+  assert.deepEqual(parseLogin(JSON.stringify(want)), want, 'the JSON of opensubtitles.json');
+  assert.deepEqual(parseLogin(`apiKey: ${KEY32}\nusername: me\npassword: p@ss word`), want, 'name: value lines');
+  assert.deepEqual(parseLogin(`API key = ${KEY32}\nUser=me\nPass = p@ss word`), want, 'other spellings');
+  assert.deepEqual(parseLogin(`${KEY32}\nme\np@ss word`), want, 'three lines in order');
+  assert.equal(parseLogin('me\np@ss word\nsomething'), null);
+  assert.equal(parseLogin(JSON.stringify({ ...want, apiKey: 'short' })), null);
+  assert.equal(parseLogin(JSON.stringify({ ...want, password: '' })), null);
+  assert.equal(parseLogin(''), null);
+});
+
+test('API keys are picked out of a page of text, and hashes and ids are not taken for them', async () => {
+  const { findApiKeys, cleanLogin } = await import('../src/core/opensubtitles-login.ts');
+  const page = `Your consumers\nMy app  Key: ${KEY32}\nfile 269d3bff7327c684269d3bff7327c684 id 123456789012345678901234567890123 ${KEY32}`;
+  assert.deepEqual(findApiKeys(page), [KEY32]);
+  assert.deepEqual(findApiKeys('nothing here'), []);
+  assert.equal(cleanLogin({ apiKey: ' ' + KEY32 + ' ', username: ' me ', password: ' x ' })?.password, ' x ', 'the password is kept as typed');
+  assert.equal(cleanLogin({ apiKey: KEY32, username: '', password: 'x' }), null);
 });

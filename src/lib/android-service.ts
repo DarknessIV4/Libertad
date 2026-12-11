@@ -64,6 +64,9 @@ export const speakerPref = {
 // (the rest is the friend's name), a friend who is calling, and being online for friends, which is what lets a call arrive
 export const CALL_PREFIX = 'call:';
 export const RING_PREFIX = 'ring:';
+// The same for a group call (the rest is the group's name): one I am in, and an invitation to one
+export const GROUP_CALL_PREFIX = 'gcall:';
+export const GROUP_RING_PREFIX = 'gring:';
 export const ONLINE_LABEL = 'online:';
 
 // Settings, System: "Keep the app online for friend discovery in the background" and "Show a notification while online in the
@@ -95,11 +98,13 @@ export const onlyOnline = (labels: string[]): boolean => labels.length > 0 && la
 // What the notification says for the labels of what is up (servers and friends)
 export function serviceText(labels: string[]): string {
   const named = (prefix: string) => labels.find(l => l.startsWith(prefix))?.slice(prefix.length) ?? null;
-  const call = named(CALL_PREFIX), ring = named(RING_PREFIX);
-  const servers = labels.filter(l => !l.startsWith(CALL_PREFIX) && !l.startsWith(RING_PREFIX) && l !== ONLINE_LABEL);
+  const call = named(CALL_PREFIX), ring = named(RING_PREFIX), gcall = named(GROUP_CALL_PREFIX), gring = named(GROUP_RING_PREFIX);
+  const servers = labels.filter(l => ![CALL_PREFIX, RING_PREFIX, GROUP_CALL_PREFIX, GROUP_RING_PREFIX].some(p => l.startsWith(p)) && l !== ONLINE_LABEL);
   const server = servers.length === 1 ? `Connected to ${servers[0]}` : servers.length ? `Connected to ${servers.length} servers` : '';
   const friends = labels.includes(ONLINE_LABEL) ? 'Online for friends' : '';
   if (ring) return `${ring} is calling you`;
+  if (gring) return `Invited to the group call ${gring}`;
+  if (gcall) return server ? `In the group call ${gcall}. ${server}` : `In the group call ${gcall}`;
   if (call) return server ? `In a call with ${call}. ${server}` : `In a call with ${call}`;
   return [server, friends].filter(Boolean).join('. ');
 }

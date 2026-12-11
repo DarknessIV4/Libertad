@@ -3,14 +3,16 @@ import type { YtControls } from './yt-controls.ts';
 import { sessions } from './session.svelte.ts';
 import { share } from './share.svelte.ts';
 import { ui } from './ui.svelte.ts';
-import { WATCH, WATCH_DATA_ID, encodeWatchSignal, WatchAssembler, type WatchMode, type WatchPartyMeta, type FileMeta, type StatePayload, type NextPayload, type ReadyPayload } from '../core/watch-together.ts';
+import { WATCH, WATCH_DATA_ID, encodeWatchSignal, WatchAssembler, decodeFileChunk, type WatchMode, type WatchPartyMeta, type FileMeta, type StatePayload, type NextPayload, type ReadyPayload } from '../core/watch-together.ts';
 import { watchFileStream } from '../core/watch-stream.ts';
 import type { Session } from './session.svelte.ts';
+import { pluginDataSupported } from '../core/client.ts';
 import { getBlob } from './blobstore.ts';
 import { files } from './files.svelte.ts';
 import { validMeta, type FileMeta as SharedFile } from '../core/file-transfer.ts';
 import { validTorrentMeta, validTorrentQueue, type TorrentMeta } from '../core/torrent-meta.ts';
 import { torrentApi } from './native.ts';
+import { addShared, cleanName, forEpisode, MAX_SHARED_TEXT, readSubtitlePayload, type SharedSubtitle, type SubtitlePayload } from '../core/shared-subs.ts';
 import { store } from './settings.svelte.ts';
 
 export type { WatchMode };
@@ -291,7 +293,7 @@ class WatchTogether {
   // Plugin data needs a 1.4 server; older ones would not pass the signals on
   supported(s: Session): boolean {
     void s.tick; // reactive: the server version can arrive after login
-    return !!s.client && s.client.serverVersionNum >= 0x010400;
+    return !!s.client && pluginDataSupported(s.client.serverVersionNum);
   }
 
   // Add people to the session's list: ourselves, those here in the room and, when the host said
@@ -1196,6 +1198,52 @@ class WatchTogether {
     await this.sendWatchSignal(WATCH.next, { index, rev } satisfies NextPayload, s, undefined, true);
   }
 
+  // Torrent together: subtitle files people in the party added, for the episode now playing. They are let go when the episode
+  // is over (the next one starts, the party ends or is left), see clearSharedSubs.
+  sharedSubs = $state<SharedSubtitle[]>([]);
+  private subSeq = 0;
+
+  clearSharedSubs(): void { if (this.sharedSubs.length) this.sharedSubs = []; }
+
+  // A subtitle file this person added goes to everybody in the party. null: done (or nobody to tell); text: why it could not
+  // be shared, which leaves the file working for this person alone.
+  async shareSubtitle(name: string, text: string): Promise<string | null> {
+    const s = this.cur();
+    const party = this.getParty(s);
+    if (!party || party.meta.mode !== 3 || this.getState(s) !== 'watching' || !s.self) return null;
+    if (text.length > MAX_SHARED_TEXT) return 'That subtitle is too large to share with the others. It plays for you only.';
+    const id = `${Date.now().toString(36)}${(this.subSeq++).toString(36)}`.slice(0, 40);
+    const payload: SubtitlePayload = { id, idx: party.currentIndex, name: cleanName(name), text };
+    try {
+      await this.sendWatchSignal(WATCH.subtitle, payload, s);
+    } catch {
+      return 'That subtitle is too big to send to the others. It plays for you only.';
+    }
+    this.sharedSubs = addShared(this.sharedSubs, { key: `${s.self.session}:${id}`, idx: payload.idx, name: payload.name, text, from: s.self.session, mine: true });
+    return null;
+  }
+
+  // Somebody who just joined gets the subtitles we added for this episode, which they cannot have heard
+  private sendSubtitlesTo(s: Session, to: number): void {
+    const party = this.getParty(s);
+    if (!party || party.meta.mode !== 3 || this.getState(s) !== 'watching') return;
+    for (const sub of forEpisode(this.sharedSubs, party.currentIndex)) {
+      if (!sub.mine) continue;
+      const id = sub.key.slice(sub.key.indexOf(':') + 1);
+      void this.sendWatchSignal(WATCH.subtitle, { id, idx: sub.idx, name: sub.name, text: sub.text } satisfies SubtitlePayload, s, [to]).catch(() => {});
+    }
+  }
+
+  private handleSubtitle(s: Session, body: unknown, fromSession: number): void {
+    const party = this.getParty(s);
+    if (!party || party.meta.mode !== 3 || this.getState(s) !== 'watching' || !party.participants.includes(fromSession)) return;
+    const p = readSubtitlePayload(body, party.currentIndex);
+    if (!p) return;
+    const before = this.sharedSubs.length;
+    this.sharedSubs = addShared(this.sharedSubs, { key: `${fromSession}:${p.id}`, idx: p.idx, name: p.name, text: p.text, from: fromSession, mine: false });
+    if (this.sharedSubs.length > before) this.announce(s, fromSession, 'added a subtitle');
+  }
+
   // Torrent together: who has their copy ready to play, by session number. Someone who has not said is not listed.
   peerReady = $state<Record<number, { ready: boolean; pct?: number }>>({});
   private mine = { ready: false, pct: 0 };
@@ -1262,6 +1310,8 @@ class WatchTogether {
     const prev = party.meta.torrent;
     const next = queue[index];
     party.currentIndex = index;
+    // The finished episode's shared subtitles are let go
+    this.sharedSubs = [];
     // Everybody starts on the new link: loading, until each says otherwise
     this.mine = { ready: false, pct: 0 };
     this.peerReady = Object.fromEntries(party.participants.map(p => [p, { ready: false, pct: 0 }]));
@@ -1351,7 +1401,7 @@ class WatchTogether {
         break;
       case WATCH.join:
         // A newcomer cannot have heard how our download is going
-        if (!isSelf) this.sendReadyTo(s, fromSession);
+        if (!isSelf) { this.sendReadyTo(s, fromSession); this.sendSubtitlesTo(s, fromSession); }
         this.handleJoin(s, fromSession, body as { note?: boolean });
         break;
       case WATCH.leave:
@@ -1389,6 +1439,9 @@ class WatchTogether {
       case WATCH.next:
         if (!isSelf) this.handleNextTorrent(s, body as NextPayload, fromSession);
         break;
+      case WATCH.subtitle:
+        if (!isSelf) this.handleSubtitle(s, body, fromSession);
+        break;
       case WATCH.who:
         // Any member (host or viewer) with a party responds to who queries
         if (this.getParty(s)) this.handleWho(s, fromSession);
@@ -1414,7 +1467,6 @@ class WatchTogether {
 
     // Check for raw binary file chunk (type 30 with binary format) - legacy support
     if (data.length > 0 && data[0] === WATCH.fileChunk && data.length >= 7) {
-      const { decodeFileChunk } = await import('../core/watch-together.ts');
       const decoded = decodeFileChunk(data);
       if (decoded) {
         // Handle raw binary chunk directly, bypassing assembler
@@ -1613,6 +1665,7 @@ class WatchTogether {
   }
 
   private cleanup(s: Session) {
+    this.sharedSubs = [];
     // Torrent together: whoever is done with the party stops downloading and sharing the torrent
     const meta = this.getParty(s)?.meta;
     for (const hash of new Set([...(meta?.queue ?? []), ...(meta?.torrent ? [meta.torrent] : [])].map(t => t.infoHash))) {

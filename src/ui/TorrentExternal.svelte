@@ -258,8 +258,6 @@
     width: 100%; max-width: 900px; aspect-ratio: 16 / 9; max-height: 60vh; background: #000; border-radius: 8px;
     display: flex; align-items: center; justify-content: center; flex-shrink: 0;
   }
-  .bar { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; justify-content: center; width: 100%; max-width: 900px; }
-  .seek { flex: 1 1 140px; min-width: 120px; accent-color: var(--accent); }
   .name { margin: 0; max-width: 100%; font-weight: 600; overflow-wrap: anywhere; }
   .sub { margin: 0; font-size: 12px; font-variant-numeric: tabular-nums; color: var(--text-dim); }
   .dim { margin: 0; font-size: 14px; color: var(--text-dim); }

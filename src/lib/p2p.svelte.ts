@@ -7,6 +7,10 @@ import { identities } from './identities.svelte.ts';
 import { emptyP2pState, parseFriendCode, type P2pState, type ProfileSlot, type FriendProfileData } from '../core/p2p-wire.ts';
 import { OWN } from './banner.svelte.ts';
 import { store } from './settings.svelte.ts';
+import { groupFacts, setGroupLoad } from './relay-eligibility.ts';
+import { groupNotice } from './group-notice.ts';
+import { endText } from './group-ui.ts';
+import { groups } from './groups.svelte.ts';
 import { SLOTS, dataMime, isVideoMime, type BannerView } from '../core/banner.ts';
 
 const FLAG = 'libertad.p2p.on';
@@ -66,8 +70,13 @@ class P2pStore {
   readonly link: CallLink = {
     get muted() { return p2p.muted; },
     get deafened() { return p2p.deafened; },
-    send: (opus, frame, last) => p2pApi?.sendAudio(frame, last, opus)
+    // In a group call my voice goes to the relay, with my level; otherwise to the one friend
+    send: (opus, frame, last, level) => {
+      if (p2p.state.group?.state === 'active') p2pApi?.groupAudio(frame, last, level, opus);
+      else p2pApi?.sendAudio(frame, last, opus);
+    }
   };
+  private groupJoined = false;
 
   // Called once at start-up
   boot(): void {
@@ -75,10 +84,21 @@ class P2pStore {
     this.booted = true;
     p2pApi.onState(s => this.apply(s));
     p2pApi.onAudio((_key, frame, last, opus) => voice.receiveCall(frame, last, opus));
+    p2pApi.onGroupAudio((id, frame, last, opus) => voice.receiveGroup(id, frame, last, opus));
     p2pApi.onProfile(key => { void this.loadProfile(key); });
+    groups.source = () => this.state.groups;
+    p2pApi.onSgChat((id, m) => groups.receive(id, m));
+    p2pApi.onSgTyping?.((id, keys) => groups.typing(id, keys));
     p2pApi.state().then(s => this.apply(s)).catch(() => {});
+    this.watchNetwork();
     if (this.startup) { this.enabled = true; writeFlag(true); }
-    if (this.enabled) this.start();
+    // The bootstrap nodes named in Settings are handed over before going online, since a node keeps the list it started with
+    const go = () => { if (this.enabled) void this.start(); };
+    p2pApi.setBootstrap(store.settings.dhtBootstrap ?? '').then(go, go);
+    // The message history setting (Settings > Groups) is handed over at start and whenever it changes
+    $effect.root(() => { $effect(() => { void p2pApi?.sgHistory(store.settings.groupHistory !== false, Number(store.settings.groupHistoryLimit) || 0)?.catch(() => {}); }); });
+    // Share history with others (Settings > Groups) is handed over the same way
+    $effect.root(() => { $effect(() => { void p2pApi?.sgShare(store.settings.groupShare !== false, store.settings.groupShareMessages !== false, store.settings.groupShareImages !== false)?.catch(() => {}); }); });
     // Friends' pictures follow the limit in Settings (Largest profile picture, banner or card to fetch): the main process fetches
     // and shows no picture above it, and looks again whenever it is changed. Mbit to bytes; 0 means never.
     $effect.root(() => {
@@ -110,6 +130,7 @@ class P2pStore {
   }
 
   get call() { return this.state.call; }
+  get group() { return this.state.group; }
   get requests() { return this.state.requests; }
   get chat() { return this.state.chat; }
   sendChat = async (text: string): Promise<boolean> => (await p2pApi?.sendChat(text)) === true;
@@ -135,6 +156,25 @@ class P2pStore {
 
   // ─── Network ────────────────────────────────────────────────────────────────
 
+  // The network under the app changes (Wi-Fi drops and comes back, Wi-Fi to mobile data, the phone wakes up, the app comes back to the
+  // front): the router's mapping for the node's UDP port is gone, so what the node told the DHT about itself is stale and friends over the
+  // internet stop being reachable until it is told again. The backend announces itself again and tries the friends who are away at once.
+  // A burst of events (they come in threes) is one nudge.
+  private watching = false;
+  private watchNetwork(): void {
+    if (this.watching || typeof window === 'undefined') return;
+    this.watching = true;
+    let timer: ReturnType<typeof setTimeout> | null = null;
+    const nudge = () => {
+      if (!this.enabled || !p2pApi) return;
+      if (timer) clearTimeout(timer);
+      timer = setTimeout(() => { timer = null; if (this.enabled) void p2pApi?.networkChanged().catch(() => {}); }, 1500);
+    };
+    window.addEventListener('online', nudge);
+    (navigator as unknown as { connection?: EventTarget }).connection?.addEventListener?.('change', nudge);
+    document.addEventListener('visibilitychange', () => { if (document.visibilityState === 'visible') nudge(); });
+  }
+
   async start(): Promise<void> {
     if (!p2pApi) return;
     this.busy = true;
@@ -144,6 +184,17 @@ class P2pStore {
   setStartup(on: boolean): void {
     this.startup = on;
     writeStartup(on);
+  }
+
+  // The DHT bootstrap nodes of Settings, Advanced. A node that is online keeps the list it started with, so it is started again, unless
+  // a call is on (then the new list counts the next time it goes online).
+  async setBootstrap(text: string): Promise<void> {
+    if (!p2pApi) return;
+    let restart = false;
+    try { restart = await p2pApi.setBootstrap(text); } catch { return; }
+    if (!restart || !this.enabled || this.call || this.state.group) return;
+    try { this.apply(await p2pApi.stop()); } catch { /* already stopped */ }
+    await this.start();
   }
 
   async enable(): Promise<void> {
@@ -186,6 +237,8 @@ class P2pStore {
   }
   decline = (key: string) => p2pApi?.declineRequest(key);
   remove = (key: string) => { this.forgetProfile(key); return p2pApi?.removeFriend(key); };
+  // A friend that another device of mine removed: what was shown of them goes too (the list follows the main process)
+  forget = (key: string): void => this.forgetProfile(key);
   rename = (key: string, name: string) => p2pApi?.renameFriend(key, name);
   acceptRequests = (on: boolean) => p2pApi?.setAcceptRequests(on);
 
@@ -225,7 +278,7 @@ class P2pStore {
   private async pushProfile(): Promise<void> {
     if (!p2pApi) return;
     // Megabytes of pictures through the page and the main process are not sent while a call is on
-    if (this.joined) { this.pushAfterCall = true; return; }
+    if (this.joined || this.groupJoined) { this.pushAfterCall = true; return; }
     const run = ++this.pushRun;
     try {
       await Promise.all(SLOTS.map(s => OWN[s].loaded));
@@ -246,7 +299,7 @@ class P2pStore {
 
   async loadProfile(key: string): Promise<void> {
     if (!p2pApi) return;
-    if (this.joined) { this.loadAfterCall.add(key); return; }
+    if (this.joined || this.groupJoined) { this.loadAfterCall.add(key); return; }
     let data: FriendProfileData | null = null;
     try { data = await p2pApi.profile(key); } catch { return; }
     if (!data) return;
@@ -302,12 +355,119 @@ class P2pStore {
   async refuse(): Promise<void> { await p2pApi?.decline(); }
   async hangUp(): Promise<void> { await p2pApi?.hangUp(); }
 
+  // ─── Group calls (every frame is end-to-end encrypted) ───────────────────
+
+  // The note about IP addresses comes first, once. Who is invited are friends who are online (the main process checks that, and says
+  // false when nobody could be invited). name: what the call is called ('' lets it be "<my name>'s call").
+  async startGroup(friendKeys: string[], name = ''): Promise<boolean> {
+    if (!p2pApi || this.call || this.state.group || !friendKeys.length) return false;
+    if (!(await groupNotice())) return false;
+    this.leaveServers();
+    this.muted = this.deafened = false;
+    return p2pApi.groupStart(friendKeys, name);
+  }
+  async acceptGroup(): Promise<void> {
+    if (!p2pApi) return;
+    if (!(await groupNotice())) { await p2pApi.groupDecline(); return; }
+    this.leaveServers();
+    this.muted = this.deafened = false;
+    await p2pApi.groupAccept();
+  }
+  async declineGroup(): Promise<void> { await p2pApi?.groupDecline(); }
+  async leaveGroup(): Promise<void> { await p2pApi?.groupLeave(); }
+  async endGroup(): Promise<boolean> { return (await p2pApi?.groupEnd()) === true; }
+  async kick(id: number): Promise<boolean> { return (await p2pApi?.groupKick(id)) === true; }
+  // More friends into the call I started: how many were invited
+  async inviteGroup(friendKeys: string[]): Promise<number> { return friendKeys.length ? (await p2pApi?.groupInvite(friendKeys)) ?? 0 : 0; }
+
+  // ─── Saved groups (kept like servers; see P2pApi.sgCreate) ───────────────
+
+  // Makes a group and, with friends, rings them in a call; the new group's id, or '' when it could not be made
+  // Why the last group could not be made
+  groupError = $state('');
+  async createGroup(name: string, friendKeys: string[]): Promise<string> {
+    if (!p2pApi) return '';
+    if (friendKeys.length && !(await groupNotice())) return '';
+    if (friendKeys.length) this.leaveServers();
+    this.groupError = '';
+    try { return await p2pApi.sgCreate(String(name), [...friendKeys].map(String)); } catch (e) {
+      this.groupError = String((e as Error)?.message ?? e).replace(/^Error invoking remote method '[^']*': (Error: )?/, '');
+      return '';
+    }
+  }
+  async forgetGroup(id: string): Promise<void> { groups.forget(id); await p2pApi?.sgForget(id); }
+  async renameGroup(id: string, name: string): Promise<void> { await p2pApi?.sgRename(id, name); }
+  // Starts a call in the group (rings those who are online, or nobody with ring false) or joins the one that is on
+  async callGroup(id: string, ring = true): Promise<boolean> {
+    if (!p2pApi || this.call || this.state.group) return false;
+    if (!(await groupNotice())) return false;
+    this.leaveServers();
+    // Mute and deafen chosen before the call (in the group's bar) stay: the call starts the way they are set
+    this.pushMute();
+    return p2pApi.sgCall(id, ring);
+  }
+  async joinGroupCall(id: string): Promise<boolean> {
+    if (!p2pApi || this.call || this.state.group) return false;
+    if (!(await groupNotice())) return false;
+    this.leaveServers();
+    this.pushMute();
+    return p2pApi.sgJoin(id);
+  }
+  // Rings members (call keys) and friends (friend codes) into the group's call; how many were rung
+  async inviteToGroup(id: string, who: { members?: string[]; friends?: string[] }): Promise<number> {
+    if (!p2pApi || !(who.members?.length || who.friends?.length)) return 0;
+    if (!this.state.group && !(await groupNotice())) return 0;
+    if (!this.state.group) this.leaveServers();
+    try { return await p2pApi.sgInvite(id, { members: [...(who.members ?? [])].map(String), friends: [...(who.friends ?? [])].map(String) }); } catch { return 0; }
+  }
+  // Add friend, for a member of a group who is not a friend. Returns what to tell the person, '' when it was sent. The member's friend code is never
+  // asked for or shown: only my own goes to them, and theirs reaches this computer when they accept.
+  async requestGroupFriend(id: string, callKey: string): Promise<string> {
+    if (!p2pApi?.sgFriendRequest) return 'Friend requests from a group are not available in this build.';
+    try { return await p2pApi.sgFriendRequest(id, callKey); } catch (e) { return (e as Error).message.replace(/^Error invoking remote method '[^']*': (Error: )?/, ''); }
+  }
+  // Roles: a change (see GroupHub.rolesAct) and a command for a person in the call; each answers what to tell the person, '' when done
+  async groupRoles(id: string, act: Record<string, unknown>): Promise<string> {
+    if (!p2pApi?.sgRoles) return 'Roles are not available in this build.';
+    // Plain data only: the window's own objects are reactive proxies, which can not be sent to the main process
+    try { return await p2pApi.sgRoles(id, $state.snapshot(act)); } catch (e) { return (e as Error).message.replace(/^Error invoking remote method '[^']*': (Error: )?/, ''); }
+  }
+  async groupMod(id: string, member: string, op: 'mute' | 'unmute' | 'deafen' | 'undeafen' | 'kickCall'): Promise<string> {
+    if (!p2pApi?.sgMod) return 'Roles are not available in this build.';
+    try { return await p2pApi.sgMod(id, member, op); } catch (e) { return (e as Error).message.replace(/^Error invoking remote method '[^']*': (Error: )?/, ''); }
+  }
+  isGroupRequested = (callKey: string): boolean => (this.state.sentCallKeys ?? []).includes(callKey);
+  // A request that came from this member (their call key), waiting for me
+  requestFromMember = (callKey: string) => this.state.requests.find(r => r.callKey === callKey);
+  sendGroupMessage = async (id: string, text: string, re?: string): Promise<boolean> => { try { return (await p2pApi?.sgSend(id, text, re)) === true; } catch { return false; } };
+  sendGroupImage = async (id: string, bytes: Uint8Array, text = '', re?: string): Promise<boolean> => { try { return (await p2pApi?.sgSendImage(id, bytes, text, re)) === true; } catch { return false; } };
+  groupImage = async (id: string, h: string): Promise<Uint8Array | null> => { try { return (await p2pApi?.sgImage(id, h)) ?? null; } catch { return null; } };
+  editGroupMessage = async (id: string, msgId: string, text: string): Promise<boolean> => { try { return (await p2pApi?.sgEdit(id, msgId, text)) === true; } catch { return false; } };
+  clearGroupMessages = async (id: string): Promise<boolean> => { try { return (await p2pApi?.sgClear(id)) === true; } catch { return false; } };
+  deleteGroupMessage = async (id: string, msgId: string): Promise<boolean> => { try { return (await p2pApi?.sgDelete(id, msgId)) === true; } catch { return false; } };
+  groupMessages = async (id: string) => { try { return (await p2pApi?.sgMessages(id)) ?? []; } catch { return []; } };
+  // I am writing in this group (or stopped); only when the setting allows it
+  groupTyping = (id: string, on: boolean): void => { if (store.settings.groupTyping === false && on) return; void p2pApi?.sgTyping?.(id, on)?.catch(() => {}); };
+  readGroup = (id: string): void => { void p2pApi?.sgRead(id)?.catch(() => {}); };
+
+  // Why the last group call ended, for a line in the window (gone when another call starts)
+  get groupEndNote(): string {
+    const e = this.state.groupEnd;
+    return e && !this.state.group && !this.call ? endText(e.reason, e.name) : '';
+  }
+
+  // Muted or deafened by someone the group's roles allow to: the buttons show it, and nothing here can undo it
+  get forcedMute(): boolean { const f = this.state.group?.forced; return !!f && (f.muted || f.deafened); }
+  get forcedDeaf(): boolean { return !!this.state.group?.forced?.deafened; }
+
   setMuted(on: boolean): void {
+    if (!on && this.forcedMute) return;
     this.muted = on;
     if (!on) this.deafened = false;
     this.pushMute();
   }
   setDeafened(on: boolean): void {
+    if (!on && this.forcedDeaf) return;
     this.deafened = on;
     if (on) this.muted = true;
     this.pushMute();
@@ -318,6 +478,62 @@ class P2pStore {
   }
 
   // ─── From the main process ─────────────────────────────────────────────────
+
+  // What this device is as a relay (settings, metered, battery) goes to the main process, and what it spends on carrying the call for others
+  // comes back: the swarm takes that off its own budget (relay-eligibility.ts)
+  private async pushGroupDevice(): Promise<void> {
+    try {
+      await p2pApi?.groupDevice(groupFacts());
+      setGroupLoad((await p2pApi?.groupLoad()) ?? 0);
+    } catch { /* the node is gone: the call is over anyway */ }
+  }
+
+  // A group call: the microphone and speakers join it once it is active (the roster is verified), as for a one-to-one call
+  private applyGroup(g: P2pState['group']): void {
+    if (g?.state === 'active') voice.setGroupMembers(g.members.map(m => ({ id: m.id, key: m.key })));
+    if (g?.state === 'active' && !this.groupJoined) {
+      this.groupJoined = true;
+      void this.pushGroupDevice();
+      this.leaveServers();
+      voice.joinCall(this.link).then(() => this.pushMute());
+      clearInterval(this.engineGuard);
+      let beats = 0;
+      this.engineGuard = setInterval(() => {
+        if (!this.groupJoined) return;
+        if (++beats % 5 === 0) void this.pushGroupDevice();
+        if (!voice.running && !voice.starting) {
+          console.warn('[voice] the audio engine was not running during a group call: starting it again');
+          void voice.joinCall(this.link).then(() => this.pushMute());
+        }
+      }, 2000);
+      sounds.play('groupCallConnected');
+      this.open = false;
+    } else if (g?.state !== 'active' && this.groupJoined) {
+      this.groupJoined = false;
+      clearInterval(this.engineGuard);
+      if (this.pushAfterCall) { this.pushAfterCall = false; void this.pushProfile(); }
+      for (const k of [...this.loadAfterCall]) { this.loadAfterCall.delete(k); void this.loadProfile(k); }
+      voice.leaveCall();
+      setGroupLoad(0);
+      this.muted = this.deafened = false;
+      sounds.play('groupCallDisconnected');
+    }
+  }
+
+  // People of saved groups coming online and going offline (the first state only records who is there, so opening the app is silent)
+  private groupOnline: Set<string> | null = null;
+  private watchGroupMembers(groups: P2pState['groups']): void {
+    const now = new Set<string>();
+    for (const g of groups ?? []) for (const m of g.members) if (m.online && !m.self) now.add(`${g.id}:${m.key}`);
+    const before = this.groupOnline;
+    this.groupOnline = now;
+    if (!before) return;
+    let came = false, went = false;
+    for (const k of now) if (!before.has(k)) came = true;
+    for (const k of before) if (!now.has(k)) went = true;
+    if (came) sounds.play('groupConnected');
+    else if (went) sounds.play('groupDisconnected');
+  }
 
   private apply(s: P2pState): void {
     this.state = s;
@@ -345,7 +561,7 @@ class P2pStore {
           void voice.joinCall(this.link).then(() => this.pushMute());
         }
       }, 2000);
-      if (changed) sounds.play('connected');
+      if (changed) sounds.play('callConnected');
       // The call is on: the Friends window has done its job
       this.open = false;
     } else if (c?.state !== 'active' && this.joined) {
@@ -355,14 +571,23 @@ class P2pStore {
       for (const k of [...this.loadAfterCall]) { this.loadAfterCall.delete(k); void this.loadProfile(k); }
       voice.leaveCall();
       this.muted = this.deafened = false;
-      sounds.play('disconnected');
+      sounds.play('callDisconnected');
     }
 
-    // A ringing call rings until it is answered or gone
-    const ringing = c?.dir === 'in' && c.state === 'ringing';
+    this.applyGroup(s.group);
+    this.watchGroupMembers(s.groups);
+    // Muted or deafened for me by a member the roles allow: my own buttons follow, so the microphone stops here too
+    const f = s.group?.forced;
+    if (f && ((f.muted || f.deafened) && !this.muted || f.deafened && !this.deafened)) { this.muted = true; if (f.deafened) this.deafened = true; voice.refresh(); }
+
+    // A ringing call, or an invitation to a group call, rings until it is answered or gone
+    const friendRing = c?.dir === 'in' && c.state === 'ringing';
+    const ringing = friendRing || (s.group?.role === 'member' && s.group.state === 'ringing');
     if (ringing && !this.ring) {
-      sounds.play('privateMessage');
-      this.ring = setInterval(() => sounds.play('privateMessage'), 2200);
+      // The kind is read at every ring: a friend's call and a group invitation have their own sounds
+      const ringKind = () => (this.state.call?.dir === 'in' && this.state.call.state === 'ringing' ? 'ringFriend' : 'ringGroup') as 'ringFriend' | 'ringGroup';
+      sounds.play(ringKind());
+      this.ring = setInterval(() => sounds.play(ringKind()), 2200);
     } else if (!ringing && this.ring) {
       clearInterval(this.ring);
       this.ring = null;

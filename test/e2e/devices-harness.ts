@@ -8,7 +8,7 @@ declare global { interface Window { __signal: (line: string) => Promise<boolean>
 
 let mailbox: Mailbox | null = null;
 const progress: string[] = [];
-let options = { enabled: true, profile: true, friends: true, friendCards: true };
+let options = { enabled: true, profile: true, friends: true, friendCards: true, addons: true };
 const ctxFor = (id: string): SyncContext => ({
   options, id, identityId: 'id1', name: 'Other', mailbox: (mailbox = new Mailbox()),
   send: line => window.__signal(JSON.stringify(line)),

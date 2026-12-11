@@ -4,6 +4,7 @@
 // another client after connecting are that client's word for what was said.
 import { TEXT, TEXT_DATA_ID, KEEP, MAX_HTML, TextAssembler, encodeText, encodeHistory, parseMsg, parseEdit, parseDel, parseHistory, mergeMsgs, newId, isTextChannel, type TextMsg, type TextType } from '../core/text-signal.ts';
 import type { Session } from './session.svelte.ts';
+import { pluginDataSupported } from '../core/client.ts';
 import { getData, putData } from './blobstore.ts';
 import { sounds } from './audio/sounds.svelte.ts';
 
@@ -43,7 +44,7 @@ class TextChannels {
   // Plugin data needs a 1.4 server; older ones would not pass the messages on
   supported(s: Session): boolean {
     void s.tick; // reactive: the server version can arrive after login
-    return !!s.client && s.client.serverVersionNum >= 0x010400;
+    return !!s.client && pluginDataSupported(s.client.serverVersionNum);
   }
 
   isText(s: Session, channelId: number): boolean {

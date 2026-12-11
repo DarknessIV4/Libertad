@@ -1,18 +1,24 @@
 <script lang="ts">
+  import Help from './Help.svelte';
   import { onMount } from 'svelte';
-  import { desktop, type DeveloperReport, type DeveloperActivity, type DeveloperEnvironment } from '../lib/native.ts';
+  import { desktop, developerApi, torrentApi, type DeveloperReport, type DeveloperActivity, type DeveloperEnvironment } from '../lib/native.ts';
   import { formatBytes } from '../lib/html.ts';
   import { sessions } from '../lib/session.svelte.ts';
   import { voice } from '../lib/audio/voice.svelte.ts';
   import { store } from '../lib/settings.svelte.ts';
+  import { iceServers } from '../lib/ice.ts';
+  import { stunList } from '../core/ice-diagnose.ts';
   import { sounds, SOUND_EVENTS, type SoundEvent } from '../lib/audio/sounds.svelte.ts';
   import { trayTest } from '../lib/tray.svelte.ts';
+  import ShareDialog from './ShareDialog.svelte';
+  import TorrentTestPreview from './TorrentTestPreview.svelte';
+  import type { TorrentMeta } from '../core/torrent-meta.ts';
   import { startMeters, readMeters, resetMeters, pageCounts, localStorageInfo, rtcSnapshot, stunTest, dataTotals, type RtcRow, type StunResult } from '../lib/dev-stats.ts';
 
   // The rest of Settings > Developer: voice, network, video, torrents, performance, storage, health, tests and environment.
   // Slow things (disk sizes, ffmpeg, portals) are read on Refresh; the moving numbers every 2 seconds while "Live" is ticked.
   let { report }: { report: DeveloperReport | null } = $props();
-  const dev = desktop!.developer;
+  const dev = developerApi!;
   const clean = (e: unknown) => (e as Error).message.replace(/^Error invoking remote method '[^']+': (Error: )?/, '');
 
   let liveOn = $state(true);
@@ -28,6 +34,10 @@
   let storage = $state<Awaited<ReturnType<typeof dev.storage>> | null>(null);
   let crashes = $state<Awaited<ReturnType<typeof dev.crashes>> | null>(null);
   let ls = $state(localStorageInfo());
+  // The test torrent: the Torrent together menu, then the chosen links played in a preview (nothing is shared)
+  let testMenu = $state(false);
+  let testRun = $state<{ queue: TorrentMeta[]; title: string; key: number } | null>(null);
+  let testKey = 0;
   let stun = $state<StunResult | null>(null);
   let stunBusy = $state(false);
   let msg = $state('');
@@ -94,8 +104,8 @@
   }
   const reportJson = () => JSON.stringify(snapshot(), null, 2);
   async function copyJson() { await act(async () => { await navigator.clipboard.writeText(reportJson()); return 'Copied.'; }); }
-  async function saveReport() { await act(async () => { const p = await dev.saveText(`libertad-report-${new Date().toISOString().slice(0, 19).replace(/[:T]/g, '-')}.json`, reportJson()); return p ? `Saved to ${p}` : ''; }); }
-  async function exportSystem() { await act(async () => { const p = await dev.saveText('system.json', JSON.stringify(report?.system ?? {}, null, 2)); return p ? `Saved to ${p}` : ''; }); }
+  async function saveReport() { await act(async () => { const p = await dev.saveText(`libertad-report-${new Date().toISOString().slice(0, 19).replace(/[:T]/g, '-')}.json`, reportJson()); return p ? (desktop ? `Saved to ${p}` : p) : ''; }); }
+  async function exportSystem() { await act(async () => { const p = await dev.saveText('system.json', JSON.stringify(report?.system ?? {}, null, 2)); return p ? (desktop ? `Saved to ${p}` : p) : ''; }); }
 
   // ─── Tests ───
   const resetAll = () => { try { localStorage.removeItem('libertad.settings'); } catch { /* nothing */ } location.reload(); };
@@ -105,7 +115,17 @@
     window.dispatchEvent(new CustomEvent('libertad:update-preview', { detail: { current: report?.app.version ?? '0.0.0', latest: '9.9.9', kind: 'appimage', size: 48 * 1024 * 1024, fail: true } }));
   }
   const toggleVerbose = () => act(async () => { const on = await dev.setVerbose(!activity?.verbose); if (activity) activity.verbose = on; return `Verbose logging ${on ? 'on' : 'off'} (until the app restarts).`; });
-  async function runStun() { stunBusy = true; try { stun = await stunTest(store.settings.stunServer.trim() || 'stun:stun.l.google.com:19302'); } catch (e) { say(clean(e)); } finally { stunBusy = false; } }
+  // Tests what a connection would use (the chosen STUN, its backups and the relay). With no STUN chosen it still tests the two public ones,
+  // so the test says whether STUN would work here at all.
+  async function runStun() {
+    stunBusy = true;
+    try {
+      const set = await iceServers();
+      const hasStun = set.some(s => [s.urls].flat().some(u => /^stuns?:/i.test(u)));
+      stun = await stunTest(hasStun ? set : [...stunList('stun.l.google.com:19302', true).map(urls => ({ urls })), ...set]);
+    } catch (e) { say(clean(e)); } finally { stunBusy = false; }
+  }
+  const copyStunLog = () => act(async () => { await navigator.clipboard.writeText(stun?.log.join('\n') ?? ''); return 'STUN log copied.'; });
   async function appImageStatus() {
     const a = env?.appImage;
     say(!a ? 'Not running as an AppImage.' : `AppImage ${a.file}. Mounted at ${a.mountedAt || 'unknown'}. Extract-and-run: ${a.extractAndRun ? 'on' : 'off'}. /dev/fuse: ${a.fuseDevice ? 'present' : 'missing'}. fusermount: ${a.fusermount ? 'found' : 'missing'}.`);
@@ -156,9 +176,28 @@
   <dt>HyperDHT</dt><dd>{#if !dht?.running}not running (friends are off){:else}<span class={ok(dht.bootstrapped)}>{dht.bootstrapped ? 'bootstrapped' : 'not bootstrapped'}</span>, {dht.online} of {dht.friends} friends online, <span class={ok(!dht.firewalled)}>{dht.firewalled ? 'firewalled: hole punching may fail' : 'reachable: hole punching should work'}</span>{dht.host ? `, ${dht.host}:${dht.port}` : ''}{/if}</dd>
   <dt>Data channels</dt><dd>{dataTotals.open} open, {formatBytes(dataTotals.sent)} out, {formatBytes(dataTotals.received)} in</dd>
   <dt>Upload speed</dt><dd>{upMbit} Mbit/s now, limit {store.settings.uploadLimit ? `${store.settings.uploadLimit} Mbit/s` : 'none'}</dd>
-  <dt>STUN test</dt><dd>{#if stun}{stun.ip ? `Public IP ${stun.ip}. ` : ''}{stun.nat}{:else}not run{/if}</dd>
+  <dt>STUN test</dt><dd>{#if stun}<span class={stun.kind === 'cone' ? 'ok' : 'bad'}>{stun.ip ? `Public IP ${stun.ip}. ` : ''}{stun.nat}</span>{:else}not run{/if}</dd>
+  {#if stun}
+    <dt>What it means</dt><dd>{stun.advice}</dd>
+    <dt>IPv6</dt><dd>{stun.ipv6 ? 'this computer has an IPv6 address: IPv6 can connect where IPv4 cannot, if the other side has it too' : 'no IPv6 address found'}</dd>
+    {#if stun.relay}<dt>Relay</dt><dd><span class={stun.relay.startsWith('Relay works') ? 'ok' : 'bad'}>{stun.relay}</span></dd>{/if}
+  {/if}
 </dl>
-<div class="row buttons"><button class="btn" disabled={stunBusy} onclick={runStun}>{stunBusy ? 'Asking...' : 'Run STUN test'}</button></div>
+{#if stun?.servers.length}
+  <table>
+    <thead><tr><th>STUN server</th><th>Result</th><th>Public address</th><th>Time</th></tr></thead>
+    <tbody>
+      {#each stun.servers as r (r.server)}
+        <tr><td>{r.server}</td><td class={r.status === 'failed' ? 'bad' : 'ok'}>{r.status === 'answered' ? 'answered' : r.status === 'same' ? 'same address' : 'no answer'}{r.note ? `: ${r.note}` : ''}</td><td>{r.mapped || '-'}</td><td>{r.ms ? `${r.ms} ms` : '-'}</td></tr>
+      {/each}
+    </tbody>
+  </table>
+{/if}
+<div class="row buttons">
+  <button class="btn" disabled={stunBusy} onclick={runStun}>{stunBusy ? 'Asking...' : 'Run STUN test'}</button>
+  {#if stun?.log.length}<button class="btn" onclick={copyStunLog}>Copy STUN log</button>{/if}
+</div>
+{#if stun?.log.length}<pre class="log">{stun.log.join('\n')}</pre>{/if}
 
 <h3>Screen sharing and video</h3>
 <dl class="kv">
@@ -169,15 +208,28 @@
 
 <h3>Torrent Together</h3>
 <dl class="kv">
+{#if desktop}
   <dt>ffmpeg</dt><dd>{#if !ffmpeg}reading...{:else if !ffmpeg.length}<span class="bad">missing</span>{:else}{#each ffmpeg as f (f.ffmpeg)}<div><span class="ok">found</span> {f.version || f.ffmpeg}{f.hardware ? `, hardware encoder: ${f.hardware}` : ', no hardware encoder'}</div>{/each}{/if}</dd>
+{/if}
   <dt>Torrent engine</dt><dd>{activity?.torrents?.started ? `running, port ${activity.torrents.port || 'unknown'}` : 'not started'}</dd>
+{#if desktop}
   <dt>Transcode jobs</dt><dd>{activity?.torrents?.transcodeJobs ?? 0} running</dd>
+{/if}
 </dl>
 {#if activity?.torrents?.torrents.length}
   <table>
     <thead><tr><th>Torrent</th><th>Peers</th><th>Down</th><th>Up</th></tr></thead>
     <tbody>{#each activity.torrents.torrents as t, i (i)}<tr><td>{t.name}</td><td>{t.peers}</td><td>{formatBytes(t.down)}/s</td><td>{formatBytes(t.up)}/s</td></tr>{/each}</tbody>
   </table>
+{/if}
+{#if torrentApi}
+  <div class="row buttons">
+    <button class="btn" onclick={() => (testMenu = true)}>Test torrent</button>
+
+    <Help>Opens the Torrent together menu: search or paste a link, look it up, choose the file and press Start. It then plays here as it does in a party (download, conversion, subtitles, voices), on this computer only. Nobody is told and nothing is shared.</Help>
+  </div>
+  {#if testMenu}<ShareDialog test={(queue, title) => { testRun = { queue, title, key: ++testKey }; }} onclose={() => (testMenu = false)} />{/if}
+  {#if testRun}{#key testRun.key}<TorrentTestPreview queue={testRun.queue} title={testRun.title} onclose={() => (testRun = null)} />{/key}{/if}
 {/if}
 
 <h3>Performance</h3>
@@ -191,7 +243,9 @@
   <dt>Throttling</dt><dd>{counts.hidden ? 'hidden now' : 'visible'}, hidden for {dur(counts.hiddenSeconds)} in total{report?.system.throttleWhenHidden === false ? ' (throttling is off)' : ''}</dd>
 </dl>
 <div class="row buttons">
+{#if desktop}
   <button class="btn" onclick={() => act(() => dev.test('gc'), 'Garbage collected.')}>Force garbage collection</button>
+{/if}
   <button class="btn" onclick={resetMeters}>Reset counters</button>
 </div>
 
@@ -213,7 +267,9 @@
 <h3>App health</h3>
 <dl class="kv">
   <dt>Uncaught errors</dt><dd>{(activity?.uncaught ?? 0) + counts.errors} ({activity?.uncaught ?? 0} in the main process, {counts.errors} in the page)</dd>
+{#if desktop}
   <dt>GPU process restarts</dt><dd>{crashes?.gpuRestarts ?? 0}</dd>
+{/if}
 </dl>
 {#if crashes?.list.length}
   <h4>Crashes and helper processes gone</h4>
@@ -231,35 +287,57 @@
 <h3>Test tools</h3>
 <div class="row buttons">
   <button class="btn" onclick={() => act(() => dev.test('notification'))}>Test notification</button>
+{#if desktop}
   <button class="btn" onclick={() => act(() => trayTest(), 'Tray icon states shown.')}>Test tray icon states</button>
+{/if}
   <select bind:value={soundId} aria-label="Sound">{#each SOUND_EVENTS as s (s.id)}<option value={s.id}>{s.name}</option>{/each}</select>
   <button class="btn" onclick={() => act(() => sounds.play(soundId, true))}>Play sound</button>
 </div>
 <div class="row buttons">
   <button class="btn" onclick={fakeUpdateFailure}>Fake update failure</button>
+{#if desktop}
   <button class="btn" onclick={() => act(() => dev.test('errorDialog'))}>Fake error dialog</button>
+{/if}
   <button class="btn" onclick={toggleVerbose}>Verbose logging: {activity?.verbose ? 'on' : 'off'}</button>
+{#if desktop}
   <button class="btn" onclick={appImageStatus}>AppImage extraction status</button>
+{/if}
 </div>
 <div class="row buttons">
+{#if desktop}
   <button class="btn" onclick={() => ask('gpu', () => void act(() => dev.test('gpuFailure')))}>{confirm === 'gpu' ? 'Restart the app and simulate a GPU failure?' : 'Simulate GPU failure'}</button>
+{/if}
   <button class="btn" onclick={() => ask('reset', resetAll)}>{confirm === 'reset' ? 'Really reset settings?' : 'Reset settings'}</button>
   <button class="btn" onclick={() => ask('clear', clearAll)}>{confirm === 'clear' ? 'Really clear localStorage?' : 'Clear localStorage'}</button>
   {#if confirm}<button class="btn" onclick={() => (confirm = '')}>Cancel</button>{/if}
+  <Help>{#if desktop}The GPU test restarts the app with a graphics choice that never showed a picture; the next start takes it back to automatic, as after a black window. Reset and clear reload the app and cannot be undone.{:else}Reset and clear reload the app and cannot be undone.{/if}</Help>
 </div>
-<p class="help">The GPU test restarts the app with a graphics choice that never showed a picture; the next start takes it back to automatic, as after a black window. Reset and clear reload the app and cannot be undone.</p>
 
 <h3>Environment</h3>
 {#if env}
   <dl class="kv">
     {#each Object.entries(env.permissions) as [k, v] (k)}<dt>{k} permission</dt><dd class={v === 'granted' ? 'ok' : v === 'denied' || v === 'restricted' ? 'bad' : ''}>{v}</dd>{/each}
+{#if desktop}
     <dt>Autostart</dt><dd>{env.autostart.enabled ? 'on' : 'off'}, {env.autostart.path}</dd>
+{/if}
+{#if desktop}
     <dt>Session</dt><dd>{env.session.type || 'unknown'}{env.session.waylandDisplay ? `, Wayland ${env.session.waylandDisplay}` : ''}{env.session.display ? `, X11 ${env.session.display}` : ''}{env.session.ozone ? `, Ozone ${env.session.ozone}` : ''}</dd>
+{/if}
+{#if desktop}
     {#if env.session.type}<dt>Portals</dt><dd>{env.session.portalRunning ? 'service running' : 'service not found'}; {env.session.portals.join(', ') || 'no portal files found'}</dd>{/if}
+{/if}
+{#if desktop}
     <dt>LIBVA_DRIVER_NAME</dt><dd>{env.env.libva || 'not set'}</dd>
+{/if}
+{#if desktop}
     {#each env.env.xdg as [k, v] (k)}<dt>{k}</dt><dd class="path">{v}</dd>{/each}
+{/if}
+{#if desktop}
     {#each env.env.proxy as [k, v] (k)}<dt>{k}</dt><dd class="path">{v}</dd>{/each}
+{/if}
+{#if desktop}
     <dt>Proxy for https</dt><dd class="path">{env.env.resolvedProxy}</dd>
+{/if}
   </dl>
 {:else}<p class="help">Reading...</p>{/if}
 

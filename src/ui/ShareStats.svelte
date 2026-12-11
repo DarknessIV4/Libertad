@@ -1,13 +1,15 @@
 <script lang="ts">
   import { onDestroy } from 'svelte';
   import { share } from '../lib/share.svelte.ts';
-  import { session } from '../lib/session.svelte.ts';
+  import { session as shownSession, type Session } from '../lib/session.svelte.ts';
   import { store } from '../lib/settings.svelte.ts';
 
   // "Stats for nerds" over the stream: codecs, picture, bitrate and the network path, read
   // from the WebRTC connection once a second. own: our stream (one block per viewer).
   // session: whose stream, when it is one we watch
-  let { own, session: watched = null, onclose }: { own: boolean; session?: number | null; onclose: () => void } = $props();
+  // from: the session the people belong to (the call's stand-in session in a group), else the server on screen
+  let { own, session: watched = null, from = null, onclose }: { own: boolean; session?: number | null; from?: Session | null; onclose: () => void } = $props();
+  const session = $derived<Session>(from ?? shownSession);
 
   type Row = [string, string];
   let blocks = $state<{ title: string; rows: Row[] }[]>([]);

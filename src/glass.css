@@ -70,3 +70,10 @@
   box-shadow: inset 0 0 0 100vmax rgb(0 0 0 / var(--btn-shade, 0));
   backdrop-filter: blur(var(--btn-blur, 0px));
 }
+
+/* The "?" beside a setting: see-through when touched, like the other buttons (its text box is a .pop, above) */
+:root[data-btn-glass] .help-btn:is(:hover, :focus-visible, [aria-expanded='true']) {
+  background-color: color-mix(in srgb, var(--bg-hover) var(--btn-solid, 100%), transparent) !important;
+  box-shadow: inset 0 0 0 100vmax rgb(0 0 0 / var(--btn-shade, 0));
+  backdrop-filter: blur(var(--btn-blur, 0px));
+}

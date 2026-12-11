@@ -11,6 +11,9 @@
   import { desktop } from '../lib/native.ts';
   import { p2p } from '../lib/p2p.svelte.ts';
   import { makeServerIcon } from '../lib/images.ts';
+  import { ui } from '../lib/ui.svelte.ts';
+  import { groups } from '../lib/groups.svelte.ts';
+  import { groupMenu } from '../lib/group-actions.ts';
 
   let { onadd, onedit, onsettings, onbrowse }:
     { onadd: () => void; onedit: (s: SavedServer) => void; onsettings: () => void; onbrowse: () => void } = $props();
@@ -79,7 +82,7 @@
     {@const state = stateOf(s.id)}
     {@const unread = unreadOf(s.id)}
     {#if dropIndex === i && dragging}<div class="drop-line"></div>{/if}
-    <button class="tile" class:active={sessions.activeId === s.id} class:live={state === 'connected'}
+    <button class="tile" class:active={!groups.activeId && sessions.activeId === s.id} class:live={state === 'connected'}
       class:connecting={state === 'connecting'} class:voice={sessions.voiceId === s.id && state === 'connected'}
       class:dragged={dragging === s.id}
       title="{s.label} ({s.host}){state === 'connected' ? (sessions.voiceId === s.id ? ', voice' : ', connected') : ''}"
@@ -87,15 +90,25 @@
       ondragstart={e => { dragging = s.id; e.dataTransfer?.setData('text/plain', s.id); if (e.dataTransfer) e.dataTransfer.effectAllowed = 'move'; }}
       ondragend={() => { dragging = null; dropIndex = null; }}
       ondragover={e => onDragOver(e, i)}
-      onclick={() => sessions.open(s)}
+      onclick={() => { groups.close(); sessions.open(s); }}
       oncontextmenu={e => serverMenu(e, s, i)}>
       {#if s.icon}<img class="icon" src={s.icon} alt="" draggable="false" />{:else}{initials(s.label)}{/if}
       {#if unread}<span class="unread">{unread > 99 ? '99+' : unread}</span>{/if}
     </button>
   {/each}
+  {#if desktop}
+    {#each groups.list as g (g.id)}
+      <button class="tile group" class:active={groups.activeId === g.id} class:live={!!g.call} title="{g.name} (group{g.call ? ', call on' : ''})"
+        onclick={() => groups.open(g.id)} oncontextmenu={e => groupMenu(e, g)}>
+        {initials(g.name)}
+        {#if g.unread && groups.activeId !== g.id}<span class="unread">{g.unread > 99 ? '99+' : g.unread}</span>{/if}
+      </button>
+    {/each}
+  {/if}
   {#if dropIndex === store.servers.length && dragging}<div class="drop-line"></div>{/if}
   <input bind:this={iconPicker} type="file" accept="image/*" hidden onchange={pickIcon} />
   <button class="tile add" title="Add a server" onclick={onadd}><Icon name="plus" /></button>
+  {#if desktop}<button class="tile add" title="New group" onclick={() => (ui.newGroup = true)}><Icon name="users" /></button>{/if}
   <!-- The public list and its pings need the desktop app -->
   {#if desktop}<button class="tile add" title="Browse public servers" onclick={onbrowse}><Icon name="globe" /></button>{/if}
   <div class="spacer"></div>
@@ -116,6 +129,7 @@
 <style>
   /* The server you are talking on leads the list, wherever it sits in your own order */
   .tile.voice { order: -1; }
+  .tile.group { background: var(--bg-2); border: 1px solid var(--line); }
   .rail {
     width: 68px; flex: none; background-color: var(--glass-0, transparent); background-image: linear-gradient(rgb(0 0 0 / var(--panel-shade, 0.4)), rgb(0 0 0 / var(--panel-shade, 0.4))); backdrop-filter: blur(var(--panel-blur, 10px)); display: flex; flex-direction: column;
     align-items: center; gap: 8px; padding: 12px 0; overflow-y: auto;

@@ -84,7 +84,7 @@ export function channelMenu(c: Channel): MenuItem[] {
 // card: the menu of the profile card itself, which is not the user's menu in the lists. There is no "View profile"
 // (it is the profile), nothing about the user card (its background, hiding it), and your own mute and deafen stay
 // out; the choices for your avatar, banner and profile card take their place.
-export interface CardChoices { avatar: () => void; background: () => void; color: () => void; removeAvatar?: () => void; remove?: () => void }
+export interface CardChoices { avatar: () => void; background: () => void; color: () => void; presets?: () => void; removeAvatar?: () => void; remove?: () => void }
 export function userMenu(u: User, card?: CardChoices): MenuItem[] {
   const self = session.self;
   const isSelf = u.session === self?.session;
@@ -107,7 +107,8 @@ export function userMenu(u: User, card?: CardChoices): MenuItem[] {
         { label: 'Change avatar...', action: card.avatar },
         ...(card.removeAvatar && ownAvatar.value ? [{ label: 'Remove avatar', action: card.removeAvatar }] : []),
         { label: 'Add a background', action: card.background },
-        { label: 'Add a color', action: card.color }
+        { label: 'Add a color', action: card.color },
+        ...(card.presets ? [{ label: 'Profile presets', action: card.presets }] : [])
       );
       if (card.remove) items.push({ label: 'Remove profile card', danger: true, action: card.remove });
     }

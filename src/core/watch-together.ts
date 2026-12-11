@@ -32,7 +32,15 @@ export const WATCH = {
   fileEnd: 32,     // End of file: { }
   next: 16,        // Torrent together: on to the next link of the queue, { index, rev }
   ready: 17,       // Torrent together: whether my copy is ready to play, { ready, idx }
+  subtitle: 18,    // Torrent together: a subtitle file one person added for everybody, { id, idx, name, text }
   quality: 15,     // Viewer of a stream to its host: the most I want to receive, { fps, height } (0 = no cap)
+
+  // The swarm for a streamed file (the same technique as a shared screen, src/core/swarm*.ts). Old clients ignore these types.
+  swarmWatch: 40,  // Viewer to host: what I can decode and whether I accepted the notice ({enc, swarm, consent, v}); the host answers {swarm:0} when there is no swarm
+  swarmRoster: 41, // Host to its viewers in one message: who may link to whom, with roles and layer ceilings (or the private hello)
+  swarmReport: 42, // Viewer to host: uplink estimate, hop delay, strikes
+  swarmOffer: 43,  // Link setup between two viewers
+  swarmAnswer: 44,
 } as const;
 
 export type WatchType = typeof WATCH[keyof typeof WATCH];

@@ -155,3 +155,11 @@ label.check { display: flex; align-items: center; gap: 10px; font-size: 14px; fo
 @media (prefers-reduced-motion: reduce) {
   *, *::before, *::after { animation-duration: 1ms !important; transition-duration: 1ms !important; }
 }
+
+/* A setting with a "?" to the right of it (Help.svelte): the control takes the width, the "?" sits beside it */
+.hfield { display: flex; align-items: center; gap: 8px; min-width: 0; }
+.hfield > :first-child { flex: 1; min-width: 0; }
+/* A checkbox row: the "?" follows the words */
+.hrow { display: flex; align-items: center; gap: 8px; margin-top: 12px; }
+.hrow > label.check { margin-top: 0; flex: 0 1 auto; min-width: 0; }
+.hrow.sub { margin-left: 24px; margin-top: 8px; }

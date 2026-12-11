@@ -2,17 +2,20 @@
 // The one who wants pieces offers, the one who has them answers; both messages travel as
 // plugin data through Mumble, which also tells us who is really on the other end. Each pair
 // may end up with two connections (one offered by each side); either one is used for sending.
-import { gathered } from '../lib/ice.ts';
+import { gathered, logIceFailure } from '../lib/ice.ts';
 import { FRAME_BYTES, FRAME_PIECE, FRAME_DONE, FRAME_PROFILE, FRAME_CONTROL, encodeFrame, decodeFrame, type RateLimiter } from './file-transfer.ts';
 
 // Data channel buffer: sending pauses above HIGH and goes on below LOW
 const HIGH = 4 * 1024 * 1024;
 const LOW = 1024 * 1024;
+// Pieces being received at once on one connection
+const MAX_OPEN = 16;
 const CONNECT_MS = 20000;
 const MAX_CONNS = 32;
 const MAX_SDP = 20000;
-// After a failed attempt the peer is served through the server for a while
-const RETRY_MS = 120000;
+// After a failed attempt the peer is served through the server for a while, then a new attempt is made. Short, because a
+// person who has just changed a setting (STUN, relay) or been asked to try again should not wait two minutes for it to count.
+const RETRY_MS = 30000;
 
 export interface P2PHost {
   config(): Promise<RTCConfiguration>;
@@ -26,9 +29,14 @@ export interface P2PHost {
   profile(from: number, text: string): void;
   control(from: number, packet: Uint8Array): void;
   opened(peer: number): void;
+  // A connection closed: what was sent on it (by its id, see connId) is lost with it
+  lost?(conn: string): void;
 }
 
+let nextConn = 1;
+
 interface Conn {
+  id: string;
   peer: number;
   role: 'out' | 'in';
   pc: RTCPeerConnection;
@@ -66,6 +74,12 @@ export class FileP2P {
     return !!this.pick(peer);
   }
 
+  // Names the connection pieces to this person go on now, or null when none is open. A new connection to the same person
+  // has a new name, so what the sender remembers about the old one does not apply to it.
+  connId(peer: number): string | null {
+    return this.pick(peer)?.id ?? null;
+  }
+
   // A connection to this person is open or being made
   trying(peer: number): boolean {
     const e = this.peers.get(peer);
@@ -100,7 +114,7 @@ export class FileP2P {
     const dc = pc.createDataChannel('file', { negotiated: true, id: 0, ordered: true });
     dc.binaryType = 'arraybuffer';
     dc.bufferedAmountLowThreshold = LOW;
-    const c: Conn = { peer, role, pc, dc, open: false, born: Date.now(), last: Date.now(), partial: new Map() };
+    const c: Conn = { id: `c${nextConn++}`, peer, role, pc, dc, open: false, born: Date.now(), last: Date.now(), partial: new Map() };
     const e = this.peers.get(peer) ?? {};
     this.peers.set(peer, e);
     const old = e[role];
@@ -121,15 +135,20 @@ export class FileP2P {
       this.frame(c, new Uint8Array(ev.data));
     });
     pc.addEventListener('connectionstatechange', () => {
-      if (pc.connectionState === 'failed' || pc.connectionState === 'closed') this.shut(c);
+      // The reason goes to the console before the connection is closed (its statistics are gone after that)
+      if (pc.connectionState === 'failed') void logIceFailure('[FileP2P]', pc, `${role}, person ${peer}`).finally(() => this.shut(c));
+      else if (pc.connectionState === 'closed') this.shut(c);
     });
     // An attempt that goes nowhere is dropped, and the person is served through the server for a while
     setTimeout(() => {
-      if (!c.open && this.peers.get(peer)?.[role] === c) {
+      void (async () => {
+        if (c.open || this.peers.get(peer)?.[role] !== c) return;
+        await logIceFailure('[FileP2P]', pc, `${role}, person ${peer}, nothing within ${CONNECT_MS / 1000} s`);
+        if (c.open || this.peers.get(peer)?.[role] !== c) return;
         this.shut(c);
         if (!this.pick(peer)) this.failedUntil.set(peer, Date.now() + RETRY_MS);
         this.wake(peer);
-      }
+      })();
     }, CONNECT_MS);
     return c;
   }
@@ -152,6 +171,7 @@ export class FileP2P {
   }
 
   private shut(c: Conn, forget = true): void {
+    if (c.open) this.host.lost?.(c.id);
     c.open = false;
     try { c.pc.close(); } catch { /* already closed */ }
     const e = this.peers.get(c.peer);
@@ -225,8 +245,8 @@ export class FileP2P {
       if (f.offset !== 0) return;
       const size = this.host.expect(c.peer, f.file, f.piece);
       if (size == null || size < 1) return;
-      // The sender goes piece by piece; more open ones than this means something is wrong
-      if (c.partial.size >= 4) c.partial.clear();
+      // The sender works on a few pieces side by side (SEND_LANES in file-transfer.ts); more open ones than this means something is wrong
+      if (c.partial.size >= MAX_OPEN) c.partial.clear();
       c.partial.set(key, part = { bytes: new Uint8Array(size), got: 0 });
     }
     // Frames arrive in order on this channel; anything else is not from a sender that follows the rules

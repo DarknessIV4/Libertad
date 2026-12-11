@@ -56,3 +56,16 @@ audio codec of their own. The package is MIT licensed, Copyright (c) 2021-presen
 libopus is under the three-clause BSD license, Copyright 2001-2011 Xiph.Org, Skype Limited,
 Octasic, Jean-Marc Valin, Timothy B. Terriberry, CSIRO, Gregory Maxwell, Mark Borgerding,
 Erik de Castro Lopo.
+
+## ts-mls and the HPKE and noble packages
+
+The keys of group calls come from the Messaging Layer Security protocol (RFC 9420), implemented in
+pure TypeScript by `ts-mls` (`electron/group-mls.ts`). All of the following are MIT licensed; the
+full license text is in each package under `node_modules/`.
+
+- `ts-mls`: Copyright (c) 2025 Luka Jacobowitz.
+- `@hpke/core`, `@hpke/common` and `@hpke/chacha20poly1305`: Hybrid Public Key Encryption (RFC 9180),
+  used by ts-mls, with ChaCha20-Poly1305 for the cipher suite of group calls.
+  Copyright (c) 2023-2024 Ajitomi Daisuke.
+- `@noble/ciphers` and `@noble/hashes`: pure JavaScript ciphers and hashes, loaded by ts-mls.
+  Copyright (c) 2022 Paul Miller (https://paulmillr.com).

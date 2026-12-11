@@ -1,11 +1,19 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { readFileSync } from 'node:fs';
+import { existsSync, readFileSync } from 'node:fs';
 import path from 'node:path';
 
-// Every color scheme must stay readable: text on the surfaces it sits on, and the label on an accent button
-const css = ['themes.css', 'themes-generated.css'].map(f => readFileSync(path.resolve(import.meta.dirname, '../src', f), 'utf8')).join('\n');
-const settings = ['settings.svelte.ts', 'themes-generated.ts'].map(f => readFileSync(path.resolve(import.meta.dirname, '../src/lib', f), 'utf8')).join('\n');
+// Every color scheme must stay readable: text on the surfaces it sits on, and the label on an accent button.
+// The 89 generated schemes (themes-generated.css / .ts, made by `npm run themes`) are read when they are there; a tree
+// without them is checked on the hand-made ones alone.
+const here = (dir: string, f: string) => path.resolve(import.meta.dirname, '../src', dir, f);
+const readAll = (files: string[]) => files.filter(f => existsSync(f)).map(f => readFileSync(f, 'utf8')).join('\n');
+const generated = existsSync(here('', 'themes-generated.css')) && existsSync(here('lib', 'themes-generated.ts'));
+const css = readAll([here('', 'themes.css'), here('', 'themes-generated.css')]);
+// Only the THEMES list: settings.svelte.ts has other { id, name } lists (message layouts) that are not color schemes
+const settingsSrc = readFileSync(here('lib', 'settings.svelte.ts'), 'utf8');
+const themeList = settingsSrc.slice(settingsSrc.indexOf('export const THEMES'));
+const settings = themeList.slice(0, themeList.indexOf('\n];')) + '\n' + readAll([here('lib', 'themes-generated.ts')]);
 
 function luminance(hex: string): number {
   const n = parseInt(hex.slice(1), 16);
@@ -28,7 +36,9 @@ const themes = [...css.matchAll(/\[data-theme-preview="([\w-]+)"\] \{([^}]*)\}/g
 test('every scheme in the settings list has its colors, and the other way round', () => {
   const listed = [...settings.matchAll(/\{ id: '([\w-]+)', name:/g)].map(m => m[1]).sort();
   assert.deepEqual(themes.map(t => t.id).sort(), listed);
-  assert.equal(listed.length, 100);
+  // 6 made by hand and the one the app starts with, and with the generated ones 100 in all
+  if (generated) assert.equal(listed.length, 100);
+  else assert.ok(listed.length >= 7, `only ${listed.length} schemes`);
 });
 
 for (const t of themes) {

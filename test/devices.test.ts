@@ -285,9 +285,9 @@ test('the text pipe fails when the channel closes, goes quiet, or sends nonsense
 });
 
 test('sync options are all on until changed, and are read strictly', () => {
-  assert.deepEqual(defaultSyncOptions(), { enabled: true, profile: true, friends: true, friendCards: true });
+  assert.deepEqual(defaultSyncOptions(), { enabled: true, profile: true, friends: true, friendCards: true, addons: true });
   assert.deepEqual(cleanSyncOptions(null), defaultSyncOptions());
-  assert.deepEqual(cleanSyncOptions({ profile: false }), { enabled: true, profile: false, friends: true, friendCards: true });
+  assert.deepEqual(cleanSyncOptions({ profile: false }), { enabled: true, profile: false, friends: true, friendCards: true, addons: true });
   assert.deepEqual(cleanSyncOptions({ profile: 'no', friends: 0 }), defaultSyncOptions(), 'only true and false count');
   // Friends' pictures and cards need the friends
   assert.equal(cleanSyncOptions({ friends: false, friendCards: true }).friendCards, false);

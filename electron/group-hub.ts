@@ -1,0 +1,1070 @@
+// Saved groups on the network: a "door" for each group (a HyperDHT server on a key pair every holder of the group's secret can work out for me),
+// links to the doors of the other members, and on those links: who is online, the list of people, rings into a call, the news that a call is on,
+// and the group's messages. Calls themselves are made by group-core.ts; this decides who is rung and who is told. No server: only the members'
+// own computers (see the serverless guarantee, test/group.test.ts). Takes the DHT as a parameter, so it is tested on a local test network.
+import { createHash, createHmac, randomBytes } from 'node:crypto';
+import type { Dht, DhtServer, DhtSocket } from './p2p-core.ts';
+import { GroupCalls, signBytes, verifyBytes, groupCallSecret } from './group-core.ts';
+import { GroupStore, groupHistory, groupShare, sharesMsg, doorKeyPair, doorProof, groupIdOf, newGroupSecret, type GroupRecord } from './group-store.ts';
+import { FrameReader } from '../src/core/p2p-wire.ts';
+import { TypingTracker } from '../src/core/typing.ts';
+import {
+  foldRoles, signEntry, verifyEntry, parseEntry, addEntries, wouldCount, lateOk, pickOwner, rolesView, nextPos, modAllowed, modBytes, parseMod, can, entryId, cleanRoleId, cleanRoleName, cleanPerms,
+  EVERYONE, MOD_WINDOW_MS, MAX_ROLE_ENTRIES, type RolesState, type RoleEntry, type RoleBody, type ModOp, type GroupPerm
+} from '../src/core/group-roles.ts';
+import type { P2pSavedGroup, P2pGroupMessage } from '../src/core/p2p-wire.ts';
+import {
+  DOOR, TYPING_REFRESH_MS, parseTyping, HAVE_IDS, SYNC_MAX, MAX_GROUP_PEOPLE, MAX_GROUP_IMG, IMG_CHUNK, cleanImgHash, cleanMsgId, delBytes, editsOf, haveSum, sameSum, parseHaveMsg, sniffImage, cleanGroupName, cleanGroupText, cleanMemberName, decodeJson, mergePeople, msgBytes, parseCallState, parseDoorHello, parseDoorRing,
+  parseGroupMsg, parseGroupDel, parseFriendReq, parsePeople, toHex, unhex, type DoorCallState, type GroupGrant, type GroupMsg, type GroupPeople
+} from '../src/core/group-wire.ts';
+
+const hex = (b: Uint8Array) => Buffer.from(b).toString('hex');
+const unref = (t: ReturnType<typeof setTimeout>) => { t.unref?.(); return t; };
+const HELLO_MS = 5000;
+const MAX_DIALS = 6;
+const HANDOVER_MS = 5000;
+const BACKOFF = [5000, 15000, 45000, 120000, 300000];
+// A message this young that arrives as chat is live; an older one is history, and is taken only while Share history is on for its kind
+const LIVE_MS = 120000;
+// A picture is handed to whoever asks for it this long after it was sent, whatever the sharing setting says (it belongs to a live message)
+const LIVE_IMG_MS = 600000;
+
+function frame(type: number, value: unknown): Uint8Array {
+  const body = new TextEncoder().encode(JSON.stringify(value));
+  const out = new Uint8Array(5 + body.length);
+  new DataView(out.buffer).setUint32(0, 1 + body.length);
+  out[4] = type;
+  out.set(body, 5);
+  return out;
+}
+
+const rawFrame = (type: number, body: Uint8Array): Uint8Array => {
+  const out = new Uint8Array(5 + body.length);
+  new DataView(out.buffer).setUint32(0, 1 + body.length);
+  out[4] = type;
+  out.set(body, 5);
+  return out;
+};
+
+interface Link {
+  // Pieces of pictures on their way in, by hash
+  imgIn?: Map<string, { buf: Uint8Array; got: number }>;
+  socket: DhtSocket;
+  key: string;
+  out: boolean;
+  reader: FrameReader;
+  ready: boolean;
+  // What this person says about the call of the group they are in
+  call?: DoorCallState;
+  waiting: (() => void)[];
+}
+interface Live { typers: TypingTracker; typeTimer?: ReturnType<typeof setTimeout>; mine: { on: boolean; at: number }; expect?: { old: string; until: number }; rec: GroupRecord; st: RolesState; pending: RoleEntry[]; secret: Uint8Array; door?: DhtServer; links: Map<string, Link>; dialing: Map<string, { step: number; next: number; busy: boolean }>; sentCall: string }
+
+export interface HubOptions {
+  dht: Dht;
+  keyPair: { publicKey: Uint8Array; secretKey: Uint8Array };
+  store: GroupStore;
+  calls: GroupCalls;
+  name(): string;
+  friendOfCallKey(callKey: string): string | undefined;
+  friendName(friend: string): string;
+  // Something changed that the page shows
+  changed(): void;
+  // A message arrived (or was sent by me: mine)
+  onChat(id: string, m: P2pGroupMessage): void;
+  // Who is writing in a group changed: their call keys, in the order they started. The page names them.
+  onTyping?(id: string, keys: string[]): void;
+  // I was removed from a group (kicked or banned): its record is gone from here, and a call of it that I was in has to be left
+  onRemoved?(id: string): void;
+  // A member sent me a friend request over our link (callKey: theirs, proven by the link itself)
+  onFriendRequest?(callKey: string, code: string, name: string, nonce: string): void;
+  now?: () => number;
+  // How often the missing doors are tried (15 s)
+  tickMs?: number;
+}
+
+export class GroupHub {
+  private o: HubOptions;
+  private live = new Map<string, Live>();
+  private timer?: ReturnType<typeof setInterval>;
+  private running = false;
+  readonly selfKey: string;
+
+  private since = Date.now();
+  constructor(o: HubOptions) { this.o = o; this.selfKey = hex(o.keyPair.publicKey); }
+
+  private now() { return this.o.now ? this.o.now() : Date.now(); }
+
+  // ─── Lifecycle ──────────────────────────────────────────────────────────────
+
+  async start(): Promise<void> {
+    if (this.running) return;
+    this.running = true;
+    for (const rec of this.o.store.groups.values()) await this.open(rec);
+    this.timer = unref(setInterval(() => this.tick(), this.o.tickMs ?? 15000));
+    this.tick();
+  }
+
+  async stop(): Promise<void> {
+    this.running = false;
+    clearInterval(this.timer);
+    for (const a of [...this.asking.values()]) a.done(false);
+    const closing: Promise<void>[] = [];
+    for (const g of this.live.values()) closing.push(this.shut(g));
+    this.live.clear();
+    await Promise.all(closing);
+  }
+
+  private async shut(g: Live): Promise<void> {
+    for (const l of g.links.values()) { l.socket.destroy(); }
+    g.links.clear();
+    clearTimeout(g.typeTimer);
+    await g.door?.close().catch(() => {});
+  }
+
+  private async open(rec: GroupRecord): Promise<void> {
+    if (this.live.has(rec.id)) return;
+    const secret = unhex(rec.secret);
+    const g: Live = { typers: new TypingTracker(), mine: { on: false, at: 0 }, rec, st: foldCached(rec.roles ?? [], rec.owner ?? ''), pending: [], secret, links: new Map(), dialing: new Map(), sentCall: '' };
+    this.live.set(rec.id, g);
+    // I am one of my group's people, seen now
+    this.mergeIn(g, { members: [{ key: this.selfKey, name: this.o.name(), at: this.now() }], gone: [] });
+    try {
+      g.door = this.o.dht.createServer({ firewall: pk => hex(pk) === this.selfKey }, socket => this.onDoor(g, socket));
+      await g.door.listen(doorKeyPair(secret, this.selfKey));
+    } catch { /* the door is retried when the network is back (stop and start) */ }
+  }
+
+  // ─── Making, joining and leaving groups ─────────────────────────────────────
+
+  // A new group with me in it; its id
+  async create(name: string): Promise<string | null> {
+    const n = cleanGroupName(name);
+    if (!n || !this.running) return null;
+    const secret = newGroupSecret();
+    const rec: GroupRecord = { id: groupIdOf(secret), name: n, secret: hex(secret), createdAt: this.now(), people: { members: [], gone: [] }, readAt: this.now() };
+    // Whoever makes the group is its owner: the claim is dated with the group, so it is the earliest there can be
+    rec.owner = this.selfKey;
+    rec.roles = [signEntry(rec.id, { k: 'owner' }, this.selfKey, rec.createdAt, b => signBytes(this.o.keyPair.secretKey, b))];
+    this.o.store.put(rec);
+    await this.open(rec);
+    this.o.changed();
+    return rec.id;
+  }
+
+  secretOf(id: string): Uint8Array | undefined { const g = this.live.get(id); return g?.secret; }
+  nameOf(id: string): string | undefined { return this.live.get(id)?.rec.name; }
+  has(id: string): boolean { return this.live.has(id); }
+
+  rename(id: string, name: string): boolean {
+    const g = this.live.get(id), n = cleanGroupName(name);
+    if (!g || !n) return false;
+    g.rec.name = n;
+    void this.o.store.save();
+    this.o.changed();
+    return true;
+  }
+
+  // Leaves: the others are told, and the group, its secret and its messages are gone from here
+  async forget(id: string): Promise<boolean> {
+    const g = this.live.get(id);
+    if (!g) return false;
+    const gone = frame(DOOR.bye, { at: this.now() });
+    for (const l of g.links.values()) if (l.ready && !l.socket.destroyed) l.socket.write(gone);
+    this.live.delete(id);
+    // The goodbye is on its way before the links are cut
+    unref(setTimeout(() => { void this.shut(g); }, 500));
+    await this.o.store.remove(id);
+    this.o.changed();
+    return true;
+  }
+
+  // The admin of a call that I accepted gives me its group: from now on it is mine like a server
+  async granted(grant: GroupGrant): Promise<void> {
+    if (groupIdOf(unhex(grant.secret)) !== grant.groupId || !this.running) return;
+    const have = this.live.get(grant.groupId);
+    const people: GroupPeople = { members: grant.members.map(m => ({ key: m.key, name: m.name, at: this.now() })), gone: [] };
+    if (have) { this.mergeIn(have, people); if (grant.owner && !have.rec.owner) this.pinOwner(have, grant.owner); this.o.changed(); return; }
+    const rec: GroupRecord = { id: grant.groupId, name: cleanGroupName(grant.name) || 'Group', secret: grant.secret, createdAt: this.now(), people: { members: [], gone: [] }, readAt: this.now() };
+    // The member who let me in says who the owner is
+    if (grant.owner) rec.owner = grant.owner;
+    this.o.store.put(rec);
+    await this.open(rec);
+    this.mergeIn(this.live.get(rec.id)!, people);
+    this.tick();
+    this.o.changed();
+  }
+
+  // A person came into a call of the group (the admin tells me): they are a member of the group
+  joined(id: string, key: string, name: string): void {
+    const g = this.live.get(id);
+    if (!g || key === this.selfKey || g.st.banned.has(key)) return;
+    this.mergeIn(g, { members: [{ key, name, at: this.now() }], gone: [] });
+  }
+
+  info(id: string): { name: string; secret: Uint8Array; members: { key: string; name: string }[]; owner?: string } | undefined {
+    const g = this.live.get(id);
+    return g && { name: g.rec.name, secret: g.secret, members: g.rec.people.members.map(m => ({ key: m.key, name: m.name })), ...(g.rec.owner && { owner: g.rec.owner }) };
+  }
+
+  // ─── The people ─────────────────────────────────────────────────────────────
+
+  // Takes what another list says into mine; passes it on when it changed anything
+  private mergeIn(g: Live, p: GroupPeople, from?: Link): void {
+    if (!this.o.store.mergePeople(g.rec, p)) return;
+    const msg = frame(DOOR.members, { members: g.rec.people.members, gone: g.rec.people.gone });
+    for (const l of g.links.values()) if (l.ready && l !== from && !l.socket.destroyed) l.socket.write(msg);
+    this.o.changed();
+    this.tick();
+  }
+
+  private isMember(g: Live, key: string): boolean { return g.rec.people.members.some(m => m.key === key); }
+
+  // ─── Links between doors ────────────────────────────────────────────────────
+
+  private tick(): void {
+    if (!this.running) return;
+    let busy = 0;
+    for (const g of this.live.values()) for (const d of g.dialing.values()) if (d.busy) busy++;
+    const now = this.now();
+    for (const g of this.live.values()) {
+      for (const m of g.rec.people.members) {
+        if (m.key === this.selfKey || busy >= MAX_DIALS || g.st.banned.has(m.key)) continue;
+        const l = g.links.get(m.key);
+        const d = g.dialing.get(m.key);
+        if ((l?.ready) || d?.busy || (d && d.next > now)) continue;
+        this.dial(g, m.key);
+        busy++;
+      }
+    }
+  }
+
+  private dial(g: Live, key: string, then?: () => void): void {
+    const state = g.dialing.get(key) ?? { step: 0, next: 0, busy: false };
+    state.busy = true;
+    g.dialing.set(key, state);
+    let socket: DhtSocket;
+    try { socket = this.o.dht.connect(doorKeyPair(g.secret, key).publicKey, { keyPair: this.o.keyPair }); } catch { return void this.failed(g, key, state); }
+    socket.on('error', () => {});
+    const doorKey = hex(doorKeyPair(g.secret, key).publicKey);
+    const link: Link = { socket, key, out: true, reader: new FrameReader(), ready: false, waiting: then ? [then] : [] };
+    const giveUp = unref(setTimeout(() => { if (!link.ready) socket.destroy(); }, HELLO_MS * 3));
+    socket.once('open', () => {
+      socket.write(frame(DOOR.hello, { groupId: g.rec.id, name: this.o.name(), proof: doorProof(g.secret, g.rec.id, this.selfKey, doorKey) }));
+    });
+    this.wire(g, link, () => clearTimeout(giveUp));
+    socket.once('close', () => { clearTimeout(giveUp); if (!link.ready) this.failed(g, key, state); });
+  }
+
+  private failed(g: Live, key: string, state: { step: number; next: number; busy: boolean }): void {
+    state.busy = false;
+    state.next = this.now() + BACKOFF[Math.min(state.step++, BACKOFF.length - 1)];
+  }
+
+  // A link to a door, dialed or received: one frame reader, one place where frames are handled
+  private wire(g: Live, link: Link, onReady?: () => void): void {
+    const socket = link.socket;
+    socket.on('data', (chunk: Buffer) => {
+      const frames = link.reader.push(new Uint8Array(chunk.buffer, chunk.byteOffset, chunk.byteLength));
+      if (!frames) return void socket.destroy();
+      for (const f of frames) {
+        if (socket.destroyed) return;
+        this.onFrame(g, link, f.type, f.payload, onReady);
+      }
+    });
+    socket.on('close', () => {
+      if (g.links.get(link.key) === link) {
+        g.links.delete(link.key);
+        // What they said about a call goes with the link, and so does their "writing"
+        if (link.call) this.o.changed();
+        this.typed(g, link.key, false);
+        if (link.ready) this.o.changed();
+      }
+    });
+  }
+
+  private onDoor(g: Live, socket: DhtSocket): void {
+    socket.on('error', () => {});
+    const key = hex(socket.remotePublicKey);
+    if (!this.live.has(g.rec.id) || key === this.selfKey) return void socket.destroy();
+    const link: Link = { socket, key, out: false, reader: new FrameReader(), ready: false, waiting: [] };
+    const t = unref(setTimeout(() => { if (!link.ready) socket.destroy(); }, HELLO_MS));
+    this.wire(g, link, () => clearTimeout(t));
+  }
+
+  private onFrame(g: Live, link: Link, type: number, payload: Uint8Array, onReady?: () => void): void {
+    if (!link.ready) {
+      if (link.out && type === DOOR.helloOk) {
+        const o = decodeJson(payload);
+        this.ready(g, link, cleanMemberName(o?.name));
+        onReady?.();
+      } else if (!link.out && type === DOOR.hello) {
+        const h = parseDoorHello(payload);
+        const proof = h && doorProof(g.secret, g.rec.id, link.key, hex(doorKeyPair(g.secret, this.selfKey).publicKey));
+        if (!h || h.groupId !== g.rec.id || h.proof !== proof || g.st.banned.has(link.key)) return void link.socket.destroy();
+        link.socket.write(frame(DOOR.helloOk, { name: this.o.name() }));
+        // Whoever proved the secret is a member
+        this.ready(g, link, h.name);
+        onReady?.();
+      } else link.socket.destroy();
+      return;
+    }
+    switch (type) {
+      case DOOR.members: {
+        const p = parsePeople(decodeJson(payload));
+        if (p) this.mergeIn(g, p, link);
+        return;
+      }
+      case DOOR.callState: {
+        const c = parseCallState(payload);
+        if (!c) return;
+        link.call = c.active ? c : undefined;
+        this.o.changed();
+        return;
+      }
+      case DOOR.ring: return this.onRing(g, link, payload);
+      case DOOR.ringReply: return;
+      case DOOR.ringCancel: { const o = decodeJson(payload); if (typeof o?.callId === 'string') this.o.calls.cancelRing(o.callId); return; }
+      case DOOR.chat: return this.onChat(g, link, payload, false);
+      case DOOR.sync: return this.onChat(g, link, payload, true);
+      case DOOR.have: return this.onHave(g, link, payload);
+      case DOOR.del: return this.onDel(g, link, payload);
+      case DOOR.friendReq: {
+        const r = parseFriendReq(payload);
+        if (!r) return;
+        this.o.onFriendRequest?.(link.key, r.code, r.name, r.nonce);
+        // Only that it arrived: nothing says whether it was kept, so the sender learns nothing of the answer before it comes
+        link.socket.write(frame(DOOR.friendAck, { nonce: r.nonce }));
+        return;
+      }
+      case DOOR.friendAck: {
+        const nonce = decodeJson(payload)?.nonce;
+        const ask = typeof nonce === 'string' ? this.asking.get(nonce) : undefined;
+        if (ask && ask.key === link.key) ask.done(true);
+        return;
+      }
+      case DOOR.roles: return this.onRoles(g, link, payload);
+      case DOOR.mod: return this.onMod(g, link, payload);
+      case DOOR.typing: {
+        // Only from a member (the link has proved the secret) who is not banned; only about themselves, since the link says who it is
+        const on = parseTyping(payload);
+        if (on !== null && this.isMember(g, link.key) && !g.st.banned.has(link.key)) this.typed(g, link.key, on);
+        return;
+      }
+      case DOOR.imgWant: return this.onImgWant(g, link, payload);
+      case DOOR.imgData: return this.onImgData(g, link, payload);
+      case DOOR.bye: {
+        const at = Number(decodeJson(payload)?.at);
+        this.mergeIn(g, { members: [], gone: [{ key: link.key, at: Number.isFinite(at) && at > 0 ? Math.floor(at) : this.now() }] }, link);
+        link.socket.destroy();
+        return;
+      }
+    }
+  }
+
+  // A link became usable: both sides tell each other what they have
+  private ready(g: Live, link: Link, name: string): void {
+    if (g.st.banned.has(link.key)) return void link.socket.destroy();
+    const old = g.links.get(link.key);
+    if (old && old !== link && old.ready) {
+      // Both sides dialed at once: the link dialed by the lower key stays, on both sides
+      const lower = (l: Link) => (l.out ? this.selfKey : l.key);
+      if (lower(link) > lower(old)) { link.socket.destroy(); return; }
+      old.socket.destroy();
+    }
+    link.ready = true;
+    g.links.set(link.key, link);
+    g.dialing.delete(link.key);
+    this.mergeIn(g, { members: [{ key: link.key, name, at: this.now() }], gone: [] }, link);
+    const s = link.socket;
+    s.write(frame(DOOR.members, { members: g.rec.people.members, gone: g.rec.people.gone }));
+    this.sendRoles(g, link);
+    const call = this.o.calls.groupCall();
+    if (call?.groupId === g.rec.id) s.write(frame(DOOR.callState, { callId: call.callId, name: call.name, relayKey: call.admin, size: call.size, active: true }));
+    this.sendSum(g, link);
+    // I am in the middle of a message: the one who just came online hears it too
+    if (g.mine.on && this.now() - g.mine.at < TYPING_REFRESH_MS * 2) s.write(frame(DOOR.typing, { on: true }));
+    for (const fn of link.waiting.splice(0)) fn();
+    this.o.changed();
+  }
+
+  // Runs fn once there is a working link to this member (dialing now if there is none)
+  private withLink(g: Live, key: string, fn: (l: Link) => void): void {
+    const l = g.links.get(key);
+    if (l?.ready && !l.socket.destroyed) return fn(l);
+    this.dial(g, key, () => { const k = g.links.get(key); if (k?.ready) fn(k); });
+  }
+
+  // A friend request to a member, over our link (dialed if there is none): true once they said it arrived, false when they could not be reached
+  // within a few seconds (they are offline). The member is told my friend code and nothing else; I learn theirs only when they accept.
+  private asking = new Map<string, { key: string; done: (ok: boolean) => void }>();
+  friendRequest(id: string, key: string, body: { code: string; name: string; nonce: string }): Promise<boolean> {
+    const g = this.live.get(id);
+    if (!g || !this.running || key === this.selfKey || !this.isMember(g, key)) return Promise.resolve(false);
+    return new Promise(resolve => {
+      let over = false;
+      const done = (ok: boolean) => { if (over) return; over = true; clearTimeout(t); this.asking.delete(body.nonce); resolve(ok); };
+      const t = unref(setTimeout(() => done(false), 8000));
+      this.asking.set(body.nonce, { key, done });
+      this.withLink(g, key, l => {
+        if (over) return;
+        if (l.socket.destroyed) return done(false);
+        l.socket.write(frame(DOOR.friendReq, body));
+      });
+    });
+  }
+
+  // ─── Roles ──────────────────────────────────────────────────────────────────
+  // The rules are a log of signed entries (src/core/group-roles.ts) that every member holds. Entries are taken from whoever sends them when their
+  // signature is good; whether one counts is decided by the log itself. What is kept of each author is limited, so one member can not fill the log.
+
+  private static readonly PER_AUTHOR = 200;
+
+  // Is this person allowed to do this in the group, by the rules I hold
+  allowed(id: string, perm: GroupPerm, key = this.selfKey): boolean {
+    const g = this.live.get(id);
+    return !!g && can(g.st, key, perm);
+  }
+
+  private sendRoles(g: Live, link: Link): void {
+    const all = [...(g.rec.roles ?? [])].sort((a, b) => a.at - b.at);
+    for (let i = 0; i < all.length && !link.socket.destroyed; i += 60) link.socket.write(frame(DOOR.roles, { entries: all.slice(i, i + 60) }));
+  }
+
+  // Keeps entries that are new (checked already), works the rules out again, passes the new ones on, and does what they ask
+  private commitRoles(g: Live, incoming: RoleEntry[], from?: Link): RoleEntry[] {
+    const { list, fresh } = addEntries(g.rec.roles ?? [], incoming);
+    if (!fresh.length) return [];
+    g.rec.roles = list;
+    g.st = foldCached(list, g.rec.owner ?? '');
+    void this.o.store.save();
+    const msg = frame(DOOR.roles, { entries: fresh });
+    for (const l of g.links.values()) if (l.ready && l !== from && !l.socket.destroyed) l.socket.write(msg);
+    this.afterRoles(g, fresh);
+    this.o.changed();
+    this.retryPending(g);
+    return fresh;
+  }
+
+  // Does this entry count here: by the rules of its time (the log), and, when it is old news, by the rules of now (see lateOk)
+  private counts(g: Live, held: readonly RoleEntry[], e: RoleEntry): boolean {
+    const owner = g.rec.owner ?? '';
+    return !!owner && wouldCount(held, e, owner) && lateOk(held, e, owner);
+  }
+
+  // Entries that did not count when they came (their author's power may be granted by an entry that is still on its way) wait a while in memory
+  // (not kept, not passed on); they are tried again whenever something is added. This also keeps entries of nobody in particular out of the log.
+  private retryPending(g: Live): void {
+    if (!g.pending.length) return;
+    const held = g.rec.roles ?? [];
+    const have = new Set(held.map(entryId));
+    g.pending = g.pending.filter(p => !have.has(entryId(p)));
+    const now = g.pending.filter(p => this.counts(g, held, p));
+    if (!now.length) return;
+    g.pending = g.pending.filter(p => !now.includes(p));
+    this.commitRoles(g, now);
+  }
+
+  // The owner is learned (see pickOwner): the rules are worked out again with them, and what was waiting is tried again
+  private pinOwner(g: Live, key: string): void {
+    if (g.rec.owner || !/^[0-9a-f]{64}$/.test(key)) return;
+    g.rec.owner = key;
+    g.st = foldCached(g.rec.roles ?? [], key);
+    void this.o.store.save();
+    this.o.changed();
+    this.retryPending(g);
+  }
+
+  private afterRoles(g: Live, fresh: RoleEntry[]): void {
+    const st = g.st;
+    // Me: removed from the group (kicked after I came in, or banned)
+    if (this.selfKey !== st.owner && (st.banned.has(this.selfKey) || (st.kicked.get(this.selfKey) ?? 0) > g.rec.createdAt)) {
+      const id = g.rec.id;
+      void this.forget(id).then(() => this.o.onRemoved?.(id));
+      return;
+    }
+    // Others who were just kicked or banned are no longer people of the group here; their links are cut once the news is on its way
+    const now = this.now();
+    for (const e of fresh) {
+      if ((e.k !== 'kick' && e.k !== 'ban') || !st.ok.has(entryId(e)) || e.who === this.selfKey || now - e.at > 86400000) continue;
+      this.mergeIn(g, { members: [], gone: [{ key: e.who, at: Math.max(now, e.at) }] });
+      this.cut(g, e.who);
+    }
+    for (const key of st.banned.keys()) this.cut(g, key);
+  }
+
+  private cut(g: Live, key: string): void {
+    const l = g.links.get(key);
+    if (l) unref(setTimeout(() => l.socket.destroy(), 400));
+  }
+
+  private onRoles(g: Live, link: Link, payload: Uint8Array): void {
+    const o = decodeJson(payload);
+    if (!o || !Array.isArray(o.entries)) return;
+    const held = g.rec.roles ?? [];
+    const count = new Map<string, number>();
+    for (const e of held) count.set(e.by, (count.get(e.by) ?? 0) + 1);
+    const ok: RoleEntry[] = [];
+    for (const raw of (o.entries as unknown[]).slice(0, 80)) {
+      const e = parseEntry(raw);
+      // Not dated in the future (a date far ahead would put it after everything), not too many from one author, and signed by its author
+      if (!e || e.at > this.now() + 600000 || (count.get(e.by) ?? 0) >= GroupHub.PER_AUTHOR || held.length + ok.length >= MAX_ROLE_ENTRIES) continue;
+      if (!verifyEntry(g.rec.id, e, verifyBytes)) continue;
+      count.set(e.by, (count.get(e.by) ?? 0) + 1);
+      ok.push(e);
+    }
+    if (!ok.length) return;
+    // A group with no owner pinned here: take the earliest claim among what arrives (a member who let me in has said who it is, and then this is skipped)
+    if (!g.rec.owner) { const claim = pickOwner(ok); if (claim) this.pinOwner(g, claim); }
+    ok.sort((x, y) => x.at - y.at);
+    const take: RoleEntry[] = [];
+    for (const e of ok) {
+      if (this.counts(g, [...held, ...take], e)) take.push(e);
+      else if (!g.pending.some(p => entryId(p) === entryId(e)) && !held.some(h => entryId(h) === entryId(e))) { g.pending.push(e); if (g.pending.length > 100) g.pending.shift(); }
+    }
+    if (take.length) this.commitRoles(g, take, link);
+    else this.retryPending(g);
+  }
+
+  // Makes an entry of mine (a change to the roles) if the rules let me; answers what to tell the person, '' when it was done
+  async rolesAct(id: string, act: unknown): Promise<string> {
+    const g = this.live.get(id);
+    const a = act as Record<string, unknown> | null;
+    if (!g || !this.running) return 'You are offline. Go online in Friends.';
+    if (!a || typeof a !== 'object') return 'Nothing to do.';
+    const st = g.st;
+    let body: RoleBody;
+    const member = typeof a.member === 'string' ? a.member : '';
+    switch (a.t) {
+      case 'owner':
+        if (st.owner) return 'This group has an owner already.';
+        body = { k: 'owner' };
+        break;
+      case 'role': {
+        const rid = a.id ? cleanRoleId(a.id) : toHex(new Uint8Array(randomBytes(4)));
+        const old = st.roles.get(rid);
+        const name = rid === EVERYONE ? '' : cleanRoleName(a.name);
+        if (!rid || (rid !== EVERYONE && !name)) return 'The role needs a name.';
+        const color = typeof a.color === 'string' && /^#[0-9a-f]{6}$/i.test(a.color) ? a.color.toLowerCase() : old?.color ?? '#99aab5';
+        const pos = rid === EVERYONE ? 1e9 : typeof a.pos === 'number' && Number.isFinite(a.pos) ? a.pos : old?.pos ?? nextPos(st);
+        body = { k: 'role', role: rid, name, color, perms: cleanPerms(a.perms), pos };
+        break;
+      }
+      case 'delRole': { const rid = cleanRoleId(a.id); if (!rid || rid === EVERYONE) return 'That role can not be removed.'; body = { k: 'delRole', role: rid }; break; }
+      case 'assign': {
+        if (!/^[0-9a-f]{64}$/.test(member) || !Array.isArray(a.roles)) return 'Nothing to do.';
+        body = { k: 'assign', who: member, roles: [...new Set(a.roles.map(cleanRoleId).filter(x => x && x !== EVERYONE))] };
+        break;
+      }
+      case 'kick': case 'ban': case 'unban': {
+        if (!/^[0-9a-f]{64}$/.test(member)) return 'Nothing to do.';
+        const name = cleanMemberName(g.rec.people.members.find(m => m.key === member)?.name ?? st.banned.get(member)?.name ?? '');
+        body = a.t === 'ban' ? { k: 'ban', who: member, name } : { k: a.t, who: member };
+        break;
+      }
+      default: return 'Nothing to do.';
+    }
+    // Later than anything held, so the order of time is the order of what I did
+    const last = (g.rec.roles ?? []).reduce((m, e) => Math.max(m, e.at), 0);
+    const e = signEntry(g.rec.id, body, this.selfKey, Math.max(this.now(), last + 1), b => signBytes(this.o.keyPair.secretKey, b));
+    if (!wouldCount(g.rec.roles ?? [], e, g.rec.owner || (body.k === 'owner' ? this.selfKey : ''))) {
+      return body.k === 'owner' ? 'Could not take ownership.' : 'You are not allowed to do that. (A role, or a person, that is as high as yours or higher can not be changed.)';
+    }
+    if ((g.rec.roles ?? []).length >= MAX_ROLE_ENTRIES) return 'The group has reached the most changes it can keep.';
+    if (body.k === 'owner') this.pinOwner(g, this.selfKey);
+    this.commitRoles(g, [e]);
+    return '';
+  }
+
+  // A moderation command for a person in the call: mute, deafen, or take out of the call. It goes straight to them, signed; their own computer
+  // checks it against the rules it holds and only then does it. They have to be online.
+  mod(id: string, target: string, op: ModOp): Promise<string> {
+    const g = this.live.get(id);
+    if (!g || !this.running) return Promise.resolve('You are offline. Go online in Friends.');
+    if (!/^[0-9a-f]{64}$/.test(target) || target === this.selfKey) return Promise.resolve('That person could not be found.');
+    if (!modAllowed(g.st, this.selfKey, target, op)) return Promise.resolve('You are not allowed to do that to this person.');
+    const base = { op, by: this.selfKey, target, at: this.now() };
+    const cmd = { ...base, sig: signBytes(this.o.keyPair.secretKey, modBytes(id, base)) };
+    return new Promise(resolve => {
+      let over = false;
+      const done = (m: string) => { if (over) return; over = true; clearTimeout(t); resolve(m); };
+      const t = unref(setTimeout(() => done('They are not online right now.'), 6000));
+      this.withLink(g, target, l => {
+        if (over) return;
+        if (l.socket.destroyed) return done('They are not online right now.');
+        l.socket.write(frame(DOOR.mod, cmd));
+        done('');
+      });
+    });
+  }
+
+  private seenMods = new Set<string>();
+  private onMod(g: Live, link: Link, payload: Uint8Array): void {
+    const c = parseMod(payload);
+    // For me, from the person whose link this is, signed by them, fresh, not heard before, and allowed by the rules I hold
+    if (!c || c.target !== this.selfKey || c.by !== link.key || Math.abs(this.now() - c.at) > MOD_WINDOW_MS) return;
+    if (!verifyBytes(c.by, modBytes(g.rec.id, c), c.sig) || !modAllowed(g.st, c.by, this.selfKey, c.op)) return;
+    const k = `${c.by}/${c.op}/${c.at}`;
+    if (this.seenMods.has(k)) return;
+    this.seenMods.add(k);
+    if (this.seenMods.size > 200) this.seenMods.delete(this.seenMods.values().next().value!);
+    this.o.calls.applyMod(g.rec.id, c.op);
+  }
+
+  // ─── Calls ──────────────────────────────────────────────────────────────────
+
+  // Starts a call in the group and rings its people who are online
+  async call(id: string, only?: string[]): Promise<boolean> {
+    const g = this.live.get(id);
+    if (!g) return false;
+    if (!(await this.o.calls.create([], g.rec.name, { id, secret: g.secret, name: g.rec.name }))) return false;
+    this.ring(id, (only ?? g.rec.people.members.map(m => m.key)).filter(k => k !== this.selfKey && (only || g.links.get(k)?.ready)));
+    return true;
+  }
+
+  // Joins the call of the group that someone told me is on
+  join(id: string): boolean {
+    const g = this.live.get(id);
+    if (!g) return false;
+    // Rung into this very call already: joining is accepting
+    if (this.o.calls.ringingGroup() === id) return this.o.calls.accept();
+    const c = this.remoteCall(g);
+    if (!c || this.o.calls.busy()) return false;
+    const r = this.o.calls.ringIn({ id, secret: g.secret }, { callId: c.callId, name: c.name, relayKey: c.relayKey }, () => {});
+    return r === 'ringing' && this.o.calls.accept();
+  }
+
+  // Rings these members into the call that I am in (any member can: the token is the group's, not the admin's)
+  ring(id: string, keys: string[]): number {
+    const g = this.live.get(id);
+    const call = this.o.calls.groupCall();
+    if (!g || !call || call.groupId !== id) return 0;
+    let n = 0;
+    for (const key of new Set(keys)) {
+      if (key === this.selfKey || !this.isMember(g, key) || g.st.banned.has(key)) continue;
+      const token = toHex(new Uint8Array(createHmac('sha256', groupCallSecret(g.secret, call.callId)).update(Buffer.concat([unhex(call.callId), unhex(key)])).digest()));
+      this.withLink(g, key, l => l.socket.write(frame(DOOR.ring, { callId: call.callId, name: call.name, relayKey: call.admin, token })));
+      n++;
+    }
+    return n;
+  }
+
+  // The host of a call is gone. The people still in it pass the call on: the first of them, by key, starts it again and rings the others, whose
+  // clients take the ring without asking (they were in the call). If the first does not, the next does after a few seconds, and so on.
+  handover(h: { groupId: string; callId: string; name: string; successors: string[]; staying: boolean }): void {
+    const g = this.live.get(h.groupId);
+    if (!g || !this.running) return;
+    const keys = [...new Set(h.successors)].sort();
+    const rank = keys.indexOf(this.selfKey);
+    if (keys.length < 2) return;
+    // Taking a ring without asking: I was in the call, and it comes from the one who took it over
+    g.expect = { old: h.callId, until: this.now() + keys.length * HANDOVER_MS + 20000 };
+    if (rank < 0) return;
+    unref(setTimeout(() => { void this.takeOver(g, h, keys); }, 1200 + rank * HANDOVER_MS));
+  }
+
+  private async takeOver(g: Live, h: { callId: string; name: string; staying: boolean }, keys: string[]): Promise<void> {
+    if (!this.running || this.live.get(g.rec.id) !== g || g.expect?.old !== h.callId) return;
+    const mine = this.o.calls.groupCall();
+    if (mine?.groupId === g.rec.id && mine.callId !== h.callId) return;
+    const other = this.remoteCall(g);
+    if (other && other.callId !== h.callId) return;
+    // Still in the old call, which limps on without its host
+    if (mine?.groupId === g.rec.id && mine.callId === h.callId) this.o.calls.leave();
+    if (!(await this.call(g.rec.id, keys))) return;
+    g.expect = undefined;
+  }
+
+  private onRing(g: Live, link: Link, payload: Uint8Array): void {
+    const r = parseDoorRing(payload);
+    if (!r || r.relayKey === this.selfKey) return;
+    const reply = (accept: boolean, busy: boolean) => { if (link.ready && !link.socket.destroyed) link.socket.write(frame(DOOR.ringReply, { callId: r.callId, accept, busy })); };
+    // The call I was in goes on under a new host: come along
+    const e = g.expect;
+    if (e && this.now() < e.until && r.callId !== e.old) {
+      const here = this.o.calls.groupCall();
+      if (here?.groupId === g.rec.id && here.callId === e.old) this.o.calls.leave();
+      if (this.o.calls.ringIn({ id: g.rec.id, secret: g.secret }, r, reply) === 'ringing' && this.o.calls.accept()) { g.expect = undefined; return; }
+    }
+    if (this.o.calls.ringIn({ id: g.rec.id, secret: g.secret }, r, reply) === 'busy') reply(false, true);
+  }
+
+  // The call of the group that someone else is in (the biggest, when two are on)
+  private remoteCall(g: Live): DoorCallState | null {
+    let best: DoorCallState | null = null;
+    for (const l of g.links.values()) if (l.call && (!best || l.call.size > best.size)) best = l.call;
+    return best;
+  }
+
+  // The page's calls changed: the people of the group are told that a call is on, or that it is over
+  refresh(): void {
+    if (!this.running) return;
+    const call = this.o.calls.groupCall();
+    for (const g of this.live.values()) {
+      const mine = call?.groupId === g.rec.id ? call : null;
+      const key = mine ? `${mine.callId}/${mine.size}/${mine.admin}` : '';
+      if (key === g.sentCall) continue;
+      const msg = mine
+        ? frame(DOOR.callState, { callId: mine.callId, name: mine.name, relayKey: mine.admin, size: mine.size, active: true })
+        : frame(DOOR.callState, { callId: g.sentCall.split('/')[0], active: false });
+      g.sentCall = key;
+      for (const l of g.links.values()) if (l.ready && !l.socket.destroyed) l.socket.write(msg);
+    }
+  }
+
+  // ─── Who is writing ─────────────────────────────────────────────────────────
+  // Said over the door links, straight to each member I am linked with and no further: a hint for the moment, not a record. Nothing is kept
+  // of it on disk, and a member who hears it counts it for a few seconds unless it is said again (see TYPING_TTL_MS in group-wire.ts).
+
+  // I am writing in this group (on) or stopped (off). The page says it as I type; saying it again within a moment is not sent again.
+  typing(id: string, on: boolean): boolean {
+    const g = this.live.get(id);
+    if (!g) return false;
+    const now = this.now();
+    if (on && g.mine.on && now - g.mine.at < TYPING_REFRESH_MS) return true;
+    if (!on && !g.mine.on) return true;
+    g.mine = { on, at: now };
+    const msg = frame(DOOR.typing, { on });
+    let sent = false;
+    for (const l of g.links.values()) if (l.ready && !l.socket.destroyed) { l.socket.write(msg); sent = true; }
+    return sent || !on;
+  }
+
+  // Someone started or stopped writing (or dropped out): the page is told when the list changed
+  private typed(g: Live, key: string, on: boolean): void {
+    if (!g.typers.set(key, on, this.now())) return;
+    this.typedSchedule(g);
+    this.o.onTyping?.(g.rec.id, g.typers.keys(this.now()));
+  }
+
+  // When the next hint runs out, the list is looked at again, so a "stopped" that never came does not leave a name on the screen
+  private typedSchedule(g: Live): void {
+    clearTimeout(g.typeTimer);
+    const next = g.typers.nextExpiry();
+    if (next === null) return;
+    g.typeTimer = unref(setTimeout(() => {
+      if (g.typers.expire(this.now())) this.o.onTyping?.(g.rec.id, g.typers.keys(this.now()));
+      this.typedSchedule(g);
+    }, Math.max(50, next - this.now() + 20)));
+  }
+
+  // ─── Messages ───────────────────────────────────────────────────────────────
+
+  // re: the message this one answers (it has to be held here), or nothing
+  send(id: string, text: string, re?: unknown): boolean {
+    const g = this.live.get(id);
+    const t = cleanGroupText(text);
+    if (!g || !t) return false;
+    return this.post(id, g, t, undefined, this.replyTo(id, re));
+  }
+
+  // A picture, with a few words if there are any. The bytes are checked by what they are (not by what the sender says) and kept as they are.
+  sendImage(id: string, bytes: Uint8Array, text = '', re?: unknown): boolean {
+    const g = this.live.get(id);
+    const mime = bytes instanceof Uint8Array ? sniffImage(bytes) : null;
+    if (!g || !mime || bytes.length < 1 || bytes.length > MAX_GROUP_IMG) return false;
+    const h = createHash('sha256').update(bytes).digest('hex');
+    this.o.store.putImg(id, h, bytes);
+    return this.post(id, g, cleanGroupText(text), { h, mime, n: bytes.length }, this.replyTo(id, re));
+  }
+  private replyTo(id: string, re: unknown): string | undefined {
+    const r = cleanMsgId(re);
+    return r && this.o.store.has(id, r) ? r : undefined;
+  }
+
+  // Changes the text of a message of mine. The new text replaces the old on this device, marked as edited (so a copy of the old text that
+  // someone's history sharing hands back later changes nothing), and is signed anew and sent to everyone linked; the ones who are not
+  // online get it when they next compare histories. A picture message keeps its picture and may lose its words, a message without one needs words.
+  edit(id: string, msgId: string, text: string): boolean {
+    const g = this.live.get(id);
+    const held = this.o.store.get(id, cleanMsgId(msgId));
+    const t = cleanGroupText(text);
+    if (!g || !held || held.author !== this.selfKey || (!t && !held.img)) return false;
+    // Nothing to change: a success, and nothing is sent
+    if (t === held.text) return true;
+    // Later than the copy held, even when the clock stands still or went back
+    const edited = Math.max(this.now(), held.at, (held.edited ?? 0) + 1);
+    const base = { id: held.id, author: held.author, name: held.name, at: held.at, text: t, edited, ...(held.img && { img: held.img }), ...(held.re && { re: held.re }) };
+    const m: GroupMsg = { ...base, sig: signBytes(this.o.keyPair.secretKey, msgBytes(id, base)) };
+    if (!this.o.store.edit(id, m)) return false;
+    this.spread(g, m);
+    this.o.onChat(id, this.view(id, m));
+    this.o.changed();
+    return true;
+  }
+
+  // Deletes a message of mine, for everybody: its text and picture are gone here and a deletion tag stays in its place, signed by me. The ones
+  // who are online get the deletion now. The others get it later when histories are compared, and only if they share history and so do I (see
+  // onHave): until then they keep their copy. A tag that stays is what keeps a copy from coming back to me through somebody's history.
+  // The chat of a group cleared on this device (every message, whoever wrote it; nothing is sent)
+  clearMessages(id: string): boolean {
+    if (!this.live.has(id) && !this.o.store.groups.has(id)) return false;
+    if (this.o.store.discardAll(id)) this.o.changed();
+    return true;
+  }
+
+  deleteMessage(id: string, msgId: string): boolean {
+    const g = this.live.get(id);
+    const held = g ? this.o.store.get(id, cleanMsgId(msgId)) : undefined;
+    if (!g || !held || held.author !== this.selfKey) return false;
+    // Not before the message was sent, even when the clock went back
+    const at = Math.max(this.now(), held.at);
+    const base = { id: held.id, author: held.author, at };
+    const d = { ...base, sig: signBytes(this.o.keyPair.secretKey, delBytes(id, base)) };
+    const gone = this.view(id, held);
+    if (!this.o.store.bury(id, d)) return false;
+    const msg = frame(DOOR.del, d);
+    for (const l of g.links.values()) if (l.ready && !l.socket.destroyed) l.socket.write(msg);
+    this.o.onChat(id, { ...gone, deleted: true });
+    this.o.changed();
+    return true;
+  }
+
+  // The time of a message is the moment it is sent, in UTC (Date.now() counts from 1970-01-01T00:00:00Z on every machine whatever its time zone)
+  private post(id: string, g: Live, text: string, img?: GroupMsg['img'], re?: string): boolean {
+    const base = { id: toHex(new Uint8Array(randomBytes(8))), author: this.selfKey, name: cleanMemberName(this.o.name()), at: this.now(), text, ...(img && { img }), ...(re && { re }) };
+    const m: GroupMsg = { ...base, sig: signBytes(this.o.keyPair.secretKey, msgBytes(id, base)) };
+    this.o.store.add(id, m);
+    this.spread(g, m);
+    // The message is the end of my writing: the others drop it when it arrives, so nothing more is said about it
+    g.mine = { on: false, at: 0 };
+    this.o.onChat(id, this.view(id, m));
+    this.o.changed();
+    return true;
+  }
+
+  private spread(g: Live, m: GroupMsg | null, except?: Link, ready?: Uint8Array): void {
+    const msg = ready ?? frame(DOOR.chat, m);
+    for (const l of g.links.values()) if (l.ready && l !== except && !l.socket.destroyed) l.socket.write(msg);
+  }
+
+  // A message, live (chat) or from the history of someone else (sync). A message that is held already is taken again only as a newer edit of it.
+  private onChat(g: Live, link: Link, payload: Uint8Array, history: boolean): void {
+    const m = parseGroupMsg(decodeJson(payload));
+    if (!m || m.at > this.now() + 86400000 || (m.edited ?? 0) > this.now() + 86400000) return;
+    // Old messages are history, whatever frame brought them: taken only while this device shares history, and only the kinds it shares.
+    // An edit is as old as the moment it was made, not the message it changes.
+    const old = history || (m.edited ?? m.at) < this.now() - LIVE_MS;
+    if (old && !sharesMsg(m)) return;
+    // History off: what arrives from before this session is history, not kept
+    if (!groupHistory.keep && m.at < this.since) return;
+    // Written by a member, and by the key that says so
+    if (!this.isMember(g, m.author) || !verifyBytes(m.author, msgBytes(g.rec.id, m), m.sig)) return;
+    // Deleted (by its author, or on this device): nothing of it comes back
+    if (this.o.store.isDead(g.rec.id, m.id, m.author)) return;
+    const fresh = this.o.store.has(g.rec.id, m.id) ? this.o.store.edit(g.rec.id, m) : this.o.store.add(g.rec.id, m);
+    if (m.img && !this.o.store.hasImg(g.rec.id, m.img.h)) this.wantImg(link, m.img.h);
+    // What they were writing has arrived
+    if (!history && !m.edited) this.typed(g, m.author, false);
+    if (!fresh) return;
+    if (!history) this.spread(g, m, link);
+    this.o.onChat(g.rec.id, this.view(g.rec.id, m));
+    this.o.changed();
+  }
+
+  // The author deleted a message: signed by them, and taken whoever sends it. Live (the author or someone passing it on): taken whatever the
+  // sharing setting; handed over as history (h): taken only while this device shares history. The message goes from here and the page is told.
+  private onDel(g: Live, link: Link, payload: Uint8Array): void {
+    const d = parseGroupDel(decodeJson(payload));
+    if (!d || d.at > this.now() + 86400000) return;
+    if (d.history && !(groupShare.on && (groupShare.messages || groupShare.images))) return;
+    if (!this.isMember(g, d.author) || !verifyBytes(d.author, delBytes(g.rec.id, d), d.sig)) return;
+    const held = this.o.store.get(g.rec.id, d.id);
+    const gone = held && this.view(g.rec.id, held);
+    const { history, ...del } = d;
+    if (!this.o.store.bury(g.rec.id, del)) return;
+    if (!history) this.spread(g, null, link, frame(DOOR.del, del));
+    if (gone) { this.o.onChat(g.rec.id, { ...gone, deleted: true }); this.o.changed(); }
+  }
+
+  // ─── Share history ──────────────────────────────────────────────────────────
+
+  // What this device would compare and send as history: the newest messages of the kinds it shares, oldest first
+  private shared(g: Live): GroupMsg[] { return this.o.store.messages(g.rec.id).filter(sharesMsg).slice(-HAVE_IDS); }
+
+  // A link is up: say in one small frame what I hold (the count, the newest time and a fingerprint of the ids). Nothing at all when I do not share.
+  private sendSum(g: Live, link: Link): void {
+    if (!groupShare.on || !(groupShare.messages || groupShare.images) || link.socket.destroyed) return;
+    link.socket.write(frame(DOOR.have, { sum: haveSum(this.shared(g)) }));
+  }
+
+  // The summaries match: nothing to do. They do not: say which messages I hold, and the other side sends what I lack (and I what it lacks).
+  private onHave(g: Live, link: Link, payload: Uint8Array): void {
+    const h = parseHaveMsg(decodeJson(payload));
+    if (!h || !groupShare.on) return;
+    const mine = this.shared(g);
+    if (!h.ids) {
+      if (h.sum && !sameSum(h.sum, haveSum(mine)) && !link.socket.destroyed) link.socket.write(frame(DOOR.have, { ids: mine.map(m => m.id), ed: editsOf(mine) }));
+      return;
+    }
+    // What they hold, by id. I send what is newer than the oldest of mine they hold, and what they lack of that.
+    const theirs = new Set(h.ids);
+    let floor = 0;
+    for (const m of mine) if (theirs.has(m.id) && (!floor || m.at < floor)) floor = m.at;
+    const lack = mine.filter(m => !theirs.has(m.id) && m.at >= floor).slice(-SYNC_MAX);
+    for (const m of lack) if (!link.socket.destroyed) link.socket.write(frame(DOOR.sync, m));
+    // What they hold that I have edited since: the newer copy goes to them (they keep the one they have if it is the same or newer)
+    const newer = mine.filter(m => m.edited && theirs.has(m.id) && m.edited > (h.ed?.[m.id] ?? 0)).slice(-SYNC_MAX);
+    for (const m of newer) if (!link.socket.destroyed) link.socket.write(frame(DOOR.sync, m));
+    // What they hold that was deleted by its author, and I know it: the deletion goes to them (as history, so they take it only while they share)
+    const dels = this.o.store.deletions(g.rec.id).filter(d => theirs.has(d.id)).slice(0, SYNC_MAX);
+    for (const d of dels) if (!link.socket.destroyed) link.socket.write(frame(DOOR.del, { ...d, h: true }));
+    if (h.reply && !link.socket.destroyed) link.socket.write(frame(DOOR.have, { ids: mine.map(m => m.id), ed: editsOf(mine) }));
+  }
+
+  // The setting changed here: tell everyone linked what I hold now and ask for theirs (they may have said it before, when I was not listening)
+  shareChanged(): void {
+    if (!groupShare.on) return;
+    for (const g of this.live.values()) {
+      const mine = this.shared(g);
+      for (const l of g.links.values()) if (l.ready && !l.socket.destroyed) l.socket.write(frame(DOOR.have, { ids: mine.map(m => m.id), ed: editsOf(mine), r: true }));
+    }
+  }
+
+  // ─── Pictures ───────────────────────────────────────────────────────────────
+
+  private wantImg(link: Link, h: string): void {
+    if (link.ready && !link.socket.destroyed) link.socket.write(frame(DOOR.imgWant, { h }));
+  }
+
+  private onImgWant(g: Live, link: Link, payload: Uint8Array): void {
+    const h = cleanImgHash(decodeJson(payload)?.h);
+    const bytes = h ? this.o.store.img(g.rec.id, h) : null;
+    const owner = h ? this.o.store.imgOwner(g.rec.id, h) : undefined;
+    if (!h || !bytes || !owner) return;
+    // A picture of a live message goes to whoever asks; an older one only while this device shares pictures
+    if (owner.at < this.now() - LIVE_IMG_MS && !(groupShare.on && groupShare.images)) return;
+    const hash = unhex(h);
+    for (let off = 0; off < bytes.length; off += IMG_CHUNK) {
+      if (link.socket.destroyed) return;
+      const chunk = bytes.subarray(off, off + IMG_CHUNK);
+      const body = new Uint8Array(40 + chunk.length);
+      body.set(hash, 0);
+      new DataView(body.buffer).setUint32(32, off);
+      new DataView(body.buffer).setUint32(36, bytes.length);
+      body.set(chunk, 40);
+      link.socket.write(rawFrame(DOOR.imgData, body));
+    }
+  }
+
+  // Pieces arrive in order; the whole is taken only when it is the picture the message names (same hash, same size, a picture of the kind it says)
+  private onImgData(g: Live, link: Link, payload: Uint8Array): void {
+    if (payload.length <= 40) return;
+    const h = toHex(payload.subarray(0, 32));
+    const owner = this.o.store.imgOwner(g.rec.id, h);
+    if (!owner?.img || this.o.store.hasImg(g.rec.id, h)) return;
+    const v = new DataView(payload.buffer, payload.byteOffset, payload.byteLength);
+    const off = v.getUint32(32), total = v.getUint32(36), chunk = payload.subarray(40);
+    if (total !== owner.img.n || off + chunk.length > total) return;
+    const inn = link.imgIn ?? (link.imgIn = new Map());
+    let st = inn.get(h);
+    if (off === 0) { if (inn.size >= 4 && !st) return; st = { buf: new Uint8Array(total), got: 0 }; inn.set(h, st); }
+    if (!st || off !== st.got) return;
+    st.buf.set(chunk, off);
+    st.got += chunk.length;
+    if (st.got < total) return;
+    inn.delete(h);
+    if (createHash('sha256').update(st.buf).digest('hex') !== h || sniffImage(st.buf) !== owner.img.mime) return;
+    this.o.store.putImg(g.rec.id, h, st.buf);
+    this.o.onChat(g.rec.id, this.view(g.rec.id, owner));
+    this.o.changed();
+  }
+
+  // The bytes of a picture held here, for the page
+  image(id: string, h: unknown): Uint8Array | null {
+    const k = cleanImgHash(h);
+    return k && this.live.has(id) ? this.o.store.img(id, k) : null;
+  }
+
+  messages(id: string): P2pGroupMessage[] {
+    const g = this.live.get(id);
+    return g ? this.o.store.messages(id).map(m => this.view(id, m)) : [];
+  }
+
+  private view(id: string, m: GroupMsg): P2pGroupMessage { return viewOf(this.o, m, this.selfKey, id); }
+
+  read(id: string): void {
+    const g = this.live.get(id);
+    if (!g) return;
+    const last = this.o.store.messages(id).at(-1)?.at ?? 0;
+    if (last <= g.rec.readAt) return;
+    g.rec.readAt = last;
+    void this.o.store.save();
+    this.o.changed();
+  }
+
+  // ─── State for the page ─────────────────────────────────────────────────────
+
+  snapshot(): P2pSavedGroup[] {
+    const mineCall = this.o.calls.groupCall();
+    return [...this.o.store.groups.values()].map(rec => {
+      const g = this.live.get(rec.id);
+      const msgs = this.o.store.messages(rec.id);
+      const remote = g ? this.remoteCall(g) : null;
+      const inMine = mineCall?.groupId === rec.id ? mineCall : null;
+      return describe(rec, msgs, this.selfKey, {
+        online: key => !!g?.links.get(key)?.ready,
+        friendOf: key => this.o.friendOfCallKey(key),
+        friendName: f => this.o.friendName(f),
+        call: inMine
+          ? { callId: inMine.callId, name: inMine.name, admin: inMine.admin, size: inMine.size, mine: true }
+          : remote ? { callId: remote.callId, name: remote.name, admin: remote.relayKey, size: remote.size, mine: false } : null
+      });
+    });
+  }
+}
+
+interface Extras { online(key: string): boolean; friendOf(key: string): string | undefined; friendName(friend: string): string; call: P2pSavedGroup['call'] }
+
+// The rules of a group worked out from its entries, once for each list held (a list is replaced when it changes)
+const folded = new WeakMap<readonly RoleEntry[], { owner: string; st: RolesState }>();
+function foldCached(list: readonly RoleEntry[], owner: string): RolesState {
+  const hit = folded.get(list);
+  if (hit && hit.owner === owner) return hit.st;
+  const st = foldRoles(list, owner);
+  folded.set(list, { owner, st });
+  return st;
+}
+
+function describe(rec: GroupRecord, msgs: GroupMsg[], selfKey: string, x: Extras): P2pSavedGroup {
+  return {
+    roles: rolesView(foldCached(rec.roles ?? [], rec.owner ?? ''), selfKey),
+    id: rec.id,
+    name: rec.name,
+    createdAt: rec.createdAt,
+    members: rec.people.members.map(m => {
+      const friend = m.key === selfKey ? undefined : x.friendOf(m.key);
+      return { key: m.key, name: friend ? x.friendName(friend) : m.name, ...(friend && { friend }), online: m.key === selfKey || x.online(m.key), self: m.key === selfKey };
+    }).sort((a, b) => Number(b.self) - Number(a.self) || Number(b.online) - Number(a.online) || a.name.localeCompare(b.name)),
+    call: x.call,
+    unread: msgs.filter(m => m.author !== selfKey && m.at > rec.readAt).length,
+    lastAt: msgs.at(-1)?.at ?? 0
+  };
+}
+
+// The groups before the network is joined: kept ones are shown, with nobody online
+export const idleGroups = (store: GroupStore, selfKey: string): P2pSavedGroup[] =>
+  [...store.groups.values()].map(rec => describe(rec, store.messages(rec.id), selfKey, { online: () => false, friendOf: () => undefined, friendName: () => '', call: null }));
+
+export const idleMessages = (store: GroupStore, id: string, selfKey: string): P2pGroupMessage[] =>
+  store.messages(id).map(m => ({ id: m.id, author: m.author, name: m.name, text: m.text, at: m.at, mine: m.author === selfKey, ...(m.edited ? { edited: m.edited } : {}), ...(m.re ? { re: m.re } : {}), ...(m.img && { img: { ...m.img, have: store.hasImg(id, m.img.h) } }) }));
+
+// Deleting a message of mine while the network is not joined (the groups are only read from disk): it can not be signed or sent now, so it is
+// removed from this device only (its tag has no signature, and nobody is told)
+export function idleDelete(store: GroupStore, id: string, msgId: string, selfKey: string): boolean {
+  const held = store.get(id, cleanMsgId(msgId));
+  return !!held && held.author === selfKey && store.discard(id, held.id);
+}
+
+// Clearing a chat while the network is not joined: the same, from disk
+export const idleClear = (store: GroupStore, id: string): boolean => { if (!store.groups.has(id)) return false; store.discardAll(id); return true; };
+
+function viewOf(o: HubOptions, m: GroupMsg, selfKey: string, groupId?: string): P2pGroupMessage {
+  const friend = m.author === selfKey ? undefined : o.friendOfCallKey(m.author);
+  return {
+    id: m.id, author: m.author, name: friend ? o.friendName(friend) : m.name, text: m.text, at: m.at, mine: m.author === selfKey,
+    ...(m.edited ? { edited: m.edited } : {}),
+    ...(m.re ? { re: m.re } : {}),
+    ...(m.img && { img: { ...m.img, have: groupId ? o.store.hasImg(groupId, m.img.h) : false } })
+  };
+}

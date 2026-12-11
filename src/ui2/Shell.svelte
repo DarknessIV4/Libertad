@@ -10,6 +10,9 @@
   import { session } from '../lib/session.svelte.ts';
   import { ui } from '../lib/ui.svelte.ts';
   import { p2p } from '../lib/p2p.svelte.ts';
+  import GroupMain from '../ui/GroupMain.svelte';
+  import GroupMembers from '../ui/GroupMembers.svelte';
+  import { groups } from '../lib/groups.svelte.ts';
   import type { SavedServer } from '../lib/settings.svelte.ts';
 
   // The Rooms interface: one screen at a time with a bar to move between them, made for
@@ -24,13 +27,15 @@
   // With the rooms always on the left, their place in the main area goes to the chat
   const screen = $derived(wide && chosen === 'rooms' ? 'chat' : chosen);
 
+  const group = $derived(groups.active);
+  let groupPanel = $state(false);
   const connected = $derived(session.status === 'connected');
   const unread = $derived(Object.values(session.unread).reduce((a, b) => a + b, 0));
   const inVoice = $derived(!!session.self);
   // Friend requests waiting, and a friend ringing: the Friends tab says so from anywhere
   const requests = $derived(p2p.requests.length);
-  const ringing = $derived(p2p.call?.dir === 'in' && p2p.call.state === 'ringing');
-  const inCall = $derived(p2p.call?.state === 'active');
+  const ringing = $derived((p2p.call?.dir === 'in' && p2p.call.state === 'ringing') || (p2p.group?.role === 'member' && p2p.group.state === 'ringing'));
+  const inCall = $derived(p2p.call?.state === 'active' || p2p.group?.state === 'active');
 
   const ITEMS: { id: Screen; name: string; icon: string }[] = [
     { id: 'rooms', name: 'Rooms', icon: 'rooms' },
@@ -49,6 +54,15 @@
     if (view === lastView) return;
     lastView = view;
     if (view.startsWith('dm:') || session.isText(Number(view.slice(3)))) chosen = 'chat';
+  });
+
+  // A group made or opened from anywhere (New group, a menu) shows its chat
+  let lastGroup = groups.activeId;
+  $effect(() => {
+    const id = groups.activeId;
+    if (id === lastGroup) return;
+    lastGroup = id;
+    if (id) chosen = 'chat';
   });
 
   // The Friends window (opened from a menu or a profile) is this tab here
@@ -93,6 +107,7 @@
   <main>
     <div class="screen">
       {#if screen === 'rooms'}<Rooms {onadd} {onedit} {onbrowse} onchat={() => (chosen = 'chat')} />
+      {:else if screen === 'chat' && group}<GroupMain {group} showMenu={!wide} onmenu={() => (chosen = 'rooms')} onpanel={() => (groupPanel = !groupPanel)} />
       {:else if screen === 'chat'}<ChatScreen back={!wide} onback={() => (chosen = 'rooms')} />
       {:else if screen === 'voice'}<VoiceScreen onrooms={() => (chosen = 'rooms')} onchat={() => (chosen = 'chat')} />
       {:else if screen === 'friends'}<FriendsScreen onchat={() => (chosen = 'chat')} />
@@ -101,6 +116,10 @@
     {#if !wide && screen !== 'voice'}<Dock onopen={() => (chosen = 'voice')} />{/if}
   </main>
 
+  {#if group && groupPanel}
+    <button class="scrim" aria-label="Close" onclick={() => (groupPanel = false)}></button>
+    <div class="sheet"><GroupMembers {group} onclose={() => (groupPanel = false)} /></div>
+  {/if}
   {#if sheet}
     <button class="scrim" aria-label="Close" onclick={closeSheet}></button>
     <div class="sheet"><RightPanel onnavigate={() => { closeSheet(); chosen = 'chat'; }} onclose={closeSheet} /></div>

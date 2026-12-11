@@ -17,6 +17,7 @@ import { randomBytes } from 'node:crypto';
 import { cleanName, type Dht, type DhtServer, type DhtSocket } from './p2p-core.ts';
 import type { PairDht } from './pair-core.ts';
 import { keepsOutgoing } from '../src/core/p2p-wire.ts';
+import { dhtOptions, refreshNode, warmUp } from '../src/core/dht-net.ts';
 import type { DeviceInfo, PairedDevice, DeviceView, DevicesState } from '../src/core/devices-wire.ts';
 
 export type { DeviceInfo, PairedDevice, DeviceView, DevicesState };
@@ -33,6 +34,8 @@ export interface DeviceLinksOptions {
   onLine: (key: string, line: string) => void;
   // Waits between attempts to reach a device that is away (tests make them short)
   retryMs?: number[];
+  // false: do not wait for the node to learn the network before trying the devices again (src/core/dht-net.ts warmUp)
+  warm?: boolean;
 }
 
 const MAX_LINE = 64 * 1024;
@@ -132,7 +135,7 @@ export class DeviceLinks {
     try {
       const DHT = await this.o.load();
       const keyPair = DHT.keyPair(unhex(d.seed));
-      const dht = new DHT(this.o.dhtOptions?.());
+      const dht = new DHT(dhtOptions(this.o.dhtOptions?.()));
       // A dropped connection reports itself here; nobody needs to hear about it
       (dht as unknown as { on?: (ev: string, fn: () => void) => void }).on?.('error', () => {});
       this.dht = dht;
@@ -142,6 +145,9 @@ export class DeviceLinks {
       await server.listen(keyPair);
       this.running = true;
       for (const x of d.devices) this.reach(x.key, 0);
+      // A new node cannot punch through a router until it knows enough of the network (src/core/dht-net.ts): the devices that did not answer
+      // are tried again as soon as it does
+      if (this.o.warm !== false) void warmUp(dht).catch(() => {}).then(() => { if (this.dht === dht) this.reachMissing(); });
     } catch (e) {
       this.error = (e as Error).message || 'Could not join the network';
       await this.shutdown();
@@ -321,6 +327,19 @@ export class DeviceLinks {
     const timer = setTimeout(() => this.connect(key, step), delay);
     timer.unref?.();
     this.retries.set(key, { timer, step });
+  }
+
+  // Every linked device that is not connected is tried now, with the waits starting over
+  private reachMissing(delay = 0): void {
+    if (!this.running) return;
+    for (const x of this.data?.devices ?? []) if (!this.conns.has(x.key) && !this.connecting.has(x.key)) this.reach(x.key, 0, delay);
+  }
+
+  // The network under the app changed: the node and its server announce themselves again and the devices that are away are tried at once
+  networkChanged(): void {
+    if (!this.running || !this.dht) return;
+    refreshNode(this.dht, this.server ? [this.server] : []);
+    this.reachMissing(500);
   }
 
   private connect(key: string, step: number): void {

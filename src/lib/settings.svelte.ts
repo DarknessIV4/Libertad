@@ -1,6 +1,7 @@
 import { load, loadList, save } from './storage.ts';
 import { cleanColors, CUSTOM_DEFAULTS, isHex, type CustomColors } from './theme.ts';
 import { isAndroid } from './platform.ts';
+import { cleanProviderList, cleanUpdateUrl, cleanAddonTimes, mergeAddons, DEFAULT_UPDATE_URL, type AddonsState, type AddonsChange } from '../core/addons.ts';
 
 function cleanPanelColors(raw: unknown): Settings['panelColors'] {
   const out: Settings['panelColors'] = {};
@@ -69,13 +70,36 @@ export interface Settings {
   shareMode: 'fps' | 'quality'; // when the connection is tight: keep the frame rate (smooth) or the sharpness
   autoCameras: boolean;   // show other people's cameras as they come on
   shareCrossRoom: boolean; // what you host (a screen, a camera, a Watch Together) can be watched from other rooms; off: only from yours
+  shareSwarm: boolean;    // viewers of a screen share pass pieces of it to each other, so your upload does not grow with every viewer (needs the viewers' consent)
+  swarmMatchHost: boolean;  // when passing a shared stream on, use the host's bitrate setting (up to 1.5 times it) instead of the upload limit below
+  swarmNoticeSeen: boolean; // the note that watching a shared stream shows your IP address to other viewers was accepted
+  shareMaxViewers: number;  // the most viewers a shared stream takes (8 to 256)
+  relayForOthers: boolean;  // this device may pass shared streams on to other viewers
+  groupHistory: boolean;    // saved groups keep their messages on this device (off: this session only)
+  groupHistoryLimit: number; // the most kept for each group; 0 is no limit
+  groupShowLimit: boolean;   // a group's chat shows only the newest messages, and loads older ones as you scroll up
+  groupShowCount: number;    // how many: the first load, and each load of older ones
+  groupShare: boolean;       // compare the history of saved groups with the others in them, and send and take what is missing (off: none of it)
+  groupShareMessages: boolean; // ... for messages
+  groupShareImages: boolean;   // ... for pictures
+  groupTyping: boolean;        // tell the members of a saved group when I am writing a message (you always see theirs)
+  groupCallStart: '' | 'everyone' | 'alone'; // what Start call in a saved group does: ring the members who are online, or start with only me in it; '' asks each time
+  groupRelayHelp: boolean;  // this device may be chosen to relay (cascade) group calls other people started; on by default (Settings > Groups)
+  relayMaxUploadKbps: number; // the most it spends on that, kbit/s (the swarm and group calls share it; group relay duty comes first)
+  relaySync: boolean;       // one upload limit for the swarm and for cascaded group relays (on); off: each has its own
+  groupRelayMaxUploadKbps: number; // the cascade's own limit, used only while relaySync is off
+  groupNoticeSeen: boolean; // the note that a group call shows your IP address to the relay, and to members, was accepted
+  dhtBootstrap: string;     // DHT bootstrap nodes (host:port, separated by spaces or new lines) used for friends and group calls; empty: HyperDHT's public ones
+  shareAv1: boolean;      // try AV1 first when this computer's graphics card can encode it; viewers that cannot decode it get another codec
+  shareSound: string;     // the Sound choice of the screen share dialog, kept for next time: '' (no sound), 'all', or 'app:<name>'
   shareDynamicFps: boolean; // a screen share that shows nothing new is sent at 1 frame per second until something moves
   shareVolume: number;    // volume of streams we watch, 0 to 1
   relayServer: string;    // a Libertad relay server whose STUN and relay to use for screen sharing
   stunServer: string;     // helps screen sharing connect through routers; empty contacts nobody
+  stunBackup: boolean;    // with a STUN server chosen, also ask the other public ones (core/ice-diagnose.ts), for networks that block some of them
   shareNoticeSeen: boolean; // the note that screen sharing reveals IP addresses was confirmed
   hints: boolean;         // tooltips (title attributes) when resting the pointer on buttons
-  developerMenu: boolean;  // desktop app: Settings > Developer is shown (the switch is the last item of Settings > System)
+  developerMenu: boolean;  // desktop and Android apps: Settings > Developer is shown (the switch is the last item of Settings > System)
   connectOnStart: boolean; // at app start, connect to the server and channel you were last in
   subtitleLang: string;   // Torrent Together: the subtitle language to start with ('' = the system's languages, 'off' = none)
   subtitleSize: number;   // Torrent Together: subtitle text size, percent of the normal size
@@ -86,6 +110,10 @@ export interface Settings {
   subtitleBgOpacity: number; // Torrent Together: how dark that box is, percent
   shortcuts: Record<string, string>; // keyboard shortcuts by action id (see lib/shortcuts.svelte.ts), like "Ctrl+Shift+M"
   shortcutsGlobal: boolean;  // desktop app: they also work while Libertad is in the background
+  torrentProviders: string[]; // Settings > Add-Ons: the torrent provider links Torrent Together searches (none until the person adds one)
+  updatesUrl: string;         // Settings > Add-Ons: where updates come from; the GitHub link of the app unless changed
+  // When each add-on was last changed on this device, removals included, so that syncing linked devices can tell which change is newest
+  addonTimes: { providers: Record<string, number>; updatesAt: number };
 }
 
 export type ThemeId = 'dark' | 'light' | 'midnight' | 'contrast' | 'abyss' | 'win95-light' | 'win95-dark' | 'custom';
@@ -141,10 +169,33 @@ const defaults: Settings = {
   shareMode: 'quality',
   autoCameras: true,
   shareCrossRoom: true,
+  shareSwarm: true,
+  swarmMatchHost: true,
+  swarmNoticeSeen: false,
+  shareMaxViewers: 16,
+  relayForOthers: !isAndroid(),
+  groupRelayHelp: true,
+  groupHistory: true,
+  groupHistoryLimit: 500,
+  groupShowLimit: true,
+  groupShowCount: 30,
+  groupShare: true,
+  groupShareMessages: true,
+  groupShareImages: true,
+  groupTyping: true,
+  groupCallStart: '',
+  relayMaxUploadKbps: 4000,
+  relaySync: true,
+  groupRelayMaxUploadKbps: 4000,
+  groupNoticeSeen: false,
+  dhtBootstrap: '',
+  shareAv1: true,
+  shareSound: '',
   shareDynamicFps: true,
   shareVolume: 1,
   relayServer: '',
   stunServer: '',
+  stunBackup: true,
   shareNoticeSeen: false,
   hints: false,
   developerMenu: false,
@@ -157,7 +208,10 @@ const defaults: Settings = {
   subtitleBg: true,
   subtitleBgOpacity: 65,
   shortcuts: {},
-  shortcutsGlobal: false
+  shortcutsGlobal: false,
+  torrentProviders: [],
+  updatesUrl: DEFAULT_UPDATE_URL,
+  addonTimes: { providers: {}, updatesAt: 0 }
 };
 
 // The see-through settings as numbers in range. Older settings had a Transparent panels checkbox with
@@ -180,7 +234,7 @@ class SettingsStore {
   settings = $state<Settings>(this.fix(load('libertad.settings', defaults)));
 
   private fix(s: Settings): Settings {
-    return { ...s, messageStyle: MESSAGE_STYLES.some(m => m.id === s.messageStyle) ? s.messageStyle : 'bubbles', theme: normalizeTheme(s.theme), customColors: cleanColors(s.customColors), panelColors: cleanPanelColors(s.panelColors), bannerMaxMbit: Math.min(1000, Math.max(0, Number(s.bannerMaxMbit) || 0)), roundness: Math.min(200, Math.max(0, Math.round(Number(s.roundness)) || 0)), ...glassFix(s) };
+    return { ...s, messageStyle: MESSAGE_STYLES.some(m => m.id === s.messageStyle) ? s.messageStyle : 'bubbles', theme: normalizeTheme(s.theme), customColors: cleanColors(s.customColors), torrentProviders: cleanProviderList(s.torrentProviders), updatesUrl: cleanUpdateUrl(s.updatesUrl) || DEFAULT_UPDATE_URL, addonTimes: { providers: cleanAddonTimes(s.addonTimes?.providers), updatesAt: Math.max(0, Math.floor(Number(s.addonTimes?.updatesAt)) || 0) }, panelColors: cleanPanelColors(s.panelColors), bannerMaxMbit: Math.min(1000, Math.max(0, Number(s.bannerMaxMbit) || 0)), shareMaxViewers: Math.min(256, Math.max(8, Math.round(Number(s.shareMaxViewers)) || 16)), relayMaxUploadKbps: Math.min(1_000_000, Math.max(0, Math.round(Number(s.relayMaxUploadKbps)) || 0)), relaySync: s.relaySync !== false, groupRelayMaxUploadKbps: Math.min(1_000_000, Math.max(0, Math.round(Number(s.groupRelayMaxUploadKbps ?? s.relayMaxUploadKbps)) || 0)), groupHistoryLimit: Math.min(10_000_000, Math.max(0, Math.round(Number(s.groupHistoryLimit)) || 0)), shareSound: typeof s.shareSound === 'string' && (s.shareSound === 'all' || (s.shareSound.startsWith('app:') && s.shareSound.length < 200)) ? s.shareSound : '', groupShowLimit: s.groupShowLimit !== false, groupShowCount: Math.min(10_000, Math.max(1, Math.round(Number(s.groupShowCount)) || 30)), roundness: Math.min(200, Math.max(0, Math.round(Number(s.roundness)) || 0)), ...glassFix(s) };
   }
   servers = $state<SavedServer[]>(loadList('libertad.servers'));
   // Pinned sha256 fingerprints of server certificates, keyed by host:port (trust on first use)
@@ -194,6 +248,40 @@ class SettingsStore {
     if (name.trim()) this.identityNames[id] = name.trim();
     else delete this.identityNames[id];
     save('libertad.identityNames', $state.snapshot(this.identityNames));
+  }
+
+  // Add-ons (Settings > Add-Ons). Every change is tagged with its time, a removal too, which is what syncing between devices goes by.
+  addProviders(links: string[]) {
+    const now = Date.now();
+    const fresh = links.filter(l => !this.settings.torrentProviders.includes(l));
+    if (!fresh.length) return;
+    this.settings.torrentProviders = [...this.settings.torrentProviders, ...fresh];
+    for (const l of fresh) this.settings.addonTimes.providers[l] = now;
+    this.saveSettings();
+  }
+  removeProvider(link: string) {
+    this.settings.torrentProviders = this.settings.torrentProviders.filter(x => x !== link);
+    this.settings.addonTimes.providers[link] = Date.now();
+    this.saveSettings();
+  }
+  setUpdatesUrl(url: string) {
+    if (url === this.settings.updatesUrl) return;
+    this.settings.updatesUrl = url;
+    this.settings.addonTimes.updatesAt = Date.now();
+    this.saveSettings();
+  }
+  get addons(): AddonsState {
+    const s = $state.snapshot(this.settings);
+    return { providers: s.torrentProviders, times: s.addonTimes.providers, updatesUrl: s.updatesUrl, updatesAt: s.addonTimes.updatesAt };
+  }
+  // What came from a linked device is merged in: the newest change of each item wins
+  mergeAddons(theirs: AddonsState): AddonsChange {
+    const { state, change } = mergeAddons(this.addons, theirs);
+    this.settings.torrentProviders = state.providers;
+    this.settings.addonTimes = { providers: state.times, updatesAt: state.updatesAt };
+    this.settings.updatesUrl = state.updatesUrl;
+    this.saveSettings();
+    return change;
   }
 
   saveSettings() { save('libertad.settings', $state.snapshot(this.settings)); }

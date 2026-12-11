@@ -155,6 +155,21 @@ export async function apply(projectRoot = path.resolve(here, '..', '..')) {
     }
   }
 
+  // 1d1. The app's version on the phone is the one in package.json (0.7.0), not Capacitor's default 1.0
+  {
+    const current = await read(gradlePath);
+    const pkg = JSON.parse(await readFile(path.join(projectRoot, 'package.json'), 'utf8'));
+    const [ma, mi, pa] = String(pkg.version).split('.').map(n => parseInt(n, 10) || 0);
+    const code = ma * 10000 + mi * 100 + pa;
+    let next = current.replace(/versionName\s+"[^"]*"/, `versionName "${pkg.version}"`);
+    // Never lower the version code of an app that is already installed: only raise it
+    next = next.replace(/versionCode\s+(\d+)/, (all, old) => (Number(old) < code ? `versionCode ${code}` : all));
+    if (next !== current) {
+      await writeFile(gradlePath, next);
+      changes.push(`app version ${pkg.version}`);
+    }
+  }
+
   // 1d2. Older runs put the build type in the file name (Libertad-<version>-debug-<abi>.apk): drop it
   {
     const current = await read(gradlePath);

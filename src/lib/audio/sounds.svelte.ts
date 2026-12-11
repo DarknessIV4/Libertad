@@ -25,8 +25,6 @@ export const SOUND_EVENTS = [
   { id: 'userMovedOut', group: 'Your channel', name: 'Someone was moved out of your channel', ts: 'CLIENT_MOVED_FROM_CURRENT_CHANNEL_DISAPPEARS', keys: ['moved_awayfromcurrentchannel'] },
   { id: 'userKicked', group: 'Your channel', name: 'Someone in your channel was kicked', ts: 'CLIENT_WAS_KICKED_FROM_SERVER_CURRENT_CHANNEL', keys: ['kicked_server_currentchannel'] },
   { id: 'userBanned', group: 'Your channel', name: 'Someone in your channel was banned', ts: 'CLIENT_WAS_BANNED_CURRENT_CHANNEL', keys: ['banned_server_currentchannel'] },
-  { id: 'recordingStarted', group: 'Your channel', name: 'Someone started recording', ts: 'CLIENT_RECORDING_START', keys: ['recording_started'] },
-  { id: 'recordingStopped', group: 'Your channel', name: 'Someone stopped recording', ts: 'CLIENT_RECORDING_STOP', keys: ['recording_stopped'] },
   { id: 'shareStarted', group: 'Screen sharing', name: 'A screen share started (yours or in your channel)', ts: 'LIBERTAD_SHARE_STARTED', keys: ['share_started', 'stream_started'] },
   { id: 'shareStopped', group: 'Screen sharing', name: 'A screen share stopped', ts: 'LIBERTAD_SHARE_STOPPED', keys: ['share_stopped', 'stream_stopped'] },
   { id: 'viewerJoined', group: 'Screen sharing', name: 'Someone started watching your screen', ts: 'LIBERTAD_VIEWER_JOINED', keys: ['viewer_joined'] },
@@ -41,13 +39,21 @@ export const SOUND_EVENTS = [
   { id: 'unmute', group: 'Microphone and sound', name: 'You unmuted', ts: 'SOUND_CAPTURE_UNMUTED', keys: ['mic_activated', 'unmute'] },
   { id: 'deafen', group: 'Microphone and sound', name: 'You deafened', ts: 'SOUND_PLAYBACK_MUTED', keys: ['sound_muted', 'deafen'] },
   { id: 'undeafen', group: 'Microphone and sound', name: 'You undeafened', ts: 'SOUND_PLAYBACK_UNMUTED', keys: ['sound_resumed', 'undeafen'] },
-  { id: 'pttDown', group: 'Microphone and sound', name: 'Push to talk pressed', ts: 'SPECIAL_MIC_CLICK_SELF_ON', keys: ['mic_click_on', 'ptt_on'] },
-  { id: 'pttUp', group: 'Microphone and sound', name: 'Push to talk released', ts: 'SPECIAL_MIC_CLICK_SELF_OFF', keys: ['mic_click_off', 'ptt_off'] },
   { id: 'talkingWhileMuted', group: 'Microphone and sound', name: 'You are talking while muted', ts: 'SPECIAL_TALKING_WHILE_MUTED', keys: ['stop_talking', 'talking_while_muted'] },
   { id: 'channelCreated', group: 'Channels', name: 'You created a channel', ts: 'CHANNEL_CREATED_BY_YOU', keys: ['channel_created'] },
   { id: 'channelDeleted', group: 'Channels', name: 'You deleted a channel', ts: 'CHANNEL_DELETED_BY_YOU', keys: ['channel_deleted'] },
   { id: 'channelEdited', group: 'Channels', name: 'You edited a channel', ts: 'CHANNEL_EDITED_CURRENT_BY_YOU', keys: ['channel_edited'] },
-  { id: 'channelMoved', group: 'Channels', name: 'You moved a channel', ts: 'CHANNEL_MOVED_BY_YOU', keys: ['channel_moved'] }
+  { id: 'channelMoved', group: 'Channels', name: 'You moved a channel', ts: 'CHANNEL_MOVED_BY_YOU', keys: ['channel_moved'] },
+  // Calls and groups. `from`: until a choice is made for it, it follows the older event it grew out of (so a sound or switch chosen
+  // before keeps working). `off`: not on until switched on.
+  { id: 'callConnected', group: 'Calls', name: 'A friend call connected', ts: 'LIBERTAD_CALL_CONNECTED', keys: ['call_connected'], from: 'connected' },
+  { id: 'callDisconnected', group: 'Calls', name: 'A friend call ended', ts: 'LIBERTAD_CALL_DISCONNECTED', keys: ['call_disconnected'], from: 'disconnected' },
+  { id: 'groupCallConnected', group: 'Calls', name: 'A group call connected', ts: 'LIBERTAD_GROUP_CALL_CONNECTED', keys: ['group_call_connected'], from: 'connected' },
+  { id: 'groupCallDisconnected', group: 'Calls', name: 'A group call ended', ts: 'LIBERTAD_GROUP_CALL_DISCONNECTED', keys: ['group_call_disconnected'], from: 'disconnected' },
+  { id: 'groupConnected', group: 'Calls', name: 'Someone of a saved group came online', ts: 'LIBERTAD_GROUP_CONNECTED', keys: ['group_connected', 'group_online'], from: 'userConnected', off: true },
+  { id: 'groupDisconnected', group: 'Calls', name: 'Someone of a saved group went offline', ts: 'LIBERTAD_GROUP_DISCONNECTED', keys: ['group_disconnected', 'group_offline'], from: 'userDisconnected', off: true },
+  { id: 'ringFriend', group: 'Calls', name: 'A friend is calling (ringing)', ts: 'LIBERTAD_RING_FRIEND', keys: ['ring_friend', 'ringing_friend', 'ringtone'], from: 'privateMessage' },
+  { id: 'ringGroup', group: 'Calls', name: 'You are invited to a group call (ringing)', ts: 'LIBERTAD_RING_GROUP', keys: ['ring_group', 'ringing_group'], from: 'privateMessage' }
 ] as const;
 
 export type SoundEvent = (typeof SOUND_EVENTS)[number]['id'];
@@ -82,8 +88,6 @@ const TONES: Record<SoundEvent, [number, number, number][]> = {
   userMovedOut: [[880, 0, 0.06], [587, 0.07, 0.08]],
   userKicked: [[330, 0, 0.1], [262, 0.11, 0.12]],
   userBanned: [[294, 0, 0.12], [220, 0.13, 0.16]],
-  recordingStarted: [[1175, 0, 0.08], [1175, 0.12, 0.08]],
-  recordingStopped: [[880, 0, 0.12]],
   shareStarted: [[523, 0, 0.07], [784, 0.08, 0.07], [1047, 0.16, 0.12]],
   shareStopped: [[1047, 0, 0.07], [784, 0.08, 0.07], [523, 0.16, 0.12]],
   viewerJoined: [[880, 0, 0.05], [1109, 0.06, 0.08]],
@@ -98,13 +102,19 @@ const TONES: Record<SoundEvent, [number, number, number][]> = {
   unmute: [[784, 0, 0.07]],
   deafen: [[330, 0, 0.06], [262, 0.07, 0.08]],
   undeafen: [[262, 0, 0.06], [330, 0.07, 0.08]],
-  pttDown: [[1200, 0, 0.03]],
-  pttUp: [[900, 0, 0.03]],
   talkingWhileMuted: [[440, 0, 0.08], [440, 0.12, 0.08]],
   channelCreated: [[659, 0, 0.06], [988, 0.07, 0.08]],
   channelDeleted: [[988, 0, 0.06], [659, 0.07, 0.08]],
   channelEdited: [[784, 0, 0.08]],
-  channelMoved: [[659, 0, 0.06], [784, 0.07, 0.06]]
+  channelMoved: [[659, 0, 0.06], [784, 0.07, 0.06]],
+  callConnected: [[523, 0, 0.09], [659, 0.09, 0.09], [784, 0.18, 0.16]],
+  callDisconnected: [[784, 0, 0.09], [659, 0.09, 0.09], [523, 0.18, 0.16]],
+  groupCallConnected: [[523, 0, 0.09], [659, 0.09, 0.09], [784, 0.18, 0.16]],
+  groupCallDisconnected: [[784, 0, 0.09], [659, 0.09, 0.09], [523, 0.18, 0.16]],
+  groupConnected: [[740, 0, 0.07], [988, 0.08, 0.1]],
+  groupDisconnected: [[988, 0, 0.07], [740, 0.08, 0.1]],
+  ringFriend: [[1047, 0, 0.05], [1319, 0.07, 0.07]],
+  ringGroup: [[1047, 0, 0.05], [1319, 0.07, 0.07]]
 };
 
 // TeamSpeak 3 sound pack settings.ini: KEY = play("file.wav"); ${clientType} picks a variant
@@ -160,7 +170,6 @@ class Sounds {
   errors = $state<string[]>([]);
 
   constructor() {
-    voice.onPtt = down => this.play(down ? 'pttDown' : 'pttUp');
     voice.onTalkingWhileMuted = () => this.play('talkingWhileMuted');
     this.ready = this.loadStored();
   }
@@ -169,6 +178,8 @@ class Sounds {
   private async loadStored(): Promise<void> {
     let migrated = false;
     for (const [ev, c] of Object.entries(this.settings.custom) as [SoundEvent, { name: string; data?: string }][]) {
+      // An event that no longer exists (push to talk clicks, recording): its file is dropped
+      if (!SOUND_EVENTS.some(e => e.id === ev)) { delete this.settings.custom[ev]; deleteBlob(`sound:${ev}`).catch(() => {}); migrated = true; continue; }
       try {
         if (c.data) {
           // Decode directly: the content security policy does not allow fetching data: URLs
@@ -200,8 +211,21 @@ class Sounds {
   isOn(ev: SoundEvent): boolean {
     const chosen = this.settings.on?.[ev];
     if (chosen != null) return chosen;
-    return !(SOUND_EVENTS.find(e => e.id === ev) as { off?: boolean } | undefined)?.off;
+    const def = SOUND_EVENTS.find(e => e.id === ev) as { off?: boolean; from?: SoundEvent } | undefined;
+    if (def?.off) return false;
+    return def?.from ? this.isOn(def.from) : true;
   }
+
+  // One row of the settings can stand for several events ("Mute / unmute" is two): they are switched, given a file and reset together
+  setGroupOn(evs: readonly SoundEvent[], on: boolean): void {
+    for (const ev of evs) (this.settings.on ??= {})[ev] = on;
+    this.persist();
+  }
+  async setGroupCustom(evs: readonly SoundEvent[], file: File): Promise<string | null> {
+    for (const ev of evs) { const err = await this.setCustom(ev, file); if (err) return err; }
+    return null;
+  }
+  resetGroup(evs: readonly SoundEvent[]): void { for (const ev of evs) this.reset(ev); }
 
   setOn(ev: SoundEvent, on: boolean): void {
     (this.settings.on ??= {})[ev] = on;
@@ -283,7 +307,8 @@ class Sounds {
 
   private async source(ev: SoundEvent): Promise<string> {
     await this.ready;
-    const custom = this.urls.get(ev);
+    const from = (SOUND_EVENTS.find(e => e.id === ev) as { from?: SoundEvent } | undefined)?.from;
+    const custom = this.urls.get(ev) ?? (from ? this.urls.get(from) : undefined);
     if (custom) return custom;
     let p = this.defaults.get(ev);
     if (!p) this.defaults.set(ev, (p = renderTones(ev)));

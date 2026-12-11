@@ -53,6 +53,7 @@
 </script>
 
 {#if isWatching && mode === 1 && playlist.length > 1}
+<!-- svelte-ignore a11y_no_static_element_interactions -->
 <div class="watch-bar" onmouseenter={() => (showControls = true)} onmouseleave={() => (showControls = false)}>
   <div class="left">
     <span class="title">{currentVideo?.title || meta?.title || 'Watch Together'}</span>

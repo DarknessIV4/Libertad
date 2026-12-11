@@ -59,7 +59,7 @@
 </section>
 
 <style>
-  .logbox { position: relative; flex: 1; min-height: 0; display: flex; flex-direction: column; }
+  .logbox { position: relative; flex: 1 1 0; min-height: var(--chat-min, 200px); display: flex; flex-direction: column; }
   .chat { position: relative; flex: 1; min-width: 0; display: flex; flex-direction: column; background: var(--panel-middle, var(--bg-2)); border-left: 5px solid transparent; }
   .chat::before { content: ''; position: absolute; left: -5px; top: 0; bottom: 0; width: 5px; background: var(--panel-divider, rgb(0 0 0 / 0.4)); backdrop-filter: blur(var(--panel-blur, 10px)); pointer-events: none; }
   header { height: var(--header-h); flex: none; display: flex; align-items: center; gap: 8px; padding: 0 10px 0 16px; border-bottom: 1px solid var(--line); color: var(--text-faint); background-color: color-mix(in srgb, var(--panel-middle, var(--bg-2)) var(--panel-solid, 100%), transparent); background-image: linear-gradient(rgb(0 0 0 / var(--panel-shade, 0.4)), rgb(0 0 0 / var(--panel-shade, 0.4))); backdrop-filter: blur(var(--panel-blur, 10px)); }

@@ -3,7 +3,7 @@
 // Code 5 of the QR window holds a one-time meeting point on HyperDHT. The phone joins it and starts the WebRTC connection (offer);
 // the desktop answers. Only these two descriptions go through the meeting point. Everything else goes over the WebRTC data channel:
 //   desktop -> phone: {"size": N}, then N bytes of JSON in pieces; phone -> desktop: the same way, with {"ok": true} or {"error": "..."}
-// The JSON is { v: 1, own?: my profile card pictures and colors, friends?: the friend bundle of the identity (electron/pair-core.ts),
+// The JSON is { v: 1, own?: my profile card pictures and colors, friends?: the friend bundle of the identity (electron/pair-core.ts), addons?: lib/addons-sync.ts,
 // device?: the sending device (its device key and name) }. The phone answers {"ok": true, "device": ...} with its own, and both devices link
 // each other from that (Settings > Devices, electron/devices-core.ts): the QR code that was scanned is what makes the link trustworthy.
 // The same pieces (channel, sendText, collectOwn...) carry the later syncs between linked devices (lib/device-sync.ts).
@@ -13,14 +13,17 @@ import { OWN } from './banner.svelte.ts';
 import { SLOTS, MEDIA_MIME, isBannerColor, dataMime, type Slot, type CardScope } from '../core/banner.ts';
 import { takesRemote, type DeviceInfo } from '../core/devices-wire.ts';
 import { textPipe, MAX_TEXT_BYTES } from '../core/text-pipe.ts';
+import { collectAddons, applyAddons } from './addons-sync.ts';
+import type { AddonsChange } from '../core/addons.ts';
 
 export { textPipe };
 
 // What the desktop was asked to share: my own profile card (avatar, banner, profile card and the user card shown in servers), the
-// friend list of the identity, and the friends' avatars and profile cards (not their user cards)
-export interface ExtraChoice { profile: boolean; friends: boolean; cards: boolean }
+// friend list of the identity, and the friends' avatars and profile cards (not their user cards), and the add-ons (torrent providers and the
+// updates provider, each with the time it was last changed, so later syncs can tell which change is newest)
+export interface ExtraChoice { profile: boolean; friends: boolean; cards: boolean; addons: boolean }
 // What the phone ended up with
-export interface ExtraResult { profile: boolean; friends: number | null; pictures: number; skipped: string[]; linked: string | null }
+export interface ExtraResult { profile: boolean; friends: number | null; pictures: number; skipped: string[]; linked: string | null; addons: AddonsChange | null }
 
 const CHUNK = 16 * 1024;
 const HIGH = 1024 * 1024;
@@ -246,6 +249,7 @@ export async function hostExtra(identityId: string, choice: ExtraChoice, onStatu
         const out: Line = { v: 1, device: await myDevice() };
         if (choice.profile) out.own = await collectOwn();
         if (choice.friends) out.friends = await ids.exportBundle(identityId, choice.cards);
+        if (choice.addons) out.addons = collectAddons();
         return JSON.stringify(out);
       })();
       payload.catch(() => {});
@@ -307,9 +311,9 @@ export async function receiveExtra(code: string, identityId: string, onStatus: (
     const text = await incoming;
     const total = new TextEncoder().encode(text).length;
     onProgress?.({ stage: 'saving', sent: total, total });
-    let p: { own?: unknown; friends?: unknown; device?: unknown };
+    let p: { own?: unknown; friends?: unknown; device?: unknown; addons?: unknown };
     try { p = JSON.parse(text); } catch { throw new Error('What arrived was damaged.'); }
-    const result: ExtraResult = { profile: false, friends: null, pictures: 0, skipped: [], linked: null };
+    const result: ExtraResult = { profile: false, friends: null, pictures: 0, skipped: [], linked: null, addons: null };
     // Linked first: when the computer's answer is "ok", both devices have each other
     const other = okDevice(p?.device);
     const linked = await native!.devices.add(other, await fingerprintOf(identityId));
@@ -322,6 +326,7 @@ export async function receiveExtra(code: string, identityId: string, onStatus: (
       result.pictures = r.pictures;
       result.skipped = r.skipped;
     }
+    if (p?.addons) result.addons = await applyAddons(p.addons);
     await sendText(dc, JSON.stringify({ ok: true, device: await myDevice() }));
     ok = true;
     onProgress?.({ stage: 'done', sent: total, total });

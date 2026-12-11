@@ -23,6 +23,7 @@ import { voice } from './audio/voice.svelte.ts';
 import { sounds } from './audio/sounds.svelte.ts';
 import { mentions } from './mentions.ts';
 import { p2p } from './p2p.svelte.ts';
+import type { SessionKind } from '../core/seats.ts';
 import { friendTag, parseFriendTag } from '../core/p2p-wire.ts';
 
 const codec = createCodec();
@@ -106,6 +107,9 @@ export class Session {
   selectedChannel = $state<number | null>(null);
 
   client: MumbleClient | null = null;
+  // 'server' for a Mumble server; 'call' for the stand-in session of a friend call (call-media.svelte.ts). The sharing code reads
+  // this instead of testing for the call's client class: a call has one other person, so no swarm, one seat.
+  kind: SessionKind = 'server';
   // Incremented per connect so a slow, superseded attempt can tell it is stale
   private attempt = 0;
   // Blob hashes already requested, so a preview does not ask the server repeatedly
@@ -259,6 +263,7 @@ export class Session {
   async connect(server: SavedServer): Promise<void> {
     // The voice is for one thing at a time: entering a server ends the call with a friend
     if (p2p.call?.state === 'active') void p2p.hangUp();
+    if (p2p.group && p2p.group.state !== 'ringing') void p2p.leaveGroup();
     this.disconnect();
     const attempt = ++this.attempt;
     this.server = server;
@@ -578,7 +583,6 @@ export class Session {
       if (user.channelId === mine) sounds.play(self ? 'userJoined' : 'userMovedIn');
       else if (before === mine) sounds.play(self ? 'userLeft' : 'userMovedOut');
     }
-    if (changed.includes('recording') && user.channelId === mine) sounds.play(user.recording ? 'recordingStarted' : 'recordingStopped');
   }
 
   // ─── Panels, descriptions, comments ─────────────────────────────────────────

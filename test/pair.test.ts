@@ -112,8 +112,8 @@ test('on the same network the devices meet over the local port, without HyperDHT
     assert.ok(t.port > 0 && t.ips[0] === '127.0.0.1', code);
     tap = nodeNet.createServer(c => {
       const up = nodeNet.connect(t.port, '127.0.0.1');
-      c.on('data', d => { seen.push(d); up.write(d); });
-      up.on('data', d => { seen.push(d); c.write(d); });
+      c.on('data', d => { seen.push(Buffer.from(d)); up.write(d); });
+      up.on('data', d => { seen.push(Buffer.from(d)); c.write(d); });
       c.on('close', () => up.destroy()); up.on('close', () => c.destroy());
       c.on('error', () => {}); up.on('error', () => {});
     });

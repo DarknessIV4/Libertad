@@ -18,6 +18,7 @@ import org.json.JSONObject;
  * The backend runs inside this same process but the page may be closed, so the usual channel to the page has nobody on the
  * other end. Instead the service listens on 127.0.0.1 (this phone only) and the backend POSTs to it:
  *   POST /ring    {"name": "Ann"}   a friend is calling
+ *   POST /ring    {"name": "Team", "group": true, "from": "Ann"}   a friend invites me to a group call
  *   POST /cancel                    the call ended, was answered or declined
  *   POST /online                    the backend started by the service went online without any page
  * Every request carries the secret in the x-libertad-token header. The page learns the port and the secret when it starts
@@ -25,7 +26,8 @@ import org.json.JSONObject;
  */
 final class LibertadRingServer {
     interface Listener {
-        void onRing(String name);
+        // group: an invitation to a group call (name is the group, from the friend who invited me); otherwise a friend is calling
+        void onRing(String name, boolean group, String from);
         void onCancel();
         // The backend went online by itself, with no page open (it was started by the service)
         void onOnline();
@@ -105,9 +107,15 @@ final class LibertadRingServer {
         if (!token.equals(sent)) {
             status = 403;
         } else if (requestLine.startsWith("POST /ring")) {
-            String name = "";
-            try { name = new JSONObject(new String(body, StandardCharsets.UTF_8)).optString("name", ""); } catch (Exception ignored) { }
-            listener.onRing(name);
+            String name = "", from = "";
+            boolean group = false;
+            try {
+                JSONObject json = new JSONObject(new String(body, StandardCharsets.UTF_8));
+                name = json.optString("name", "");
+                group = json.optBoolean("group", false);
+                from = json.optString("from", "");
+            } catch (Exception ignored) { }
+            listener.onRing(name, group, from);
         } else if (requestLine.startsWith("POST /cancel")) {
             listener.onCancel();
         } else if (requestLine.startsWith("POST /online")) {

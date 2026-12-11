@@ -23,8 +23,10 @@ import { registerDeveloper, devStats } from './developer.ts';
 import { listGpus, planGpu } from './gpu.ts';
 import { udpChannel } from './udp-voice.ts';
 import { registerYoutubeAccount } from './youtube-account.ts';
+import { registerOpensubtitlesAccount } from './opensubtitles-account.ts';
 import { setYoutubeQuality, setYoutubeRate, getYoutubeVideoSize, getYoutubeFrame, hideYoutubeIndicator } from './yt-quality.ts';
-import { checkForUpdate, installUpdate, checkOnStartup } from './updater.ts';
+import { checkForUpdate, installUpdate, checkOnStartup, setUpdateSource } from './updater.ts';
+import { cleanUpdateUrl } from '../src/core/addons.ts';
 import { ShareAudio, pipewireAvailable, descendsFrom, VIRTUAL_MIC_LABEL, type AudioTarget } from './pipewire.ts';
 import { WindowsShareAudio, windowsExcludeSupported } from './win-audio.ts';
 
@@ -226,7 +228,7 @@ app.commandLine.appendSwitch('disable-backgrounding-occluded-windows');
 // System settings live in a file of their own: Chromium decides about the graphics card before
 // the window exists, long before the page (and its localStorage) can be asked.
 const systemFile = path.join(app.getPath('userData'), 'system.json');
-const readSystem = (): { displayServer?: 'x11' | 'wayland'; hardwareAcceleration?: boolean; gpu?: string; gpuTrial?: boolean; gpuReverted?: string; autoUpdate?: boolean; throttleWhenHidden?: boolean; deepSleep?: boolean } => {
+const readSystem = (): { displayServer?: 'x11' | 'wayland'; hardwareAcceleration?: boolean; gpu?: string; gpuTrial?: boolean; gpuReverted?: string; autoUpdate?: boolean; updateSource?: string; throttleWhenHidden?: boolean; deepSleep?: boolean } => {
   try { return JSON.parse(readFileSync(systemFile, 'utf8')); } catch { return {}; }
 };
 let gpuTrial = false;
@@ -453,6 +455,7 @@ ipcMain.handle('system:setAutoUpdate', async (_e, on: boolean) => {
   await fs.writeFile(systemFile, JSON.stringify({ ...readSystem(), autoUpdate: !!on }));
 });
 const updateProgress = (done: number, total: number) => mainWindow?.webContents.send('update:progress', done, total);
+ipcMain.handle('update:setSource', (_e, link: unknown) => setUpdateSource(cleanUpdateUrl(link)));
 ipcMain.handle('update:check', () => checkForUpdate());
 ipcMain.handle('update:install', () => installUpdate(updateProgress));
 ipcMain.handle('system:relaunch', () => { relaunchApp(); });
@@ -1060,6 +1063,7 @@ app.whenReady().then(async () => {
   if (process.platform === 'darwin') await systemPreferences.askForMediaAccess('microphone').catch(() => false);
   hideYoutubeIndicator();
   registerYoutubeAccount(() => mainWindow);
+  registerOpensubtitlesAccount(() => mainWindow);
   // (the referrer YouTube's embeds need is added in youtube-account.ts, which owns the session's header listener)
 
   session.defaultSession.setDisplayMediaRequestHandler((request, callback) => {

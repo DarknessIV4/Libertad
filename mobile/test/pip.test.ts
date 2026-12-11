@@ -15,6 +15,7 @@ function rig() {
     arm: async o => { calls.push(['arm', o]); },
     enter: async o => { calls.push(['enter', o]); if (answer instanceof Error) throw answer; return { supported: true, entered, ...(answer ?? {}) }; },
     exit: async () => { calls.push(['exit']); },
+    state: async () => ({ supported: true, allowed: true, active: entered }),
     addListener: async (_e, cb) => { listener = cb; return { remove: async () => {} }; }
   };
   let styles = 0;

@@ -1,31 +1,12 @@
 // Torrent Together memo: the last show this person started watching, kept on this computer only.
 import { untrack } from 'svelte';
 import { load, save } from './storage.ts';
+import { parseMemo, memoText, withAbsoluteEpisode, type Memo } from '../core/watch-memo.ts';
+import { desktop } from './native.ts';
 
-export interface Memo { show: string; season: number | null; episode: number | null }
+export { parseMemo, memoText, type Memo };
 
 const KEY = 'libertad.watchMemo';
-
-// "Show.Name.S01E07.1080p.mkv", "[Group] Show - 07 (1080p).mkv", "Show 1x07" -> show, season, episode
-export function parseMemo(file: string): Memo | null {
-  let s = file.replace(/^.*[\\/]/, '').replace(/\.[a-z0-9]{2,4}$/i, '').replace(/\[[^\]]*\]|\([^)]*\)/g, ' ');
-  s = s.replace(/[._]+/g, ' ');
-  let season: number | null = null, episode: number | null = null, show = s;
-  const se = /\bS(\d{1,2})\s*E(\d{1,3})\b/i.exec(s) ?? /\b(\d{1,2})x(\d{2,3})\b/i.exec(s);
-  const anime = /\s-\s*(\d{1,3})(?:v\d)?\b/.exec(s);
-  if (se) { season = Number(se[1]); episode = Number(se[2]); show = s.slice(0, se.index); }
-  else if (anime) { episode = Number(anime[1]); show = s.slice(0, anime.index); }
-  else show = s.replace(/\b(19|20)\d{2}\b.*$/, '').replace(/\b(2160|1080|720|480)p\b.*$/i, '');
-  show = show.replace(/[-\s]+$/, '').replace(/\s+/g, ' ').trim().slice(0, 120);
-  return show ? { show, season, episode } : null;
-}
-
-export function memoText(m: Memo): string {
-  const parts = [m.show];
-  if (m.season !== null) parts.push(`Season ${m.season}`);
-  if (m.episode !== null) parts.push(`Episode ${m.episode}`);
-  return parts.join(' - ');
-}
 
 const LIST_KEY = 'libertad.watchMemos';
 const MAX_RECORDS = 200;
@@ -55,6 +36,25 @@ class WatchMemo {
     const next = [m, ...untrack(() => this.records).filter(r => !sameShow(r, m))].slice(0, MAX_RECORDS);
     this.records = next;
     save(LIST_KEY, { memos: next });
+    void this.upgrade(fileName, m);
+  }
+
+  // A file named by season ("Black Clover S02E01") is shown by its straight-through number ("Episode 52") when the show
+  // is an anime numbered that way. The backend works it out; when it cannot, the memo keeps what the file says.
+  private async upgrade(fileName: string, before: Memo) {
+    if (before.season === null || before.season <= 1) return;
+    try {
+      const abs = await desktop?.torrent?.absoluteEpisode?.(fileName);
+      const after = withAbsoluteEpisode(before, abs ?? null);
+      if (after === before) return;
+      // $state hands out proxies, so the record is found by what it says, not by identity
+      const at = untrack(() => this.records).findIndex(r => sameShow(r, before) && r.season === before.season && r.episode === before.episode);
+      if (at < 0) return; // moved on to another episode meanwhile
+      const next = untrack(() => this.records).slice();
+      next[at] = after;
+      this.records = next;
+      save(LIST_KEY, { memos: next });
+    } catch { /* the memo stays as the file says it */ }
   }
 
   remove(m: Memo) {

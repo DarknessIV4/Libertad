@@ -11,14 +11,14 @@
   // The call bar as a window of its own, over every window on the desktop (opened by CallBar when it is dragged out of the app).
   // Like the bar inside the app it is just the friend's picture; the buttons come out beside it while the mouse is over it. The window
   // is the size of the picture, and grows to hold the buttons while they are out.
-  let { who, callKey, clock, ondock }: { who: string; callKey: string; clock: string; ondock: () => void } = $props();
+  let { who, callKey, clock, group = false, ondock }: { who: string; callKey: string; clock: string; group?: boolean; ondock: () => void } = $props();
 
   const WINDOW = 'libertad-overlay';
   // The picture's box (CallBar opens the window this size) and the buttons' panel beside it: four buttons of 40px (five while a screen
   // is shared: its button comes in), a gap of 8px between them, 8px of padding on both ends, and a border on the far end
   const BAR = 56;
   // While a screen is shared its button is here: click stops sharing, right-click opens the sound panel under the bar
-  const screenOn = $derived(!!share.stream && share.kind === 'screen');
+  const screenOn = $derived(!group && !!share.stream && share.kind === 'screen');
   const sideW = $derived((screenOn ? 5 : 4) * 40 + (screenOn ? 4 : 3) * 8 + 16 + 1);
   let soundOpen = $state(false);
   let panelH = $state(0);
@@ -123,12 +123,12 @@
 </script>
 
 <!-- The window's page: the picture sits at one end (where the window keeps its edge), the buttons come out toward the other -->
-<div class="frame" bind:this={frame} data-dir={side} role="group" aria-label="Call with {who}"
+<div class="frame" bind:this={frame} data-dir={side} role="group" aria-label={group ? `Group call ${who}` : `Call with ${who}`}
   onpointerenter={enter} onpointermove={enter} onpointerleave={leave}>
   <!-- The same classes as the bar inside the app: the panel settings (Appearance) and the roundness slider (rounded.css) reach it -->
   <div class="bar callbar compact">
     <div class="pfp" bind:this={pfp} role="presentation" title="{who} · {clock}">
-      <Avatar name={who} size={48} speaking src={p2p.avatarOf(callKey)} />
+      <Avatar name={who} size={48} speaking src={group ? null : p2p.avatarOf(callKey)} />
       {#if p2p.muted || p2p.deafened}<span class="state" aria-hidden="true"><Icon name={p2p.deafened ? 'headphones-off' : 'mic-off'} size={12} /></span>{/if}
     </div>
     {#if out}
@@ -143,7 +143,7 @@
           <button class="round live" aria-label="Stop sharing your screen" title="Stop sharing your screen (right-click for sound)" onclick={() => share.stop()}
             oncontextmenu={e => { e.preventDefault(); soundOpen = !soundOpen; }}><Icon name="screen" size={20} /></button>
         {/if}
-        <button class="round end" aria-label="End call" title="End call" onclick={() => p2p.hangUp()}><Icon name="phone-off" size={20} /></button>
+        <button class="round end" aria-label={group ? 'Leave the call' : 'End call'} title={group ? 'Leave the call' : 'End call'} onclick={() => (group ? p2p.leaveGroup() : p2p.hangUp())}><Icon name="phone-off" size={20} /></button>
         <button class="round" aria-label="Back into the app" title="Back into the app" onclick={ondock}><Icon name="popout" size={18} /></button>
       </div>
     {/if}

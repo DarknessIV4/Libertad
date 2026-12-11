@@ -93,13 +93,11 @@
   /* You on top, the buttons in one row below, spread over the width */
   .me { flex: none; display: flex; flex-direction: column; gap: 4px; padding: 6px 8px 6px; background-color: var(--glass-0, transparent); background-image: linear-gradient(rgb(0 0 0 / var(--panel-shade, 0.4)), rgb(0 0 0 / var(--panel-shade, 0.4))); backdrop-filter: blur(var(--panel-blur, 10px)); border-top: 1px solid var(--line); }
   .tools { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; }
-  .sep { width: 1px; height: 18px; background: var(--line); }
   /* The buttons and dividers fit the default width (260px) in one row */
   .tools .icon-btn { width: 30px; }
   .me.inline { flex-direction: row; flex-wrap: wrap; align-items: center; gap: 4px 16px; padding: 6px 16px; }
   .me.inline .profile, .me.inline .offline-who { flex: 0 1 220px; }
   .me.inline .tools { justify-content: flex-start; gap: 2px; }
-  .me.inline .sep { margin: 0 6px; }
   .profile { min-width: 0; display: flex; align-items: center; gap: 10px; padding: 4px; text-align: left; transition: background 120ms var(--ease); }
   .profile:hover { background: var(--bg-hover); }
   .who { flex: 1; min-width: 0; display: flex; flex-direction: column; line-height: 1.25; }

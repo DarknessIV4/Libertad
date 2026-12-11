@@ -10,6 +10,7 @@ import { parseYoutubeResults, parseYoutubeData, youtubeSearchUrl, YOUTUBE_JSON_S
 import { createMobileP2p, loadFromDisk } from './p2p.ts';
 import { createRingNotifier } from './ring.ts';
 import { createMobileDevices } from './devices.ts';
+import { createDeveloper } from './developer.ts';
 import { createMobileTorrent, torrentRoot, type MobileTorrent, type TorrentCallName } from './torrent.ts';
 import { CH, type CallMethod, type CastMethod, type CallMsg, type CastMsg, type ReplyMsg, type P12Backup, type P2pEventMsg } from '../../shared/protocol.ts';
 
@@ -25,8 +26,15 @@ import { CH, type CallMethod, type CastMethod, type CallMsg, type CastMsg, type 
 // friend network, with the call's audio and setup messages going through this channel). File sharing is not part of it yet.
 
 // nodejs-mobile cannot restart its runtime without restarting the app, so a stray error must not end the process
-process.on('uncaughtException', e => console.error('[mobile] uncaught exception:', e));
-process.on('unhandledRejection', e => console.error('[mobile] unhandled rejection:', e));
+// Settings > Developer keeps what the backend prints (the phone's own log is out of reach) and counts the errors below
+const dev = createDeveloper({
+  dataDir: () => path.join(channel.dataPath(), 'libertad'),
+  torrents: async () => (torrents ? torrents.debug() : null),
+  dhtInfo: () => p2p.dhtInfo()
+});
+dev.install();
+process.on('uncaughtException', e => { dev.noteUncaught(); console.error('[mobile] uncaught exception:', e); });
+process.on('unhandledRejection', e => { dev.noteUncaught(); console.error('[mobile] unhandled rejection:', e); });
 
 const channel = openChannel();
 
@@ -50,7 +58,7 @@ const p2p = createMobileP2p({
   dataDir: () => path.join(channel.dataPath(), 'libertad'),
   identities,
   emit: (e: P2pEventMsg) => channel.send(CH.p2p, e),
-  onRing: name => ring.update(name)
+  onRing: (name, group) => ring.update(name, group)
 });
 
 // Linked devices (Settings > Devices): the page starts the connection when the app opens and there is a device to reach
@@ -166,6 +174,8 @@ const calls: Record<CallMethod, (...a: any[]) => unknown> = {
 
   ...p2p.calls,
   ...devices.calls,
+  // One call for both networks of the phone: the friend node and the linked-devices node
+  'p2p.networkChanged': () => { p2p.calls['p2p.networkChanged'](); devices.links.networkChanged(); },
 
   'torrent.inspect': torrentCall('torrent.inspect'),
   'torrent.inspectFile': torrentCall('torrent.inspectFile'),
@@ -176,6 +186,16 @@ const calls: Record<CallMethod, (...a: any[]) => unknown> = {
   'torrent.subtitleFile': torrentCall('torrent.subtitleFile'),
   'torrent.subtitleUrl': torrentCall('torrent.subtitleUrl'),
   'torrent.findEpisodes': torrentCall('torrent.findEpisodes'),
+  'torrent.absoluteEpisode': torrentCall('torrent.absoluteEpisode'),
+  'developer.report': () => dev.report(),
+  'developer.live': () => dev.live(),
+  'developer.activity': () => dev.activity(),
+  'developer.storage': () => dev.storage(),
+  'developer.crashes': () => dev.crashes(),
+  'developer.logTail': (n: unknown) => dev.logTail(n),
+  'developer.logText': () => dev.logText(),
+  'developer.setVerbose': (on: unknown) => dev.setVerbose(!!on),
+  'developer.dhtInfo': () => dev.dhtInfo(),
   'torrent.searchTitles': torrentCall('torrent.searchTitles'),
   'torrent.searchTorrents': torrentCall('torrent.searchTorrents')
 };
@@ -189,7 +209,8 @@ const casts: Record<CastMethod, (...a: any[]) => void> = {
   udpNonce: (connId, sn) => connections.udpNonce(connId, sn),
   udpSend: (connId, data) => connections.udpSend(connId, data),
   p2pMute: (muted, deafened) => p2p.casts.p2pMute(muted, deafened),
-  p2pAudio: (frame, last, opus) => p2p.casts.p2pAudio(frame, last, opus)
+  p2pAudio: (frame, last, opus) => p2p.casts.p2pAudio(frame, last, opus),
+  p2pGroupAudio: batch => p2p.casts.p2pGroupAudio(batch)
 };
 
 channel.on(CH.call, async (msg: CallMsg) => {

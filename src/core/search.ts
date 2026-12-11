@@ -1,24 +1,8 @@
 // Torrent Together: searching for something to watch instead of pasting a link. A title is looked up in
-// Cinemeta (films and series, by IMDb id) and Kitsu (anime, by Kitsu id); Torrentio then answers for that id
-// with the torrents of every provider it scrapes. Pure functions; the network part lives in electron/search.ts.
+// Cinemeta (films and series, by IMDb id) and Kitsu (anime, by Kitsu id); each torrent provider the person added
+// (Settings > Add-Ons) then answers for that id with its torrents. Pure functions; the network part lives in electron/search.ts.
 import { streamToMeta, type AddonStream } from './episodes.ts';
 import type { TorrentMeta } from './torrent-meta.ts';
-
-// The providers Torrentio scrapes (the list its own addon filters by). Asking for all of them by name means
-// the answer does not depend on what the server's default happens to be.
-export interface Provider { key: string; label: string; group: 'general' | 'anime' | 'foreign' }
-export const TORRENTIO_PROVIDERS: readonly Provider[] = [
-  ...['yts:YTS', 'eztv:EZTV', 'rarbg:RARBG', '1337x:1337x', 'ext:EXT', 'thepiratebay:ThePirateBay', 'kickasstorrents:KickassTorrents',
-    'torrentgalaxy:TorrentGalaxy', 'uindex:UIndex', 'knaben:Knaben', 'magnetdl:MagnetDL'].map(x => ({ key: x.split(':')[0], label: x.split(':')[1], group: 'general' as const })),
-  ...['horriblesubs:HorribleSubs', 'nyaasi:NyaaSi', 'animetosho:AnimeTosho', 'tokyotosho:TokyoTosho', 'anidex:AniDex', 'nekobt:nekoBT']
-    .map(x => ({ key: x.split(':')[0], label: x.split(':')[1], group: 'anime' as const })),
-  ...['rutor:Rutor', 'rutracker:Rutracker', 'comando:Comando', 'bludv:BluDV', 'micoleaodublado:MicoLeaoDublado', 'torrent9:Torrent9',
-    'ilcorsaronero:ilCorSaRoNeRo', 'mejortorrent:MejorTorrent', 'wolfmax4k:Wolfmax4k', 'cinecalidad:Cinecalidad', 'besttorrents:BestTorrents']
-    .map(x => ({ key: x.split(':')[0], label: x.split(':')[1], group: 'foreign' as const }))
-];
-
-// The path segment that configures Torrentio: every provider
-export const ALL_PROVIDERS_CONFIG = `providers=${TORRENTIO_PROVIDERS.map(p => p.key).join(',')}`;
 
 export type TitleSource = 'imdb' | 'kitsu';
 export interface TitleResult {
@@ -90,7 +74,7 @@ export function mergeTitles(...lists: TitleResult[][]): TitleResult[] {
   return out.slice(0, MAX_TITLES);
 }
 
-// The id Torrentio is asked for: a film by its id, an episode as "id:season:episode" (Kitsu: "kitsu:id:episode")
+// The id a provider is asked for: a film by its id, an episode as "id:season:episode" (Kitsu: "kitsu:id:episode")
 export function streamRequest(t: Pick<TitleResult, 'source' | 'id' | 'type'>, season: number, episode: number): { type: 'movie' | 'series'; id: string } {
   if (t.type === 'movie') return { type: 'movie', id: t.source === 'kitsu' ? `kitsu:${t.id}` : t.id };
   const ep = Math.max(1, Math.floor(episode) || 1);
@@ -112,7 +96,7 @@ export interface FoundTorrent {
 
 const SIZE_UNITS: Record<string, number> = { kB: 1024, MB: 1048576, GB: 1073741824, TB: 1099511627776 };
 
-// Torrentio puts the numbers in a line of its own: "👤 12 💾 1.5 GB ⚙️ ThePirateBay"
+// Addons put the numbers in a line of its own: "👤 12 💾 1.5 GB ⚙️ ThePirateBay"
 export function readStats(title: string): { seeders: number; size: number; provider: string } {
   const seeders = /👤\s*(\d+)/.exec(title);
   const size = /💾\s*([\d.,]+)\s*([kMGT]B)/.exec(title);
@@ -121,9 +105,9 @@ export function readStats(title: string): { seeders: number; size: number; provi
   return { seeders: seeders ? Number(seeders[1]) : 0, size: Number.isFinite(bytes) ? bytes : 0, provider: provider?.[1] ?? '' };
 }
 
-// Torrentio's answer as a list for a person to choose from: only torrents (debrid links have no info hash), each torrent
-// once, the best seeded first
-export function streamsToFound(streams: readonly AddonStream[]): FoundTorrent[] {
+// A provider's answer as a list for a person to choose from: only torrents (debrid links have no info hash), each torrent
+// once, the best seeded first. `fallbackProvider` names the provider for a torrent that does not say which site it is from.
+export function streamsToFound(streams: readonly AddonStream[], fallbackProvider = ''): FoundTorrent[] {
   const seen = new Set<string>();
   const out: FoundTorrent[] = [];
   for (const s of streams) {
@@ -134,9 +118,19 @@ export function streamsToFound(streams: readonly AddonStream[]): FoundTorrent[] 
     const lines = (s.title ?? '').split('\n');
     const flags = lines.find(l => /\uD83C[\uDDE6-\uDDFF]/.test(l) && !/[👤💾⚙]/u.test(l)) ?? '';
     out.push({
-      torrent, provider: stats.provider, seeders: stats.seeders, size: stats.size || torrent.size,
+      torrent, provider: stats.provider || fallbackProvider, seeders: stats.seeders, size: stats.size || torrent.size,
       quality: clip((s.name ?? '').split('\n').slice(1).join(' '), 30), languages: clip(flags, 40), title: clip(lines[0], 200) || torrent.name
     });
   }
   return out.sort((a, b) => b.seeders - a.seeders).slice(0, MAX_RESULTS);
+}
+
+// The lists of several providers as one: a torrent two providers both have is kept once (the better seeded), the best seeded first
+export function mergeFound(...lists: FoundTorrent[][]): FoundTorrent[] {
+  const best = new Map<string, FoundTorrent>();
+  for (const t of lists.flat()) {
+    const have = best.get(t.torrent.infoHash);
+    if (!have || t.seeders > have.seeders) best.set(t.torrent.infoHash, t);
+  }
+  return [...best.values()].sort((a, b) => b.seeders - a.seeders).slice(0, MAX_RESULTS);
 }

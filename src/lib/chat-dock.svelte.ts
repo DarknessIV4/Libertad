@@ -9,6 +9,20 @@ export type DockSide = 'middle' | 'right';
 const EMPTY = '.chat, .logbox, .wrap, .list, .end, .empty, .cpanel, .cheader, .cheader .grow, .msg, .gutter, .content, .system, .msg header, .embed';
 // Whether a click landed on the chat's empty space (not on a message, text or a control)
 export const isChatEmpty = (t: EventTarget | null): boolean => t instanceof Element && t.matches(EMPTY);
+// The chat's own parts: its title bar, its messages and its message box. A press anywhere in them starts a drag, except on what has a use of its own
+// (below) or, in a message, on the words themselves (those are for selecting text).
+const ZONES = '.cheader, .logbox, .composer, .cpanel > header';
+const CONTROL = 'button, a, input, textarea, select, video, audio, canvas, img, label, [contenteditable="true"], [role="button"], [role="slider"], [role="separator"], [role="menu"], .resize, .quote, .gif, .older, .down';
+// Whether the point is on the written words of this element (its own text, not the empty room around or beside it)
+function onWords(el: Element, x: number, y: number): boolean {
+  const range = document.createRange();
+  for (const n of el.childNodes) {
+    if (n.nodeType !== Node.TEXT_NODE || !n.textContent?.trim()) continue;
+    range.selectNodeContents(n);
+    for (const r of range.getClientRects()) if (x >= r.left - 1 && x <= r.right + 1 && y >= r.top - 1 && y <= r.bottom + 1) return true;
+  }
+  return false;
+}
 // Letting go further right than this docks the chat on the right, anywhere left of it puts it in the middle
 const SPLIT = 0.65;
 
@@ -29,7 +43,13 @@ class ChatDock {
   pointerDown(e: PointerEvent): void {
     if (!this.enabled || e.button !== 0 || e.pointerType === 'touch' || this.drag) return;
     const t = e.target;
-    if (!(t instanceof Element) || !t.matches(EMPTY)) return;
+    if (!(t instanceof Element)) return;
+    const empty = t.matches(EMPTY);
+    if (!empty) {
+      // Not only the empty places: the title bar, the room around and beside the messages, the message box's frame. Not what can be used or read.
+      if (!t.closest(ZONES) || (t.closest(CONTROL) && !t.closest('.avatar'))) return;
+      if (t.closest('.msg') && onWords(t, e.clientX, e.clientY)) return;
+    }
     // The scrollbar of the message list is not empty space
     const r = t.getBoundingClientRect();
     if (t.clientWidth && t.clientWidth < r.width - 2 && e.clientX - r.left >= t.clientWidth) return;

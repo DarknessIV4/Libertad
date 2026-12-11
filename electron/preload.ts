@@ -18,7 +18,10 @@ contextBridge.exposeInMainWorld('libertadNative', {
     write: (name: string, file: string, bytes: Uint8Array | null) => ipcRenderer.invoke('profiles:write', name, file, bytes),
   },
   files: {
-    begin: (id: string, name: string, size: number, hash: string) => ipcRenderer.invoke('files:begin', id, name, size, hash),
+    begin: (id: string, name: string, size: number, hash: string, pieceBytes?: number) => ipcRenderer.invoke('files:begin', id, name, size, hash, pieceBytes),
+    checkpoint: (id: string, pieces: number[], digests: Uint8Array) => ipcRenderer.invoke('files:checkpoint', id, pieces, digests),
+    suspend: (id: string) => ipcRenderer.invoke('files:suspend', id),
+    verify: (id: string) => ipcRenderer.invoke('files:verify', id),
     write: (id: string, offset: number, bytes: Uint8Array) => ipcRenderer.invoke('files:write', id, offset, bytes),
     finish: (id: string) => ipcRenderer.invoke('files:finish', id),
     remove: (id: string) => ipcRenderer.invoke('files:remove', id),
@@ -36,10 +39,11 @@ contextBridge.exposeInMainWorld('libertadNative', {
     stats: (infoHash: string, fileIdx: number) => ipcRenderer.invoke('torrent:stats', String(infoHash), Number(fileIdx)),
     stop: (infoHash: string) => ipcRenderer.invoke('torrent:stop', String(infoHash)),
     subtitles: (infoHash: string, fileIdx: number, query?: string) => ipcRenderer.invoke('torrent:subtitles', String(infoHash), Number(fileIdx), query ? String(query) : undefined),
-    findEpisodes: (filename: string, count: number) => ipcRenderer.invoke('torrent:findEpisodes', String(filename), Number(count)),
+    findEpisodes: (filename: string, count: number, providers: string[]) => ipcRenderer.invoke('torrent:findEpisodes', String(filename), Number(count), Array.isArray(providers) ? providers.map(String) : []),
+    absoluteEpisode: (filename: string) => ipcRenderer.invoke('torrent:absoluteEpisode', String(filename)),
     searchTitles: (query: string) => ipcRenderer.invoke('torrent:searchTitles', String(query)),
-    searchTorrents: (t: { source: string; id: string; type: string }, season: number, episode: number) =>
-      ipcRenderer.invoke('torrent:searchTorrents', { source: String(t.source), id: String(t.id), type: String(t.type) }, Number(season), Number(episode)),
+    searchTorrents: (t: { source: string; id: string; type: string }, season: number, episode: number, providers: string[]) =>
+      ipcRenderer.invoke('torrent:searchTorrents', { source: String(t.source), id: String(t.id), type: String(t.type) }, Number(season), Number(episode), Array.isArray(providers) ? providers.map(String) : []),
     embeddedTracks: (infoHash: string, fileIdx: number) => ipcRenderer.invoke('torrent:embeddedTracks', String(infoHash), Number(fileIdx)),
     embeddedScan: (infoHash: string, fileIdx: number, startMs: number) => ipcRenderer.invoke('torrent:embeddedScan', String(infoHash), Number(fileIdx), Number(startMs)),
     embeddedStop: (infoHash: string, fileIdx: number) => ipcRenderer.invoke('torrent:embeddedStop', String(infoHash), Number(fileIdx)),
@@ -86,6 +90,7 @@ contextBridge.exposeInMainWorld('libertadNative', {
     dhtInfo: () => ipcRenderer.invoke('p2p:dhtInfo')
   },
   update: {
+    setSource: (link: string) => ipcRenderer.invoke('update:setSource', String(link)),
     check: () => ipcRenderer.invoke('update:check'),
     install: () => ipcRenderer.invoke('update:install'),
     onProgress: (fn: (done: number, total: number) => void) => {
@@ -119,6 +124,14 @@ contextBridge.exposeInMainWorld('libertadNative', {
   platformInfo: () => ipcRenderer.invoke('platform:info'),
   setFullScreen: (fullscreen: boolean) => ipcRenderer.invoke('window:setFullScreen', fullscreen),
   isFullScreen: () => ipcRenderer.invoke('window:isFullScreen'),
+  opensubtitles: {
+    account: () => ipcRenderer.invoke('osub:account'),
+    save: (c: { apiKey: string; username: string; password: string }) => ipcRenderer.invoke('osub:save', { apiKey: String(c?.apiKey ?? ''), username: String(c?.username ?? ''), password: String(c?.password ?? '') }),
+    paste: (text: string) => ipcRenderer.invoke('osub:paste', String(text)),
+    openSite: (which: 'login' | 'consumers') => ipcRenderer.invoke('osub:openSite', which === 'consumers' ? 'consumers' : 'login'),
+    window: () => ipcRenderer.invoke('osub:window'),
+    signOut: () => ipcRenderer.invoke('osub:signOut')
+  },
   youtube: {
     search: (query: string) => ipcRenderer.invoke('youtube:search', String(query)),
     account: () => ipcRenderer.invoke('youtube:account'),
@@ -250,6 +263,47 @@ contextBridge.exposeInMainWorld('libertadNative', {
     decline: () => ipcRenderer.invoke('p2p:decline'),
     hangUp: () => ipcRenderer.invoke('p2p:hangup'),
     sendChat: (text: string) => ipcRenderer.invoke('p2p:chat', text),
+    sgCreate: (name: string, friendKeys: string[]) => ipcRenderer.invoke('p2p:sgCreate', name, friendKeys),
+    sgForget: (id: string) => ipcRenderer.invoke('p2p:sgForget', id),
+    sgHistory: (keep: boolean, limit: number) => ipcRenderer.invoke('p2p:sgHistory', keep, limit),
+    sgShare: (on: boolean, messages: boolean, images: boolean) => ipcRenderer.invoke('p2p:sgShare', on, messages, images),
+    sgSendImage: (id: string, bytes: Uint8Array, text: string, re?: string) => ipcRenderer.invoke('p2p:sgSendImage', id, bytes, text, re),
+    sgImage: (id: string, h: string) => ipcRenderer.invoke('p2p:sgImage', id, h),
+    sgRename: (id: string, name: string) => ipcRenderer.invoke('p2p:sgRename', id, name),
+    sgCall: (id: string, ring?: boolean) => ipcRenderer.invoke('p2p:sgCall', id, ring),
+    sgJoin: (id: string) => ipcRenderer.invoke('p2p:sgJoin', id),
+    sgInvite: (id: string, who: { members?: string[]; friends?: string[] }) => ipcRenderer.invoke('p2p:sgInvite', id, who),
+    sgRoles: (id: string, act: unknown) => ipcRenderer.invoke('p2p:sgRoles', id, act),
+    sgMod: (id: string, member: string, op: string) => ipcRenderer.invoke('p2p:sgMod', id, member, op),
+    sgFriendRequest: (id: string, callKey: string) => ipcRenderer.invoke('p2p:sgFriendRequest', id, callKey),
+    sgSend: (id: string, text: string, re?: string) => ipcRenderer.invoke('p2p:sgSend', id, text, re),
+    sgEdit: (id: string, msgId: string, text: string) => ipcRenderer.invoke('p2p:sgEdit', id, msgId, text),
+    sgDelete: (id: string, msgId: string) => ipcRenderer.invoke('p2p:sgDelete', id, msgId),
+    sgClear: (id: string) => ipcRenderer.invoke('p2p:sgClear', id),
+    sgMessages: (id: string) => ipcRenderer.invoke('p2p:sgMessages', id),
+    sgRead: (id: string) => ipcRenderer.invoke('p2p:sgRead', id),
+    sgTyping: (id: string, on: boolean) => ipcRenderer.invoke('p2p:sgTyping', id, on),
+    onSgTyping: (fn: (id: string, keys: string[]) => void) => {
+      const l = (_e: unknown, id: string, keys: string[]) => fn(id, keys);
+      ipcRenderer.on('p2p:sgTyping', l);
+      return () => { ipcRenderer.removeListener('p2p:sgTyping', l); };
+    },
+    onSgChat: (fn: (id: string, m: unknown) => void) => {
+      const l = (_e: unknown, id: string, m: unknown) => fn(id, m);
+      ipcRenderer.on('p2p:sgChat', l);
+      return () => { ipcRenderer.removeListener('p2p:sgChat', l); };
+    },
+    groupStart: (friendKeys: string[], name?: string) => ipcRenderer.invoke('p2p:groupStart', friendKeys, name ?? ''),
+    groupInvite: (friendKeys: string[]) => ipcRenderer.invoke('p2p:groupInvite', friendKeys),
+    groupAccept: () => ipcRenderer.invoke('p2p:groupAccept'),
+    groupDecline: () => ipcRenderer.invoke('p2p:groupDecline'),
+    groupLeave: () => ipcRenderer.invoke('p2p:groupLeave'),
+    groupEnd: () => ipcRenderer.invoke('p2p:groupEnd'),
+    groupKick: (id: number) => ipcRenderer.invoke('p2p:groupKick', id),
+    groupDevice: (facts: unknown) => ipcRenderer.invoke('p2p:groupDevice', facts),
+    groupLoad: () => ipcRenderer.invoke('p2p:groupLoad'),
+    setBootstrap: (text: string) => ipcRenderer.invoke('p2p:setBootstrap', text),
+    networkChanged: () => ipcRenderer.invoke('p2p:networkChanged'),
     setProfile: (profile: unknown) => ipcRenderer.invoke('p2p:setProfile', profile),
     setPictureLimit: (bytes: number) => ipcRenderer.invoke('p2p:setPictureLimit', bytes),
     profile: (key: string) => ipcRenderer.invoke('p2p:profile', key),
@@ -260,7 +314,19 @@ contextBridge.exposeInMainWorld('libertadNative', {
     },
     setMute: (muted: boolean, deafened: boolean) => ipcRenderer.send('p2p:mute', !!muted, !!deafened),
     sendAudio: (frame: number, last: boolean, opus: Uint8Array) => ipcRenderer.send('p2p:audio', frame, !!last, opus),
+    groupAudio: (frame: number, last: boolean, level: number, opus: Uint8Array) => ipcRenderer.send('p2p:groupAudio', frame, !!last, level, opus),
+    onGroupAudio: (fn: (id: number, frame: number, last: boolean, opus: Uint8Array) => void) => {
+      const l = (_e: unknown, id: number, frame: number, last: boolean, opus: Uint8Array) => fn(id, frame, last, opus);
+      ipcRenderer.on('p2p:groupAudio', l);
+      return () => { ipcRenderer.removeListener('p2p:groupAudio', l); };
+    },
     sendSignal: (channel: number, packet: Uint8Array) => ipcRenderer.invoke('p2p:signal', channel, packet),
+    sendGroupSignal: (to: number, channel: number, packet: Uint8Array) => ipcRenderer.invoke('p2p:groupSignal', to, channel, packet),
+    onGroupSignal: (fn: (id: number, channel: number, packet: Uint8Array) => void) => {
+      const l = (_e: unknown, id: number, channel: number, packet: Uint8Array) => fn(id, channel, packet);
+      ipcRenderer.on('p2p:groupSignal', l);
+      return () => { ipcRenderer.removeListener('p2p:groupSignal', l); };
+    },
     onState: (fn: (state: unknown) => void) => {
       const l = (_e: unknown, s: unknown) => fn(s);
       ipcRenderer.on('p2p:state', l);

@@ -2,7 +2,8 @@
 //
 // The page that pressed Sync makes a WebRTC offer and sends it through the permanent connection between the two devices
 // (electron/devices-core.ts); the other page answers the same way. Then both send each other the same kind of text over the data channel:
-//   { v: 1, own: my profile card (avatar, banner, profile card, user card, each with the time it was last changed), friends: the friend bundle of the identity }
+//   { v: 1, own: my profile card (avatar, banner, profile card, user card, each with the time it was last changed), friends: the friend bundle of the identity,
+//     addons: the torrent providers and the updates provider, each with the time it was last changed, removals included }
 // and each adds what the other has that it has not (lib/pair.ts: applyOwn 'merge', and the friend bundle, which only adds). So what is new on either
 // device ends up on the other, whichever was the older one. Nothing is deleted by a sync, except a profile picture that was removed on purpose
 // on the device that changed it last. At the end each says what it did, and both wait for that before the connection goes.
@@ -10,9 +11,11 @@ import { native } from './native.ts';
 import { rtcConfig, gathered } from './ice.ts';
 import { channel, opened, sendText, textPipe, collectOwn, applyOwn, errorText } from './pair.ts';
 import type { SyncLine, SyncOptions } from '../core/devices-wire.ts';
+import { collectAddons, applyAddons, addonsCount } from './addons-sync.ts';
 
 // What a sync did on one device
-export interface SyncChange { profile: number; friends: number; pictures: number; removed: number }
+// addons: how many torrent providers were added or removed, and the updates provider if it changed
+export interface SyncChange { profile: number; friends: number; pictures: number; removed: number; addons: number }
 export interface SyncResult {
   // What this device received and saved
   here: SyncChange & { skipped: string[]; removedKeys: string[] };
@@ -21,7 +24,7 @@ export interface SyncResult {
 }
 export type SyncProgress = { stage: 'connecting' | 'preparing' | 'exchanging' | 'saving' | 'waiting' | 'done'; done: number; total: number };
 
-export const noChange = (c: SyncChange) => !c.profile && !c.friends && !c.pictures && !c.removed;
+export const noChange = (c: SyncChange) => !c.profile && !c.friends && !c.pictures && !c.removed && !c.addons;
 
 // What the other page says through the setup lines, waited for by the sync that is running
 export class Mailbox {
@@ -66,21 +69,24 @@ export interface SyncContext {
   options: SyncOptions;
 }
 
-// What this device has to give: its profile card and the friends of the identity, with their avatars and cards
+// What this device has to give: its profile card, the friends of the identity with their avatars and cards, and its add-ons
 async function collect(identityId: string, o: SyncOptions): Promise<string> {
   return JSON.stringify({
     v: 1,
     ...(o.profile && { own: await collectOwn() }),
-    ...(o.friends && { friends: await native!.identities.exportBundle(identityId, o.friendCards, true) })
+    ...(o.friends && { friends: await native!.identities.exportBundle(identityId, o.friendCards, true) }),
+    ...(o.addons && { addons: collectAddons() })
   });
 }
 
-// Adds what came. Friends and friend pictures are only ever added; my own profile is merged by time.
+// Adds what came. Friends and friend pictures are only ever added; my own profile and the add-ons are merged by time (the newest change of
+// each item wins, a removal included).
 async function apply(identityId: string, text: string, o: SyncOptions): Promise<SyncResult['here']> {
-  let p: { own?: unknown; friends?: unknown };
+  let p: { own?: unknown; friends?: unknown; addons?: unknown };
   try { p = JSON.parse(text); } catch { throw new Error('What arrived was damaged.'); }
-  const here: SyncResult['here'] = { profile: 0, friends: 0, pictures: 0, removed: 0, skipped: [], removedKeys: [] };
+  const here: SyncResult['here'] = { profile: 0, friends: 0, pictures: 0, removed: 0, addons: 0, skipped: [], removedKeys: [] };
   if (o.profile && p?.own) here.profile = await applyOwn(p.own, 'merge');
+  if (o.addons && p?.addons) here.addons = addonsCount(await applyAddons(p.addons));
   if (o.friends && typeof p?.friends === 'string') {
     let bundle = p.friends;
     if (!o.friendCards) {
@@ -120,13 +126,13 @@ async function exchange(ctx: SyncContext, dc: RTCDataChannel, pipe: ReturnType<t
     try { await sendText(dc, JSON.stringify({ error: errorText(e) })); } catch { /* gone already */ }
     throw e;
   }
-  await sendText(dc, JSON.stringify({ ok: true, did: { profile: here.profile, friends: here.friends, pictures: here.pictures, removed: here.removed } }));
+  await sendText(dc, JSON.stringify({ ok: true, did: { profile: here.profile, friends: here.friends, pictures: here.pictures, removed: here.removed, addons: here.addons } }));
   ctx.progress({ stage: 'waiting', done: 1, total: 1 });
   const ack = JSON.parse(await pipe.next(MESSAGE_WAIT)) as { ok?: boolean; error?: string; did?: Partial<SyncChange> };
   if (ack.ok !== true) throw new Error(String(ack.error ?? 'The other device could not use the data.').slice(0, 200));
   const n = (v: unknown) => (Number.isInteger(v) && (v as number) >= 0 ? (v as number) : 0);
   ctx.progress({ stage: 'done', done: 1, total: 1 });
-  return { here, there: { profile: n(ack.did?.profile), friends: n(ack.did?.friends), pictures: n(ack.did?.pictures), removed: n(ack.did?.removed) } };
+  return { here, there: { profile: n(ack.did?.profile), friends: n(ack.did?.friends), pictures: n(ack.did?.pictures), removed: n(ack.did?.removed), addons: n(ack.did?.addons) } };
 }
 
 async function finish(pc: RTCPeerConnection | null, ok: boolean): Promise<void> {

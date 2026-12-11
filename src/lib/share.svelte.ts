@@ -3,21 +3,31 @@
 // travel through the Mumble server (as plugin data, see core/share-signal.ts). The server has
 // checked the sender's certificate, so a stream is known to come from that user.
 import { SHARE, SHARE_DATA_ID, encodeShare, ShareAssembler, type ShareType } from '../core/share-signal.ts';
-import type { User } from '../core/client.ts';
+import { pluginDataSupported, type User } from '../core/client.ts';
 import type { Session } from './session.svelte.ts';
 import { desktop } from './native.ts';
 import { isAndroid } from './platform.ts';
-import { rtcConfig, gathered, unmaskLocal, describeIce } from './ice.ts';
+import { rtcConfig, gathered, unmaskLocal, describeIce, explainFailure } from './ice.ts';
 import { store } from './settings.svelte.ts';
 import { ui } from './ui.svelte.ts';
 import { sounds } from './audio/sounds.svelte.ts';
 import { soundInfo, captureSound, releaseSound, type SoundInfo } from './share-sound.ts';
 import { NO_CAP, parseCap, capFps, capScale, isCapped, type ViewerCap } from './stream-quality.ts';
 import { androidVideo } from './android-capture.ts';
+import { codecOrder } from '../core/codec-ladder.ts';
+import { limits } from '../core/seats.ts';
+import { SWARM_LABEL } from '../core/swarm-frames.ts';
+import { encodeCaps, parseCaps, pathFor, type Encoding } from '../core/swarm-caps.ts';
+import { decodeRoster, type Roster } from '../core/swarm-roster.ts';
+import { SwarmHost } from './swarm-host.ts';
+import { SwarmViewer } from './swarm-viewer.ts';
+import { canDecode } from './swarm-decoder.ts';
+import { swarmNotice } from './swarm-notice.ts';
+import { mayRelay, swarmForwardKbps, swarmKilled } from './relay-eligibility.ts';
 import { RawSender, RawReceiver, RAW_LABEL, rawDecodable, type Row } from './raw-video.ts';
 
-// Every viewer is a separate upload from the sharer
-const MAX_VIEWERS = 8;
+// Direct connections: every one is a separate upload from the sharer. The limit is computed in core/seats.ts (8 when the swarm
+// is off, one in a friend call, and less when seats are kept for the seeds of a swarm).
 // Cameras watched at once; each is a download and a decoder
 const MAX_CAMERAS = 12;
 // Screens watched at once; a screen is much heavier than a camera
@@ -180,7 +190,7 @@ class ScreenShare {
   // Plugin data needs a 1.4 server; older ones would not pass the signals on
   supported(s: Session): boolean {
     void s.tick; // reactive: the server version can arrive after login
-    return !!s.client && s.client.serverVersionNum >= 0x010400 && typeof RTCPeerConnection !== 'undefined';
+    return !!s.client && pluginDataSupported(s.client.serverVersionNum) && typeof RTCPeerConnection !== 'undefined';
   }
 
   private rtcConfig(): Promise<RTCConfiguration> {
@@ -231,7 +241,7 @@ class ScreenShare {
     if (!to.length) return;
     // The setup messages skip the queue that paces plugin data: they are a handful of packets, and
     // waiting behind chat or other plugin data delays the start of the picture
-    const urgent = type === SHARE.offer || type === SHARE.answer || type === SHARE.watch;
+    const urgent = type === SHARE.offer || type === SHARE.answer || type === SHARE.watch || type === SHARE.swarmOffer || type === SHARE.swarmAnswer;
     for (const packet of await encodeShare(type, text)) s.client?.sendPluginData(to, SHARE_DATA_ID, packet, { priority: urgent });
   }
 
@@ -306,6 +316,7 @@ class ScreenShare {
     this.announce(s);
     s.setSharing(s.client.session!, kind);
     sounds.play('shareStarted');
+    if (kind === 'screen') void this.startSwarm(s, stream);
   }
 
   // A screen share whose sound can be switched while it runs
@@ -328,6 +339,7 @@ class ScreenShare {
       if (old.length) {
         await Promise.all(audioSenders().map(x => x.replaceTrack(null).catch(() => {})));
         for (const t of old) { stream.removeTrack(t); t.stop(); }
+        this.swarm?.setAudio(null);
         const virtual = this.usesVirtualMic;
         this.usesVirtualMic = false;
         await releaseSound(info, virtual);
@@ -343,6 +355,7 @@ class ScreenShare {
       }
       this.usesVirtualMic = got.usesVirtualMic;
       stream.addTrack(got.track);
+      this.swarm?.setAudio(got.track);
       got.track.addEventListener('ended', () => { if (stream.getAudioTracks().includes(got.track)) void this.setSound(''); });
       const senders = audioSenders();
       const failed = (await Promise.all(senders.map(x => x.replaceTrack(got.track).then(() => false, () => true)))).filter(Boolean).length;
@@ -464,6 +477,7 @@ class ScreenShare {
   private setIdle(idle: boolean): void {
     if (this.idle === idle) return;
     this.idle = idle;
+    this.swarm?.setIdle(idle);
     for (const viewer of this.peers.keys()) this.reshape(viewer);
   }
 
@@ -496,7 +510,7 @@ class ScreenShare {
       // The Android WebView does not report its MediaCodec encoder as power efficient, but H.264 is the one it can do in hardware
       // (it is not offered at all when the phone has none, and then the default order stays)
       if (isAndroid()) return 'video/H264';
-      for (const mime of ['video/H264', 'video/VP9', 'video/VP8']) {
+      for (const mime of codecOrder(!!store.settings.shareAv1)) {
         try {
           const info = await caps.encodingInfo({ type: 'webrtc', video: { contentType: mime, width: Math.round(c.height * 16 / 9), height: c.height, bitrate: c.bitrate * 1_000_000, framerate: c.fps } });
           if (info.supported && info.powerEfficient) return mime;
@@ -507,6 +521,7 @@ class ScreenShare {
   }
 
   private release(): void {
+    this.stopSwarm();
     this.stopMotion?.();
     this.stopMotion = null;
     this.preview?.getTracks().forEach(t => t.stop());
@@ -547,9 +562,26 @@ class ScreenShare {
   // Streams we watch that failed as raw: they stay on the video track
   private rawOff = new Set<number>();
 
+  // The swarm (spec: AV1 and peer-assisted streaming). Ours, when we share and it is on; and one per stream we watch.
+  private swarm: SwarmHost | null = null;
+  private swarmTimer: ReturnType<typeof setInterval> | null = null;
+  private uplinkBps: number | null = null;
+  private swarmViews = new Map<number, SwarmViewer>();
+  // The video and sound of a stream we watch (shared by the direct connection that carries the sound and the swarm that carries the picture)
+  private swarmOuts = new Map<number, MediaStream>();
+  private seedChannels = new Map<number, RTCDataChannel>();
+  // What the person chose for a sharer's swarm this time: take part, or watch directly
+  private swarmChoice = new Map<number, 'allow' | 'direct'>();
+  // Streams where the swarm did not work: they stay direct
+  private swarmOff = new Set<number>();
+  private swarmRetries = new Map<number, ReturnType<typeof setInterval>>();
+  // Whether this device can decode what a swarm sends, asked once
+  private encodings: Promise<Encoding[]> | null = null;
+
   private forget(viewer: number): void {
     this.caps.delete(viewer);
     this.rawCapable.delete(viewer);
+    this.swarm?.remove(viewer);
   }
 
   private wantsRaw(viewer: number): boolean {
@@ -573,13 +605,20 @@ class ScreenShare {
     this.viewerSessions = [];
   }
 
-  private dropPeer(session: number): void {
+  private dropPeer(session: number, keepSwarm = false): void {
+    // A connection that went away takes its viewer out of the swarm (a seed that failed is replaced by needSeed)
+    if (!keepSwarm) this.swarm?.remove(session);
     this.peers.get(session)?.close();
     this.peers.delete(session);
     this.rawSenders.get(session)?.close();
     this.rawSenders.delete(session);
     if (this.live.delete(session)) sounds.play('viewerLeft');
     this.setViewers();
+  }
+
+  private demoteSeed(viewer: number): void {
+    this.dropPeer(viewer, true);
+    this.swarm?.demote(viewer);
   }
 
   // Who watches us: kept here and told to the viewers, who show it on their indicator
@@ -660,7 +699,11 @@ class ScreenShare {
   // it (the sharer only does that for an Android screen share); raw: false asks for the ordinary video track.
   private async askWatch(s: Session, session: number, raw?: boolean): Promise<void> {
     const want = raw ?? (s.sharing[session] === 'screen' && !this.rawOff.has(session) && !isCapped(this.quality[session]) && await rawDecodable());
-    this.send(s, [session], SHARE.watch, want ? JSON.stringify({ raw: 1 }) : undefined);
+    // A screen can also come through the swarm: say what this device can decode, and whether the person accepted the notice
+    const choice = this.swarmChoice.get(session);
+    const encs = s.sharing[session] === 'screen' && s.kind === 'server' && !swarmKilled() && !this.swarmOff.has(session) && choice !== 'direct' && !isCapped(this.quality[session]) ? await this.decodable() : [];
+    const text = encodeCaps({ raw: !!want, enc: encs, swarm: encs.length > 0, consent: encs.length > 0 && choice === 'allow' });
+    this.send(s, [session], SHARE.watch, text === '{}' ? undefined : text);
   }
 
   // The raw stream does not work here (decoder trouble, or it never started): the same stream again as a video track
@@ -688,6 +731,8 @@ class ScreenShare {
   setQuality(s: Session, session: number, cap: ViewerCap): void {
     if (!this.watchOf(session)) return;
     this.quality = { ...this.quality, [session]: cap };
+    // A picture cut to a size or frame rate is made for one viewer, which the shared encode cannot do: it goes back to the direct stream
+    if (isCapped(cap) && (this.swarmViews.has(session) || this.swarmChoice.get(session) === 'allow')) this.swarmFallback(s, session, 'capped');
     this.send(s, [session], SHARE.quality, JSON.stringify(cap));
   }
   qualityOf(session: number): ViewerCap {
@@ -703,6 +748,9 @@ class ScreenShare {
     this.rawReceivers.get(session)?.close();
     this.rawReceivers.delete(session);
     this.rawOff.delete(session);
+    this.endSwarmView(session);
+    this.swarmChoice.delete(session);
+    this.swarmOff.delete(session);
     this.watches = this.watches.filter(w => w.session !== session);
   }
 
@@ -728,15 +776,19 @@ class ScreenShare {
     return gathered(pc);
   }
 
-  private async offerTo(s: Session, viewer: number): Promise<void> {
+  // seed: a viewer the swarm is fed through; it gets a connection with a data channel for the swarm and the sound, and no video track
+  private async offerTo(s: Session, viewer: number, seed = false): Promise<void> {
     const stream = this.stream;
     if (!stream || this.host !== s) return;
     const config = await this.rtcConfig();
     await this.soundReady;
     if (this.stream !== stream || this.host !== s) return;
-    this.dropPeer(viewer);
-    if (this.peers.size >= MAX_VIEWERS) return;
-    const raw = this.wantsRaw(viewer);
+    this.dropPeer(viewer, true);
+    // Seats (core/seats.ts): a seed has its own; the rest share what is left, which is every seat when the swarm is off
+    const lim = this.seatLimits(s);
+    const direct = this.swarm?.directCount ?? 0;
+    if (seed ? this.peers.size >= Math.max(lim.directMax, 8) : this.peers.size - direct >= lim.legacy) return;
+    const raw = !seed && this.wantsRaw(viewer);
     const pc = new RTCPeerConnection(config);
     this.peers.set(viewer, pc);
     this.setViewers();
@@ -744,16 +796,21 @@ class ScreenShare {
       this.rawSenders.set(viewer, new RawSender(pc.createDataChannel(RAW_LABEL, { ordered: true, maxRetransmits: 0 }), this.cfg.bitrate * 1_000_000));
       this.syncRaw();
     }
+    if (seed) this.linkSeed(viewer, pc.createDataChannel(SWARM_LABEL, { ordered: false, maxRetransmits: 0 }));
     pc.addEventListener('connectionstatechange', () => {
       if (this.peers.get(viewer) !== pc) return;
       if (pc.connectionState === 'connected' && !this.live.has(viewer)) {
         this.live.add(viewer);
         sounds.play('viewerJoined');
-      } else if (pc.connectionState === 'failed' || pc.connectionState === 'closed') this.dropPeer(viewer);
+      } else if (pc.connectionState === 'failed' || pc.connectionState === 'closed') {
+        if (seed && this.swarm?.isSeed(viewer)) this.demoteSeed(viewer); else this.dropPeer(viewer);
+      }
     });
+    // A seed that does not connect in time stays in the swarm as an ordinary member (fed by other viewers)
+    if (seed) setTimeout(() => { if (this.peers.get(viewer) === pc && pc.connectionState !== 'connected' && this.swarm?.isSeed(viewer)) this.demoteSeed(viewer); }, 7000);
     for (const track of stream.getTracks()) {
-      // The picture of a raw viewer is not a track
-      if (raw && track.kind === 'video') continue;
+      // The picture of a raw viewer is not a track; a seed gets picture and sound over the swarm channel
+      if (seed || (raw && track.kind === 'video')) continue;
       const sender = pc.addTrack(track, stream);
       if (track.kind !== 'video') continue;
       const params = sender.getParameters();
@@ -781,7 +838,7 @@ class ScreenShare {
     }
     // A screen share that starts without sound can get it later: its audio line is in the offer from the start (sending nothing),
     // and switching the sound on only puts a track into it, so nobody has to connect again
-    if (!stream.getAudioTracks().length && this.canSound()) pc.addTransceiver('audio', { direction: 'sendonly', streams: [stream] });
+    if (!seed && !stream.getAudioTracks().length && this.canSound()) pc.addTransceiver('audio', { direction: 'sendonly', streams: [stream] });
     await pc.setLocalDescription({ type: 'offer', sdp: tuneVideo(stereo((await pc.createOffer()).sdp ?? ''), ratesFor(this.cfg.bitrate)) });
     await this.gathered(pc);
     if (this.peers.get(viewer) === pc && pc.localDescription) await this.send(s, [viewer], SHARE.offer, await unmaskLocal(pc.localDescription.sdp));
@@ -800,9 +857,16 @@ class ScreenShare {
     const current = () => this.watchPcs.get(sharer) === pc;
     // The picture comes over a data channel (a description with an application section) and is put together here with the sound
     const raw = /^m=application /m.test(sdp);
-    const out = raw ? new MediaStream() : null;
+    // A seed's picture comes from the swarm and its sound from this connection: both go into one stream
+    const out = raw ? (this.swarmOuts.get(sharer) ?? new MediaStream()) : null;
+    if (out) this.swarmOuts.set(sharer, out);
     if (raw) {
       pc.addEventListener('datachannel', e => {
+        if (current() && e.channel.label === SWARM_LABEL) {
+          const view = this.swarmViews.get(sharer);
+          if (view) view.attachSeed(e.channel); else this.seedChannels.set(sharer, e.channel);
+          return;
+        }
         if (!current() || e.channel.label !== RAW_LABEL) return;
         const rx: RawReceiver = new RawReceiver(e.channel, {
           first: () => {
@@ -833,6 +897,7 @@ class ScreenShare {
       if (pc.connectionState === 'connected') { if (!raw) this.setWatchState(sharer, 'live'); }
       else if (pc.connectionState === 'failed') {
         console.warn('[share] connection failed:', describeIce(pc, pc.localDescription?.sdp ?? '', sdp));
+        void explainFailure(pc, pc.localDescription?.sdp ?? '', sdp).then(why => console.warn('[share] why it failed:', why));
         this.setWatchState(sharer, 'failed');
       }
     });
@@ -851,9 +916,14 @@ class ScreenShare {
 
   // What the raw (native H.264) stream adds to the overlay: ours, one per viewer, or the one we watch
   rawRows(own: boolean, session?: number): { viewer: number | null; rows: Row[] }[] {
-    if (own) return [...this.rawSenders].map(([viewer, tx]) => ({ viewer, rows: tx.rows() }));
+    if (own) {
+      const list: { viewer: number | null; rows: Row[] }[] = [...this.rawSenders].map(([viewer, tx]) => ({ viewer, rows: tx.rows() }));
+      if (this.swarm) list.push({ viewer: null, rows: this.swarm.rows() });
+      return list;
+    }
     const rx = session != null ? this.rawReceivers.get(session) : undefined;
-    return rx ? [{ viewer: null, rows: rx.rows() }] : [];
+    const sw = session != null ? this.swarmViews.get(session) : undefined;
+    return [...(rx ? [{ viewer: null as number | null, rows: rx.rows() }] : []), ...(sw ? [{ viewer: null as number | null, rows: sw.rows() }] : [])];
   }
 
   // Raw WebRTC statistics for the overlay: of a stream we watch, or one per viewer of ours
@@ -863,6 +933,197 @@ class ScreenShare {
       return pc ? [{ viewer: null, report: await pc.getStats() }] : [];
     }
     return Promise.all([...this.peers].map(async ([viewer, pc]) => ({ viewer, report: await pc.getStats() })));
+  }
+
+
+  // ─── The swarm ────────────────────────────────────────────────────────────
+  // The sharer encodes once (frame-hub.ts) and gives the frames to a few viewers (seeds); viewers pass them on to each other
+  // (core/swarm.ts). Everything about it is off unless the person turned it on, and every viewer that does not accept, cannot
+  // take part, or asks for a capped picture gets the ordinary direct stream. NOT TESTED in a running app.
+
+  private seatLimits(s: Session) {
+    return limits({
+      kind: s.kind, swarmOn: !!this.swarm, n: Math.max(1, (this.swarm?.count ?? 0) + 1), rate: this.cfg.bitrate * 1_000_000,
+      uplink: this.uplinkBps, configured: store.settings.shareMaxViewers
+    });
+  }
+
+  private decodable(): Promise<Encoding[]> {
+    return this.encodings ??= (async () => {
+      const out: Encoding[] = [];
+      if (await canDecode('av01.0.08M.08')) out.push('av1');
+      if (await canDecode('avc1.64002A')) out.push('h264');
+      return out;
+    })();
+  }
+
+  private async startSwarm(s: Session, stream: MediaStream): Promise<void> {
+    this.stopSwarm();
+    const track = stream.getVideoTracks()[0];
+    // Only a screen on a Mumble server, on a computer (a phone sends its own H.264, a friend call has one viewer)
+    if (!store.settings.shareSwarm || swarmKilled() || s.kind !== 'server' || isAndroid() || !track || this.kind !== 'screen') return;
+    const st = track.getSettings();
+    const h = Math.min(st.height ?? this.cfg.height, this.cfg.height);
+    const w = Math.round(h * (st.width && st.height ? st.width / st.height : 16 / 9));
+    const order: Encoding[] = store.settings.shareAv1 ? ['av1', 'h264'] : ['h264', 'av1'];
+    try {
+      const host = await SwarmHost.start(track, { width: w, height: h, fps: this.cfg.fps, bitrate: this.cfg.bitrate * 1_000_000, screen: true, mode: this.cfg.mode }, order, {
+        uplinkBps: () => this.uplinkBps,
+        legacySeats: () => this.peers.size - (this.swarm?.directCount ?? 0),
+        maxViewers: () => store.settings.shareMaxViewers,
+        sendRoster: (to, text) => { void this.send(s, to, SHARE.swarmRoster, text); },
+        onOverload: () => { console.warn('[share] the encoder cannot keep up, the swarm ends'); this.stopSwarm(); },
+        name: id => s.client?.users.get(id)?.name ?? ''
+      });
+      // The share may have ended while the encoder was being set up
+      if (!host || this.stream !== stream || this.host !== s) { host?.stop(); return; }
+      this.swarm = host;
+      host.setAudio(stream.getAudioTracks()[0] ?? null);
+      this.swarmTimer = setInterval(() => void this.swarmTick(s), 2000);
+    } catch (e) {
+      console.warn('[share] the swarm could not start:', e);
+    }
+  }
+
+  private stopSwarm(): void {
+    if (this.swarmTimer) clearInterval(this.swarmTimer);
+    this.swarmTimer = null;
+    this.swarm?.stop();
+    this.swarm = null;
+    this.uplinkBps = null;
+  }
+
+  // The sharer's uplink is not known directly. The sending side's own estimate on the connections to the seeds is the best
+  // lower bound there is; until there is one, nobody beyond the seeds is admitted.
+  private async swarmTick(s: Session): Promise<void> {
+    const host = this.swarm;
+    if (!host || this.host !== s) return;
+    let best = 0;
+    for (const pc of this.peers.values()) {
+      try {
+        for (const r of (await pc.getStats()).values()) {
+          const rep = r as { type: string; nominated?: boolean; selected?: boolean; availableOutgoingBitrate?: number };
+          if (rep.type === 'candidate-pair' && (rep.nominated || rep.selected) && rep.availableOutgoingBitrate) best = Math.max(best, rep.availableOutgoingBitrate);
+        }
+      } catch { /* closing */ }
+    }
+    this.uplinkBps = best >= 1_000_000 ? best : null;
+    // A seed left: the strongest forwarder takes its place
+    const next = host.needSeed();
+    if (next != null) this.offerTo(s, next, true).catch(() => this.dropPeer(next));
+  }
+
+  // The direct connection to a seed came up: the sharer's node sends and receives on its channel
+  private linkSeed(viewer: number, dc: RTCDataChannel): void {
+    const host = this.swarm;
+    if (!host) return;
+    dc.binaryType = 'arraybuffer';
+    dc.addEventListener('open', () => host.linkSeed(viewer, { id: viewer, send: b => dc.send(b as Uint8Array<ArrayBuffer>), buffered: () => dc.bufferedAmount }));
+    dc.addEventListener('message', e => { if (e.data instanceof ArrayBuffer) void host.node.receive(viewer, new Uint8Array(e.data)); });
+    dc.addEventListener('close', () => host.node.removeLink(viewer));
+  }
+
+  // A viewer asked to watch, and said what it can do. Returns true when the swarm dealt with it (nothing else to send).
+  private swarmWatch(s: Session, viewer: number, text: string | undefined): boolean {
+    const host = this.swarm;
+    const caps = parseCaps(text);
+    if (!host || !caps.swarm || s.kind !== 'server') { host?.remove(viewer); return false; }
+    switch (pathFor(caps, { swarm: true, enc: host.enc }, isCapped(this.caps.get(viewer)))) {
+      case 'hello':
+        // Told privately, and not in the roster until it accepted the notice
+        void this.send(s, [viewer], SHARE.swarmRoster, host.hello());
+        return true;
+      case 'swarm': {
+        const d = host.admit(viewer, 0);
+        if (d === 'seed') this.offerTo(s, viewer, true).catch(() => this.dropPeer(viewer));
+        return true;
+      }
+      default:
+        host.remove(viewer);
+        return false;
+    }
+  }
+
+  // The note a viewer sees before it connects to other viewers
+  private swarmNotice(rateKbps = 0): Promise<boolean> { return swarmNotice(rateKbps); }
+
+  // A roster from the sharer we watch
+  private async swarmRoster(s: Session, sharer: number, r: Roster): Promise<void> {
+    const w = this.watchOf(sharer);
+    if (!w || w.host !== s || w.kind !== 'screen' || swarmKilled() || this.swarmOff.has(sharer)) return;
+    const view = this.swarmViews.get(sharer);
+    if (view) { if (!r.hello) view.onRoster(r); return; }
+    if (r.hello) {
+      if (this.swarmChoice.has(sharer)) return;
+      const ok = await this.swarmNotice(r.rate ?? 0);
+      if (!this.watchOf(sharer)) return;
+      this.swarmChoice.set(sharer, ok ? 'allow' : 'direct');
+      // Said again with the answer: "Watch directly" gets the direct stream, "Allow" gets into the roster
+      if (ok) {
+        // waiting for room is possible: ask again now and then, and allow more time before giving up
+        clearTimeout(this.watchTimers.get(sharer));
+        this.watchTimers.set(sharer, setTimeout(() => this.setWatchState(sharer, 'failed'), 60000));
+        clearInterval(this.swarmRetries.get(sharer));
+        let tries = 0;
+        this.swarmRetries.set(sharer, setInterval(() => {
+          if (this.swarmViews.get(sharer)?.liveNow || !this.watchOf(sharer) || ++tries > 5) { clearInterval(this.swarmRetries.get(sharer)); this.swarmRetries.delete(sharer); return; }
+          if (!this.swarmViews.has(sharer)) void this.askWatch(s, sharer);
+        }, 10_000 + Math.random() * 2000));
+      }
+      void this.askWatch(s, sharer);
+      return;
+    }
+    if (this.swarmChoice.get(sharer) !== 'allow') return;
+    const self = s.client?.session;
+    if (self == null) return;
+    const out = this.swarmOuts.get(sharer) ?? new MediaStream();
+    this.swarmOuts.set(sharer, out);
+    const v = new SwarmViewer({
+      self, sharer,
+      signal: (to, kind, text) => { void this.send(s, [to], kind === 'offer' ? SHARE.swarmOffer : SHARE.swarmAnswer, text); },
+      report: text => { void this.send(s, [sharer], SHARE.swarmReport, text); },
+      rtcConfig: () => rtcConfig({ relay: false }),
+      forwardKbps: rate => {
+        const stream = rate || 4000;
+        // With the checkbox from the notice on, what this device passes on follows the host's bitrate setting
+        if (store.settings.swarmMatchHost !== false) return mayRelay() ? Math.round(1.5 * stream) : 0;
+        return swarmForwardKbps(stream, Math.round(0.5 * stream));
+      },
+      onLive: () => { clearInterval(this.swarmRetries.get(sharer)); this.swarmRetries.delete(sharer); this.setWatchState(sharer, 'live', out); },
+      onFail: why => this.swarmFallback(s, sharer, why),
+      name: id => s.client?.users.get(id)?.name ?? ''
+    }, r, out);
+    this.swarmViews.set(sharer, v);
+    const dc = this.seedChannels.get(sharer);
+    if (dc) { this.seedChannels.delete(sharer); v.attachSeed(dc); }
+    // Without a STUN server, links between viewers on different networks cannot form; the viewer then waits and falls back
+    if (!store.settings.stunServer.trim()) console.info('[share] no STUN server is set: links to other viewers only form on the same network');
+  }
+
+  private endSwarmView(session: number): void {
+    this.swarmViews.get(session)?.close();
+    this.swarmViews.delete(session);
+    this.swarmOuts.delete(session);
+    this.seedChannels.get(session)?.close();
+    this.seedChannels.delete(session);
+    clearInterval(this.swarmRetries.get(session));
+    this.swarmRetries.delete(session);
+  }
+
+  // Anything that goes wrong in the swarm (no decoder, no keyframe in time, a stalled picture, a capped picture) returns the
+  // viewer to the direct stream, as rawFallback does for the raw one
+  private swarmFallback(s: Session, sharer: number, why: string): void {
+    const w = this.watchOf(sharer);
+    if (!w || w.host !== s) return;
+    console.warn('[share] the swarm does not work here, using the direct stream:', why);
+    this.endSwarmView(sharer);
+    this.swarmOff.add(sharer);
+    this.watchPcs.get(sharer)?.close();
+    this.watchPcs.delete(sharer);
+    clearTimeout(this.watchTimers.get(sharer));
+    this.watchTimers.set(sharer, setTimeout(() => this.setWatchState(sharer, 'failed'), 20000));
+    this.setWatchState(sharer, 'connecting');
+    void this.askWatch(s, sharer);
   }
 
   // ─── Called by the session ────────────────────────────────────────────────
@@ -896,6 +1157,8 @@ class ScreenShare {
           let raw = false;
           try { raw = JSON.parse(msg.text ?? '{}')?.raw === 1; } catch { /* a plain request */ }
           if (raw) this.rawCapable.add(sender); else this.rawCapable.delete(sender);
+          // The swarm takes viewers that can and may; the rest get the direct stream, as always
+          if (this.swarmWatch(s, sender, msg.text)) break;
           this.offerTo(s, sender).catch(() => this.dropPeer(sender));
         }
         break;
@@ -918,6 +1181,15 @@ class ScreenShare {
         } catch { /* not a list: ignored */ }
         break;
       }
+      case SHARE.swarmRoster: {
+        const r = decodeRoster(msg.text);
+        if (r) void this.swarmRoster(s, sender, r);
+        break;
+      }
+      case SHARE.swarmReport: if (this.host === s && this.swarm) this.swarm.report(sender, msg.text); break;
+      // Offers and answers between viewers are checked against the roster inside the swarm view
+      case SHARE.swarmOffer: if (msg.text) for (const v of this.swarmViews.values()) void v.onOffer(sender, msg.text); break;
+      case SHARE.swarmAnswer: if (msg.text) for (const v of this.swarmViews.values()) void v.onAnswer(sender, msg.text); break;
       case SHARE.offer: if (msg.text) this.answerTo(s, sender, msg.text); break;
       case SHARE.answer:
         if (this.host === s && msg.text) this.peers.get(sender)?.setRemoteDescription({ type: 'answer', sdp: msg.text }).catch(() => this.dropPeer(sender));
@@ -934,6 +1206,7 @@ class ScreenShare {
     for (const w of this.watches) if (w.host === s) this.unwatch(w.session);
     if (this.host === s) {
       this.dropPeers();
+      this.stopSwarm();
       s.setSharing(self, this.kind);
       this.announce(s);
     }

@@ -3,6 +3,7 @@
 //
 // A frame is [length u32 BE][type u8][payload]; the length covers the type byte and the payload.
 
+import type { GroupRolesView } from './group-roles.ts';
 export const P2P = {
   hello: 1,      // first thing each side sends: { name, hash } (the name the person uses, and their certificate hash)
   request: 2,    // "please add me": { name }
@@ -18,7 +19,9 @@ export const P2P = {
   profileWant: 12, // { slot, hash }: send me this picture, I do not have it
   profileFile: 13, // { slot, hash, size, mime }: the picture follows in profileData frames
   profileData: 14, // [slot u8][bytes]: a piece of the picture, in order
-  signal: 15       // [channel u8][bytes]: setup messages for what is shared in the call (screen, camera, Watch Together)
+  signal: 15,      // [channel u8][bytes]: setup messages for what is shared in the call (screen, camera, Watch Together)
+  gcallInvite: 16, // { callId, name, relayKey, from, token }: join my group call (see core/group-wire.ts), or { callId, cancel } to take it back
+  gcallReply: 17   // { callId, accept, busy }: the answer to a group invite
 } as const;
 export type P2pType = typeof P2P[keyof typeof P2P];
 
@@ -140,7 +143,8 @@ export interface P2pFriend {
   // The Mumble certificate hash of the person, when the friendship started on a server
   hash?: string;
 }
-export interface P2pRequest { key: string; name: string; hash?: string }
+// callKey: the request came from a member of a group (their call key), not through a server
+export interface P2pRequest { key: string; name: string; hash?: string; callKey?: string }
 // A message of the current call: it exists only while the call does
 export interface P2pChatMessage { mine: boolean; text: string; at: number }
 export interface P2pCall {
@@ -151,6 +155,98 @@ export interface P2pCall {
   muted: boolean;
   deafened: boolean;
 }
+// ─── Group calls (see core/group-wire.ts for the wire, electron/group-core.ts for the logic) ──────────────
+export interface P2pGroupMember {
+  // The number the call gave this member; never reused in the call
+  id: number;
+  // The member's call key (not their friend code: a member who is not my friend never learns mine)
+  key: string;
+  // The friend code, when this member's call key matches a friend's hello
+  friend?: string;
+  name: string;
+  muted: boolean;
+  deafened: boolean;
+}
+// What became of someone I invited (admin only). 'joining': they accepted and are connecting.
+export interface P2pGroupInvite { key: string; name: string; state: 'ringing' | 'joining' | 'declined' | 'busy' | 'unanswered' | 'offline' | 'failed' }
+export interface P2pGroupCall {
+  callId: string;
+  name: string;
+  role: 'admin' | 'member';
+  // 'ringing': an invite I have not answered. 'joining': I accepted and am connecting. 'active': I hold a verified roster.
+  state: 'ringing' | 'joining' | 'active';
+  // The call key of whoever relays the call now (the primary relay once the call has an assignment; the admin's until then)
+  relay: string;
+  // The friend who invited me (while I am a member)
+  inviter?: string;
+  // My own number in the call, or -1 until I am in the roster
+  me: number;
+  // The version of the roster I hold (0 before the first)
+  v: number;
+  // I hold the keys of the call: my voice is sent and others' is heard only when this is true
+  keyed: boolean;
+  // The MLS epoch I am in (-1 before I have keys), and the call keys whose credential was not the key of their link (a warning)
+  epoch: number;
+  warnings: string[];
+  members: P2pGroupMember[];
+  invites: P2pGroupInvite[];
+  // Step 4: the relays. relays: the primary first, then the cascade relays (call keys); standby: the relay held in reserve ('' when
+  // none). iRelay: this device carries media for others now. rung: how far down the relay ladder the call is (1 normal; 2 a metered
+  // member serves; 3 the admin serves and the room is capped; 4 nobody can carry it). cap: the most people the room takes now.
+  // capKnown: false while the number rests on the assumed upload (nobody has measured it yet). adminGone: the admin dropped out
+  // and the call goes on without them on the keys it has (nobody can join or be removed).
+  relays: string[];
+  standby: string;
+  iRelay: boolean;
+  rung: 1 | 2 | 3 | 4;
+  cap: number;
+  capKnown: boolean;
+  adminGone: boolean;
+  // The saved group this call belongs to ('' for a call that was made from a list of friends); and the admin's call key (what a member who
+  // joins late dials)
+  groupId?: string;
+  admin: string;
+  // Muted or deafened by someone with the power to (a role of the group): I can not undo it myself
+  forced?: { muted: boolean; deafened: boolean };
+}
+// 'full': the room is at its limit and the join was refused. 'norelay': nobody left can relay the call (shown as "Nobody left can relay this call.")
+export type P2pGroupEndReason = 'left' | 'ended' | 'kicked' | 'lost' | 'declined' | 'unanswered' | 'unreachable' | 'keys' | 'full' | 'norelay';
+
+// ─── Saved groups (see core/group-wire.ts, electron/group-hub.ts) ───────────────
+// A group is kept on this computer like a Mumble server is: a name, a secret that everyone in it holds, and the people. Everything below is
+// "group" to the person; in code a group call (P2pGroupCall) is one call, and a saved group (P2pSavedGroup) is what calls and messages
+// belong to.
+export interface P2pSavedGroupMember {
+  // The member's call key: the same key that names them in a call's roster
+  key: string;
+  name: string;
+  // The friend code, when this member is one of my friends (their picture and my name for them come from there)
+  friend?: string;
+  online: boolean;
+  self: boolean;
+}
+// A call of the group that is on. mine: I am in it (joining or active). size: how many people are in it.
+export interface P2pSavedGroupCall { callId: string; name: string; admin: string; size: number; mine: boolean }
+export interface P2pSavedGroup {
+  id: string;
+  name: string;
+  // The group's roles and what I may do (src/core/group-roles.ts)
+  roles?: GroupRolesView;
+  createdAt: number;
+  members: P2pSavedGroupMember[];
+  call: P2pSavedGroupCall | null;
+  // Messages from others that I have not seen, and when the last one came
+  unread: number;
+  lastAt: number;
+}
+// A message of a group, kept on this computer. author is the author's call key.
+// at is the time it was sent in UTC (ms since 1970-01-01T00:00:00Z); the page turns it into the person's own time zone. img: a picture sent with it
+// (have: its bytes are on this computer yet).
+export interface P2pGroupImage { h: string; mime: string; n: number; have: boolean }
+// edited: when the author last changed the text (UTC ms), absent for a message that was never edited
+// deleted: the message was deleted (by its author, or here) and is to be taken off the page; the rest of it is not to be shown
+export interface P2pGroupMessage { id: string; author: string; name: string; text: string; at: number; mine: boolean; img?: P2pGroupImage; edited?: number; re?: string; deleted?: boolean }
+
 export interface P2pState {
   // Joined the network: calls and requests can arrive
   running: boolean;
@@ -164,16 +260,23 @@ export interface P2pState {
   // Kept while offline too, so a profile card knows whether to offer "Add Friend".
   friendHashes: string[];
   sentHashes: string[];
+  // The call keys of group members I sent a friend request to that is not answered yet (their friend codes are not known to me until they accept)
+  sentCallKeys: string[];
   call: P2pCall | null;
   // What was typed during the current call, by either side; gone when the call ends
   chat: P2pChatMessage[];
   // Why the last call ended, for a line in the window
   lastEnd: { key: string; reason: 'hangup' | 'declined' | 'busy' | 'lost' | 'unanswered' | 'offline' } | null;
+  // The group call I am in or am being invited to; and why the last one ended
+  group: P2pGroupCall | null;
+  groupEnd: { callId: string; name: string; reason: P2pGroupEndReason } | null;
+  // The saved groups of this identity
+  groups: P2pSavedGroup[];
 }
 
 export const emptyP2pState = (): P2pState => ({
   running: false, starting: false, error: '', self: null, acceptRequests: true,
-  friends: [], requests: [], friendHashes: [], sentHashes: [], call: null, chat: [], lastEnd: null
+  friends: [], requests: [], friendHashes: [], sentHashes: [], sentCallKeys: [], call: null, chat: [], lastEnd: null, group: null, groupEnd: null, groups: []
 });
 
 // ─── Friend requests through a Mumble server ─────────────────────────────────
@@ -211,7 +314,8 @@ export type ProfileItem =
 export interface ProfileManifest { text: string; slots: Partial<Record<ProfileSlot, ProfileItem>> }
 
 // What adding a friend bundle (from another device) did: friends added, pictures saved, and each picture that could not be used, with the reason
-export interface BundleResult { added: number; pictures: number; skipped: string[] }
+// removed / removedKeys: friends the other device had removed on purpose (a sync between the person's own devices only)
+export interface BundleResult { added: number; pictures: number; skipped: string[]; removed: number; removedKeys: string[] }
 
 export const MAX_PROFILE_TEXT = 40000;
 // The most a friend's picture can be at all; what is fetched is decided by the limit in Settings (largest 1000 Mbit = 125 MB)

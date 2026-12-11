@@ -18,6 +18,7 @@ import net from 'node:net';
 import os from 'node:os';
 import { cleanName, purgeFriend, clearRemoved, type Dht, type DhtServer, type DhtSocket, type FriendStore, type ProfileStore } from './p2p-core.ts';
 import { cleanHash, cleanManifest, type ProfileSlot, type ProfileItem, type BundleResult } from '../src/core/p2p-wire.ts';
+import { dhtOptions, warmUp } from '../src/core/dht-net.ts';
 
 // ─── The meeting point ────────────────────────────────────────────────────────
 
@@ -62,26 +63,8 @@ const LAN_RETRY_MS = 3_000;
 const DHT_MS = 70_000;
 // One attempt: hyperdht gives up on a hole punch by itself after a while, and a new attempt often works where one did not
 const DHT_TRY_MS = 20_000;
-// Waits until the node has found its way into the network (a short limit: it works without, only less often)
-// A node is ready when it has joined the network AND knows enough other nodes. The second part matters for hole punching: a node works out
-// what its router does (NAT type) by pinging at least four nodes of its table. A new node that connects at once has too few, cannot tell,
-// and hyperdht then gives up the punch at once ("HOLEPUNCH_ABORTED") where the friends' node, which has been up for a while and knows
-// dozens of nodes, punches without trouble. So a new node first looks up a few random keys, which fills its table.
-const WARM_NODES = 12;
-const ready = async (d: Dht): Promise<void> => {
-  const x = d as unknown as { fullyBootstrapped?: () => Promise<void>; nodes?: { length: number }; lookup?: (target: Uint8Array) => AsyncIterable<unknown> };
-  if (x.fullyBootstrapped) await Promise.race([x.fullyBootstrapped.call(d), sleep(10_000)]).catch(() => {});
-  if (!x.lookup || !x.nodes) return;
-  const until = Date.now() + 8_000;
-  for (let round = 0; round < 4 && Date.now() < until && x.nodes.length < WARM_NODES; round++) {
-    const before = x.nodes.length;
-    try {
-      const walk = (async () => { for await (const _ of x.lookup!(randomBytes(32))) { if (x.nodes!.length >= WARM_NODES) break; } })();
-      await Promise.race([walk, sleep(Math.max(500, Math.min(3_000, until - Date.now())))]);
-    } catch { /* a lookup that fails is only a smaller table */ }
-    if (x.nodes.length === before) break;   // the network has no more to tell (a small test network)
-  }
-};
+// Waits until the node has found its way into the network and knows enough other nodes (src/core/dht-net.ts says why)
+const ready = (d: Dht): Promise<void> => warmUp(d);
 const hex = (b: Uint8Array) => Buffer.from(b).toString('hex');
 const unhex = (s: string) => Uint8Array.from(Buffer.from(s, 'hex'));
 const same = (a: string, b: string) => a.length === b.length && timingSafeEqual(Buffer.from(a), Buffer.from(b));
@@ -451,7 +434,7 @@ export function createPairing(opts: PairingOptions) {
   // one pairing and make one connection, so the pause is turned down to 1 ms: the punches still run one at a time. (Friends calls retry
   // every 5 to 60 seconds, which is why they were not hit by this.)
   const newNode = (DHT: PairDht): Dht => {
-    const d = new DHT({ randomPunchInterval: 1, ...opts.dhtOptions?.() });
+    const d = new DHT({ randomPunchInterval: 1, ...dhtOptions(opts.dhtOptions?.()) });
     (d as unknown as { on?: (ev: string, fn: () => void) => void }).on?.('error', () => {});
     return d;
   };

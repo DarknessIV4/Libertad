@@ -6,6 +6,7 @@
   import { identities } from '../lib/identities.svelte.ts';
   import { isAndroid } from '../lib/platform.ts';
   import IdentityScan from './IdentityScan.svelte';
+  import { devices } from '../lib/devices.svelte.ts';
   import { receiveExtra, type ExtraResult, type PairProgress } from '../lib/pair.ts';
   import PairBar from './PairBar.svelte';
   import { p2p } from '../lib/p2p.svelte.ts';
@@ -93,6 +94,8 @@
     extraProgress = null;
     try {
       received = await receiveExtra(code, result.id, s => (extraNote = s), p => (extraProgress = p));
+      // The other device synced its add-ons, so this one takes part in that from now on too
+      if (received.addons) devices.setOption('addons', true);
       // The friend list and their pictures are shown now, not after the next start of the app
       void p2p.refresh();
       step = 'done';
@@ -111,6 +114,7 @@
     if (r.profile) items.push('your profile card');
     if (r.friends !== null) items.push(`${r.friends} new friend${r.friends === 1 ? '' : 's'}`);
     if (r.pictures) items.push(`${r.pictures} friend picture${r.pictures === 1 ? '' : 's'}`);
+    if (r.addons) items.push('your add-ons');
     return items.join(' and ');
   });
 

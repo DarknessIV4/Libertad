@@ -12,7 +12,12 @@ export const SHARE = {
   offer: 6,   // session description from the sharer
   answer: 7,  // session description from the viewer
   quality: 8, // viewer to sharer: the most I want to receive, { fps, height } (0 = no cap)
-  viewers: 9  // sharer to its viewers: who is watching, a JSON list of session ids
+  viewers: 9, // sharer to its viewers: who is watching, a JSON list of session ids
+  // The swarm (src/core/swarm*.ts). Old clients ignore these types.
+  swarmOffer: 10,  // link setup between two viewers: session description for a data-channel-only link
+  swarmAnswer: 11, // the answer to it
+  swarmRoster: 12, // sharer to all swarm viewers in one message: who may link to whom, with roles and layer ceilings
+  swarmReport: 13  // viewer to sharer: uplink estimate, hop delay, link failures, strikes
 } as const;
 export type ShareType = typeof SHARE[keyof typeof SHARE];
 

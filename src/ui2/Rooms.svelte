@@ -10,9 +10,11 @@
   import { voice } from '../lib/audio/voice.svelte.ts';
   import { share } from '../lib/share.svelte.ts';
   import { watchTogether } from '../lib/watch-together.svelte.ts';
-  import { desktop } from '../lib/native.ts';
+  import { desktop, p2pApi } from '../lib/native.ts';
   import { p2p } from '../lib/p2p.svelte.ts';
   import { makeServerIcon } from '../lib/images.ts';
+  import { groups } from '../lib/groups.svelte.ts';
+  import { groupMenu } from '../lib/group-actions.ts';
   import { peopleOn } from '../lib/server-status.svelte.ts';
   import { PERM, type Channel } from '../core/client.ts';
   import { stripMark } from '../core/text-signal.ts';
@@ -126,15 +128,26 @@
       {@const state = stateOf(s.id)}
       {@const unread = unreadOf(s.id)}
       {@const people = peopleOn(s.id)}
-      <button class="srv" class:active={sessions.activeId === s.id} class:live={state === 'connected'} class:connecting={state === 'connecting'}
+      <button class="srv" class:active={!groups.activeId && sessions.activeId === s.id} class:live={state === 'connected'} class:connecting={state === 'connecting'}
         class:voice={sessions.voiceId === s.id && state === 'connected'}
         title="{s.label} ({s.host}){state === 'connected' ? (sessions.voiceId === s.id ? ', voice' : ', connected') : ''}{people ? `, ${people.users}${people.maxUsers ? ` of ${people.maxUsers}` : ''} ${people.users === 1 ? 'person' : 'people'} online` : ''}"
-        onclick={() => sessions.open(s)} oncontextmenu={e => serverMenu(e, s, i)}>
+        onclick={() => { groups.close(); sessions.open(s); }} oncontextmenu={e => serverMenu(e, s, i)}>
         <span class="pic">{#if s.icon}<img src={s.icon} alt="" draggable="false" />{:else}{initials(s.label)}{/if}{#if people}<span class="online" class:empty={!people.users} aria-hidden="true">{people.users > 999 ? '999+' : people.users}</span>{/if}</span>
         <span class="cap">{s.label}</span>
         {#if unread}<span class="count">{unread > 99 ? '99+' : unread}</span>{/if}
       </button>
     {/each}
+    <!-- Saved groups need the friends engine, which the phone has as well as the desktop app -->
+    {#if p2pApi}
+      {#each groups.list as g (g.id)}
+        <button class="srv" class:active={groups.activeId === g.id} class:live={!!g.call} title="{g.name} (group)" onclick={() => { groups.open(g.id); onchat(); }} oncontextmenu={e => groupMenu(e, g)}>
+          <span class="pic">{initials(g.name)}</span>
+          <span class="cap">{g.name}</span>
+          {#if g.unread && groups.activeId !== g.id}<span class="count">{g.unread > 99 ? '99+' : g.unread}</span>{/if}
+        </button>
+      {/each}
+      <button class="srv add" title="New group" onclick={() => (ui.newGroup = true)}><span class="pic"><Icon name="users" /></span><span class="cap">Group</span></button>
+    {/if}
     <input bind:this={iconPicker} type="file" accept="image/*" hidden onchange={pickIcon} />
     <button class="srv add" title="Add a server" onclick={onadd}><span class="pic"><Icon name="plus" /></span><span class="cap">Add</span></button>
     <!-- The public list and its pings need the desktop app -->

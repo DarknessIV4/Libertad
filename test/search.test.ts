@@ -1,15 +1,9 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { ALL_PROVIDERS_CONFIG, TORRENTIO_PROVIDERS, mergeTitles, parseCinemeta, parseKitsu, readStats, streamRequest, streamsToFound } from '../src/core/search.ts';
+import { mergeFound, mergeTitles, parseCinemeta, parseKitsu, readStats, streamRequest, streamsToFound } from '../src/core/search.ts';
 
 const H1 = 'c12fe1c06bba254a9dc9f519b335aa7c1367a88a';
 const H2 = 'd0072a83c810c0e18f157ad067948f3f03fc8307';
-
-test('every Torrentio provider is asked for by name', () => {
-  assert.equal(TORRENTIO_PROVIDERS.length, 28);
-  assert.ok(ALL_PROVIDERS_CONFIG.startsWith('providers=yts,eztv,'));
-  assert.ok(ALL_PROVIDERS_CONFIG.includes(',nyaasi,') && ALL_PROVIDERS_CONFIG.endsWith(',besttorrents'));
-});
 
 test('Cinemeta results: only real IMDb ids, https posters', () => {
   const r = parseCinemeta({ metas: [
@@ -68,4 +62,15 @@ test('streams become a seeded list of torrents, each once', () => {
   assert.equal(found[0].torrent.fileIdx, 4);
   assert.equal(found[0].languages, '🇬🇧 / 🇫🇷');
   assert.ok(found[0].torrent.magnet.startsWith(`magnet:?xt=urn:btih:${H2}`));
+});
+
+test('a provider that does not name the site gets the fallback name; two providers with the same torrent list it once', () => {
+  const stream = (hash: string, seeders: number) => ({ name: 'P\n1080p', title: `Some.Release\n👤 ${seeders} 💾 1 GB`, infoHash: hash });
+  const a = streamsToFound([stream(H1, 3), stream(H2, 9)], 'one.example');
+  assert.ok(a.length === 2 && a.every(x => x.provider === 'one.example'));
+  const b = streamsToFound([stream(H1, 20)], 'two.example');
+  const merged = mergeFound(a, b);
+  assert.equal(merged.length, 2);
+  assert.equal(merged[0].seeders, 20);
+  assert.equal(merged[0].provider, 'two.example');
 });

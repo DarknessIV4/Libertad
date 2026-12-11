@@ -113,7 +113,7 @@ export function registerDeveloper(o: Options): void {
         gpuReverted: String(system.gpuReverted ?? ''),
         gpus: listGpus().map(({ id, label, kind }) => ({ id, label, kind })),
         devices,
-        features: app.getGPUFeatureStatus() as Record<string, string>,
+        features: app.getGPUFeatureStatus() as unknown as Record<string, string>,
         vaapi: await probeVaapi(),
         libvaDriver: process.env.LIBVA_DRIVER_NAME ?? '',
         ozone: app.commandLine.getSwitchValue('ozone-platform')

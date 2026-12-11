@@ -13,6 +13,7 @@
   import { share } from '../lib/share.svelte.ts';
   import { watchTogether } from '../lib/watch-together.svelte.ts';
   import { callMedia } from '../lib/call-media.svelte.ts';
+  import { groupMedia } from '../lib/group-media.svelte.ts';
   import { spotState } from '../lib/spot-state.svelte.ts';
   import { mountVideoPopoutBar, mountPopoutBar, POPOUT_BAR_CSS } from '../lib/popout-bar.ts';
   import { followPointer, dockOnDrop, type Follower } from '../lib/popout-follow.ts';
@@ -24,19 +25,28 @@
   // The pictures of a friend call, in two windows: what the friend shares (a screen or a camera) and the Watch Together in one,
   // what you share yourself in the other. They stack at the page's top right, above the call bar, and shrink to fit the
   // window; either can be dragged out and resized on its own. Each is only there while there is something to show.
-  let { who, top }: { who: string; top?: number } = $props();
+  // group: the call of a saved group, with any number of people: the same windows, one picture for each person who shares, and a
+  // button to watch each of them (nobody's share is opened for you, as on a server). who is then the group's name.
+  let { who, top, group = false }: { who: string; top?: number; group?: boolean } = $props();
 
-  const s = $derived(callMedia.session);
+  const sharer = $derived(group ? groupMedia : callMedia);
+  const s = $derived(sharer.session);
   const FRIEND = callMedia.friend;
+  const nameOf = (session: number) => group ? groupMedia.nameOf(session) : who;
 
   // What the friend sends us, one stream each; our own picture has a window of its own
   const watches = $derived(s ? share.watches.filter(w => w.host === s) : []);
   const mineKind = $derived(s && share.host === s && share.stream ? share.kind : null);
-  const together = $derived(callMedia.watchOn);
-  const invited = $derived(!!s && callMedia.friendHosts && !together);
-  const invite = $derived(s?.watchTogether[FRIEND]);
+  const together = $derived(sharer.watchOn);
+  // Who hosts a Watch Together that I am not in (a session number), and what it is
+  const hostOf = $derived<number | null>(!s || together ? null : group ? groupMedia.hosts[0] ?? null : s.watchTogether[FRIEND] ? FRIEND : null);
+  const invited = $derived(hostOf !== null);
+  const invite = $derived(s && hostOf !== null ? s.watchTogether[hostOf] : undefined);
   // Something of theirs that is not on screen (the note about IP addresses was turned down, or the stream was closed)
-  const offered = $derived(!!s && !!s.sharing[FRIEND] && !watches.length);
+  const offers = $derived<number[]>(!s ? [] : group
+    ? groupMedia.sharers.filter(n => !watches.some(w => w.session === n))
+    : s.sharing[FRIEND] && !watches.length ? [FRIEND] : []);
+  const offered = $derived(offers.length > 0);
   const hasTheirs = $derived(watches.length > 0 || offered);
   const hasTogether = $derived(together || invited);
   const hasMine = $derived(!!mineKind);
@@ -44,7 +54,7 @@
 
   // In a call, what the friend starts to share is shown at once (nothing is sent to them for this: they chose to share with
   // the person they are talking to). A stream we closed ourselves stays closed until they start another.
-  const sharing = $derived(s?.sharing[FRIEND] ?? null);
+  const sharing = $derived(group ? null : s?.sharing[FRIEND] ?? null);
   $effect(() => {
     const call = s, kind = sharing;
     if (!call || !kind) return;
@@ -215,7 +225,7 @@
     if (!pipPictureOf(part, sid)) return;
     void enterPip(() => pipPictureOf(part, sid)).then(r => { const problem = pipProblem(r); if (problem) share.error = problem; });
   }
-  const popFullscreen = (name: string) => (desktop ? { set: (on: boolean) => desktop.setPopoutFullScreen(name, on), get: () => desktop.isPopoutFullScreen(name) } : null);
+  const popFullscreen = (name: string) => { const d = desktop; return d ? { set: (on: boolean) => d.setPopoutFullScreen(name, on), get: () => d.isPopoutFullScreen(name) } : null; };
 
   // at: where the pointer is on the screen, the new window opens under it
   // Returns the windows it opened, each with the place on it that is held (they follow the pointer while the drag goes on)
@@ -566,7 +576,7 @@
   $effect(() => { void mineKind; panels.mine.minimized = false; });
   // The X in each window's bar: stop sharing what you send, stop watching what you get, or leave / end the watch together
   function closePart(part: Part) {
-    if (part === 'mine') { if (mineKind) callMedia.toggle(mineKind); return; }
+    if (part === 'mine') { if (mineKind) sharer.toggle(mineKind); return; }
     if (part === 'together') { if (together) { if (watchTogether.isHostWithParty) watchTogether.end(); else watchTogether.leave(); } return; }
     for (const w of [...watches]) share.unwatch(w.session);
   }
@@ -588,8 +598,9 @@
     style:right={p.pos && !fs ? `${p.pos.r}px` : undefined} style:top={p.pos && !fs ? `${p.pos.t}px` : undefined}
     style:width={sized && !fs ? `${p.size?.w}px` : undefined} style:height={sized && !fs ? `${p.size?.h}px` : undefined}
     bind:this={stageEls[part]} aria-label={part === 'mine' ? `Your ${mineKind}` : part === 'together' ? `Watch together with ${who}` : `Shared in the call with ${who}`}>
+    <!-- svelte-ignore a11y_no_static_element_interactions -->
     <header onpointerdown={e => dragStart(e, part)} ondblclick={e => { if (!(e.target as HTMLElement).closest('button')) resetPos(part); }} title="Drag to move. Double-click to put it back">
-      <strong>{part === 'mine' ? `Your ${mineKind}` : part === 'together' ? 'Watch together' : who}</strong>
+      <strong>{part === 'mine' ? `Your ${mineKind}` : part === 'together' ? 'Watch together' : group ? 'Shared in the call' : who}</strong>
       <span class="spacer"></span>
       {#if part === 'mine' && mineKind === 'camera' && share.cameras > 1}
         <button use:tip class="icon-btn" title="Switch camera" aria-label="Switch camera" disabled={share.switching} onclick={() => share.switchCamera()}><Icon name="switch" size={16} /></button>
@@ -606,10 +617,10 @@
     {#if !p.minimized}
       <div class="pics">
         {#if part === 'together'}
-          {#if invited && invite}
+          {#if invited && invite && hostOf !== null}
             <div class="invite">
-              <p><b>{who}</b> is watching together: {invite.title}</p>
-              <button class="btn primary" onclick={() => callMedia.toggle('watch')}>Join</button>
+              <p><b>{nameOf(hostOf)}</b> is watching together: {invite.title}</p>
+              <button class="btn primary" onclick={() => sharer.toggle('watch')}>Join</button>
             </div>
           {/if}
 
@@ -622,17 +633,20 @@
             </div>
           {/if}
         {:else if part === 'theirs'}
-          {#if offered && s}
-            <div class="invite">
-              <p><b>{who}</b> is sharing their {s.sharing[FRIEND]}</p>
-              <button class="btn primary" onclick={() => { if (s) void share.watch(s, FRIEND); }}>Watch</button>
-            </div>
-          {/if}
+          {#each offers as n (n)}
+            {#if s}
+              <div class="invite">
+                <p><b>{nameOf(n)}</b> is sharing their {s.sharing[n]}</p>
+                <button class="btn primary" onclick={() => { if (s) void share.watch(s, n); }}>Watch</button>
+              </div>
+            {/if}
+          {/each}
 
           {#each watches as w (w.session)}
             <div class="pic" role="region" aria-label={w.kind === 'camera' ? 'Camera' : 'Screen'} use:touchReveal>
               <!-- svelte-ignore a11y_media_has_caption -->
               <video bind:this={videos[w.session]} use:media={w.stream} autoplay playsinline></video>
+              {#if group}<span class="label who">{nameOf(w.session)}{w.kind === 'camera' ? ' (camera)' : ''}</span>{/if}
               {#if w.state !== 'live'}
                 <p class="pending" class:bad={w.state === 'failed'}>{w.state === 'failed'
                   ? 'Could not connect to the stream. Across the internet both of you need a STUN server; networks that block direct connections need a relay. Both are in Settings, Voice.'
@@ -714,6 +728,7 @@
   .rz.nw { top: -4px; left: -4px; cursor: nwse-resize; } .rz.se { bottom: -4px; right: -4px; cursor: nwse-resize; }
   .mirror { transform: scaleX(-1); }
   .label { position: absolute; left: 6px; bottom: 6px; padding: 2px 6px; font-size: 12px; background: rgb(0 0 0 / 0.6); color: #fff; }
+  .label.who { top: 6px; bottom: auto; }
   .pending { position: absolute; inset: 0; margin: 0; display: flex; align-items: center; justify-content: center; padding: 16px; text-align: center; font-size: 13px; color: #ddd; background: rgb(0 0 0 / 0.55); }
   .pending.bad { color: var(--danger); }
   .invite { flex: none; display: flex; align-items: center; justify-content: space-between; gap: 12px; padding: 10px 12px; background: var(--bg-2); }

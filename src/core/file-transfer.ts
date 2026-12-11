@@ -25,7 +25,10 @@ export const FILE = {
   done: 4,   // everything you asked for is sent: { i }
   gone: 5,   // I cannot send file i: { i }
   offer: 6,  // direct connection, from the one who wants pieces: { i, sdp }
-  answer: 7  // direct connection, from the one who has them: { i, sdp }
+  answer: 7, // direct connection, from the one who has them: { i, sdp }
+  // Piece digests (core/piece-sums.ts), over a direct connection only. Old clients ignore these types.
+  hashReq: 8, // send me the digests of the pieces from a on: { i, a }
+  hashes: 9   // here they are: { i, a, d: base64 }; the list hashes to the file's hash, so any source may send it
 } as const;
 export type FileType = typeof FILE[keyof typeof FILE];
 
@@ -287,10 +290,17 @@ export class Sender {
     return out;
   }
 
-  // The next piece, who it goes to, and who has everything they asked for once it is sent
-  next(): { file: string; piece: number; to: number[]; finished: number[] } | null {
-    const turn = this.turns.shift();
-    if (!turn) return null;
+  // How many people are waiting for their turn
+  waitingTurns(): number {
+    return this.turns.length;
+  }
+
+  // The next piece, who it goes to, and who has everything they asked for once it is sent.
+  // skip: turns not to give now (a receiver that already has as many pieces going as it may)
+  next(skip?: (file: string, receiver: number) => boolean): { file: string; piece: number; to: number[]; finished: number[] } | null {
+    const at = skip ? this.turns.findIndex(([f, r]) => !skip(f, r)) : this.turns.length ? 0 : -1;
+    if (at < 0) return null;
+    const turn = this.turns.splice(at, 1)[0];
     const [file, receiver] = turn;
     const byReceiver = this.wants.get(file)!;
     let piece = Infinity;
@@ -440,21 +450,60 @@ export interface RoutedHost {
   sent?(file: string, piece: number, to: number[]): void;
 }
 
-// Sends pieces while anyone wants some, at the speed the person allowed
-export async function pumpRouted(h: RoutedHost): Promise<void> {
-  while (h.alive() && h.sender.busy) {
-    const job = h.sender.next();
-    if (!job) break;
-    const bytes = await h.read(job.file, job.piece).catch(() => null);
-    if (bytes == null) {
-      h.gone([...new Set([...job.to, ...h.sender.dropFile(job.file)])], job.file);
-      continue;
+// Pieces being read and sent at once. Reading the next piece from disk overlaps with sending the last, a slow receiver does
+// not hold up the others, and one connection is kept full. (A receiver that follows the rules of file-p2p.ts keeps up to
+// 16 pieces open on a connection; an older one allowed 4, which is why this is not higher.)
+export const SEND_LANES = 4;
+
+// Sends pieces while anyone wants some, at the speed the person allowed, several at a time.
+// `done` goes to a receiver only once every piece it asked for has been handed over, whichever lane carried it.
+export async function pumpRouted(h: RoutedHost, lanes = SEND_LANES): Promise<void> {
+  const inflight = new Map<string, number>(); // file:receiver -> pieces being sent to it right now
+  const owed = new Map<string, { file: string; r: number }>(); // asked for nothing more, done not sent yet
+  const key = (file: string, r: number) => `${file}:${r}`;
+  const running = new Set<Promise<void>>();
+  let active = 0;
+  const spawn = () => {
+    active++; // counted before the lane runs, so what it starts itself sees it
+    const p: Promise<void> = lane().finally(() => { active--; running.delete(p); });
+    running.add(p);
+  };
+
+  async function lane(): Promise<void> {
+    while (h.alive() && h.sender.busy) {
+      // One receiver does not take every lane while others wait: a slow one would hold them all
+      const cap = h.sender.waitingTurns() > 1 ? Math.max(1, lanes >> 1) : lanes;
+      const job = h.sender.next((f, r) => (inflight.get(key(f, r)) ?? 0) >= cap);
+      if (!job) break;
+      // More left to send than this lane can carry: another one starts
+      if (active < lanes && h.sender.busy) spawn();
+      for (const r of job.to) inflight.set(key(job.file, r), (inflight.get(key(job.file, r)) ?? 0) + 1);
+      let failed: number[] = [];
+      let lost = false;
+      try {
+        const bytes = await h.read(job.file, job.piece).catch(() => null);
+        if (bytes == null) {
+          lost = true;
+          h.gone([...new Set([...job.to, ...h.sender.dropFile(job.file)])], job.file);
+        } else {
+          failed = await h.deliver(job.file, job.piece, bytes, job.to);
+        }
+      } finally {
+        for (const r of job.to) inflight.set(key(job.file, r), (inflight.get(key(job.file, r)) ?? 1) - 1);
+      }
+      if (!h.alive()) return;
+      if (!lost) {
+        if (failed.length) h.gone(failed, job.file);
+        h.sent?.(job.file, job.piece, job.to);
+        for (const r of job.finished) if (!failed.includes(r)) owed.set(key(job.file, r), { file: job.file, r });
+      }
+      // Whoever has everything it asked for and nothing is still on its way gets told
+      const ready = job.to.filter(r => owed.has(key(job.file, r)) && !inflight.get(key(job.file, r)));
+      for (const r of ready) owed.delete(key(job.file, r));
+      if (ready.length) h.done(ready, job.file);
     }
-    const failed = await h.deliver(job.file, job.piece, bytes, job.to);
-    if (!h.alive()) return;
-    if (failed.length) h.gone(failed, job.file);
-    h.sent?.(job.file, job.piece, job.to);
-    const served = job.finished.filter(r => !failed.includes(r));
-    if (served.length) h.done(served, job.file);
   }
+
+  spawn();
+  while (running.size) await Promise.race(running);
 }

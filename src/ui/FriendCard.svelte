@@ -14,7 +14,7 @@
   const prof = $derived(p2p.profileOf(friendKey));
   const name = $derived(friend ? friend.name || `${friend.key.slice(0, 8)}…` : '');
   const comment = $derived(prof?.text ? renderIncoming(prof.text, store.trustedHosts).html : '');
-  const inCall = $derived(!!p2p.call);
+  const inCall = $derived(!!p2p.call || !!p2p.group);
 
   const banner = $derived(prof?.banner ?? null);
   const bannerStyle = $derived(banner?.kind === 'image' ? undefined : `background-color: ${banner?.kind === 'color' ? banner.color : 'transparent'}`);

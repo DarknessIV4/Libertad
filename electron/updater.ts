@@ -1,4 +1,5 @@
-// Updates from the latest GitHub release of DarknessIV4/Libertad.
+// Updates from the latest release of the updates provider chosen in Settings > Add-Ons (the GitHub release page of
+// DarknessIV4/Libertad unless it was changed; see src/core/addons.ts for which links work).
 //  - AppImage: the new AppImage is downloaded next to the running one and replaces it, in the same
 //    place, then Libertad starts again from it.
 //  - Windows: the release's installer (.exe) is downloaded and opened, so the user can reinstall.
@@ -11,7 +12,7 @@ import { spawn } from 'node:child_process';
 import os from 'node:os';
 import path from 'node:path';
 
-const REPO = 'DarknessIV4/Libertad';
+import { resolveUpdateSource } from '../src/core/addons.ts';
 
 export interface UpdateInfo {
   available: boolean;
@@ -31,6 +32,8 @@ interface Asset { name: string; size: number; browser_download_url: string; dige
 const systemFile = () => path.join(app.getPath('userData'), 'system.json');
 const readSystem = (): Record<string, unknown> => { try { return JSON.parse(readFileSync(systemFile(), 'utf8')); } catch { return {}; } };
 const rememberDigest = (hex: string) => fs.writeFile(systemFile(), JSON.stringify({ ...readSystem(), updateDigest: hex }));
+// Kept in system.json so the check at start-up, before the window is there, knows it. '' is the default.
+export const setUpdateSource = (link: string) => fs.writeFile(systemFile(), JSON.stringify({ ...readSystem(), updateSource: link }));
 function hashFile(file: string): Promise<string> {
   return new Promise((resolve, reject) => {
     const h = createHash('sha256');
@@ -68,11 +71,14 @@ export function pickAsset(assets: Asset[], platform: string, appImage: boolean):
 }
 
 export async function checkForUpdate(): Promise<UpdateInfo> {
-  const res = await fetch(`https://api.github.com/repos/${REPO}/releases/latest`, {
-    headers: { 'User-Agent': 'Libertad-updater', Accept: 'application/vnd.github+json' },
+  const source = resolveUpdateSource(readSystem().updateSource);
+  if (!source) throw new Error('the updates provider link in Settings > Add-Ons is not a usable link');
+  const host = new URL(source).hostname;
+  const res = await fetch(source, {
+    headers: { 'User-Agent': 'Libertad-updater', Accept: 'application/vnd.github+json, application/json' },
     signal: AbortSignal.timeout(15000)
   });
-  if (!res.ok) throw new Error(res.status === 404 ? 'no release found on GitHub yet' : `GitHub answered ${res.status}`);
+  if (!res.ok) throw new Error(res.status === 404 ? `no release found at ${host} yet` : `${host} answered ${res.status}`);
   const rel = await res.json() as { tag_name: string; html_url: string; assets: Asset[] };
   const current = app.getVersion();
   const latest = String(rel.tag_name).replace(/^v/i, '');

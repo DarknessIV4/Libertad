@@ -6,15 +6,16 @@ import type { FoundTorrent, TitleResult } from '../core/search.ts';
 import type { YoutubeResult } from '../core/youtube-search.ts';
 import type { EmbeddedBatch, EmbeddedTrack } from '../core/mkv.ts';
 import type { Cue, SubtitleOption } from '../core/subtitles.ts';
-import type { P2pState, FriendProfileData, BundleResult } from '../core/p2p-wire.ts';
+import type { P2pState, FriendProfileData, BundleResult, P2pGroupMessage } from '../core/p2p-wire.ts';
 import type { DevicesState, DeviceView, DeviceInfo } from '../core/devices-wire.ts';
-import { androidPlatform, androidTorrent, androidTransport, androidP2p } from './native-android.ts';
+import { androidPlatform, androidTorrent, androidTransport, androidP2p, androidDeveloper } from './native-android.ts';
 
 // What an IPC call to the desktop app's main process rejects with: "Error invoking remote method 'x': Error: the sentence"
 export const torrentError = (e: unknown): string =>
   String((e as Error)?.message ?? e).replace(/^Error invoking remote method '[^']*': (Error: )?/, '') || 'Something went wrong';
 
 export type YoutubeAccountState = { signedIn: boolean; noHistory: boolean };
+export type OpensubtitlesState = { signedIn: boolean; username: string };
 
 export interface PlatformApi {
   platformInfo(): Promise<{ os: string; osVersion: string }>;
@@ -74,7 +75,8 @@ export interface PlatformApi {
   };
 }
 
-export type FileBegin = { ok: true } | { ok: false; reason: 'canceled' | 'space' | 'toolarge' | 'error'; free?: number };
+// resumed: a download that was stopped earlier is carried on into the same file; these pieces are on disk and checked, with their digests (32 bytes each, same order)
+export type FileBegin = { ok: true; resumed?: { have: number[]; digests: Uint8Array } } | { ok: false; reason: 'canceled' | 'space' | 'toolarge' | 'error'; free?: number };
 export type FileExport = { ok: true; path: string } | { ok: false; reason: 'canceled' | 'space' | 'toolarge' | 'error'; free?: number };
 
 // Friends and calls over HyperDHT, with no Mumble server. The key pair comes from the default identity. The desktop app has it from
@@ -104,6 +106,67 @@ export interface P2pApi {
   hangUp(): Promise<void>;
   // A message in the call in progress (kept only until the call ends); false when it could not be sent
   sendChat(text: string): Promise<boolean>;
+  // Group calls (electron/group-core.ts). Their state is P2pState.group. groupStart: invites these friends, who have to be online
+  // (false when nobody could be invited or a call is on); groupInvite: more friends into the call I started (how many were invited);
+  // groupLeave: a member leaves, and for the admin it ends the call; groupKick: the admin removes a member by their number.
+  groupStart(friendKeys: string[], name?: string): Promise<boolean>;
+  groupInvite(friendKeys: string[]): Promise<number>;
+  groupAccept(): Promise<boolean>;
+  groupDecline(): Promise<void>;
+  groupLeave(): Promise<void>;
+  groupEnd(): Promise<boolean>;
+  groupKick(id: number): Promise<boolean>;
+  // Saved groups (electron/group-hub.ts; P2pState.groups). A group is kept like a Mumble server: its secret is held by everyone in it, and
+  // any of them can start a call in it, join one that is on late, or ring another member who is not their friend.
+  //   sgCreate: makes a group and, when friends are given, starts a call in it that rings them; answers its id ('' when it could not be made)
+  //   sgForget: leaves the group on this computer (the others keep it); sgRename: renames it here
+  //   sgCall: starts a call in the group and rings the members who are online, or joins the call that is on; sgJoin: joins the call that is on
+  //   sgInvite: rings these members (call keys) and friends (friend codes) into the group's call, starting it when none is on; how many were rung
+  //   sgSend / sgMessages / sgRead: the group's messages (kept here; sgRead marks them seen)
+  sgCreate(name: string, friendKeys: string[]): Promise<string>;
+  sgForget(id: string): Promise<void>;
+  // Message history (Settings > Groups): kept on disk up to a number per group (0 = no limit), or, off, for this session only
+  sgHistory(keep: boolean, limit: number): Promise<void>;
+  // Share history with others (Settings > Groups): on or off, and whether messages and pictures are compared, sent and taken
+  sgShare(on: boolean, messages: boolean, images: boolean): Promise<void>;
+  // A picture with a few words (a message of its own); and the bytes of a picture of a message, null when they are not here yet
+  sgSendImage(id: string, bytes: Uint8Array, text: string, re?: string): Promise<boolean>;
+  sgImage(id: string, h: string): Promise<Uint8Array | null>;
+  sgRename(id: string, name: string): Promise<void>;
+  // ring: false starts the call with only me in it and rings nobody (default true)
+  sgCall(id: string, ring?: boolean): Promise<boolean>;
+  sgJoin(id: string): Promise<boolean>;
+  sgInvite(id: string, who: { members?: string[]; friends?: string[] }): Promise<number>;
+  // Add friend, from a member of the group who is not a friend (their call key): my friend code goes to them over the group's link, and theirs is
+  // not learned until they accept. Both online. Answers what to tell the person, '' when it was sent.
+  sgFriendRequest(id: string, callKey: string): Promise<string>;
+  // Roles of a group (src/core/group-roles.ts): sgRoles makes a change to them ({ t: 'owner' | 'role' | 'delRole' | 'assign' | 'kick' | 'ban' | 'unban', ... }, see
+  // GroupHub.rolesAct); sgMod sends a command to a person in the call ('mute' | 'unmute' | 'deafen' | 'undeafen' | 'kickCall'). Both answer what to tell the person, '' when done.
+  sgRoles(id: string, act: Record<string, unknown>): Promise<string>;
+  sgMod(id: string, member: string, op: string): Promise<string>;
+  // re: the id of the message this one answers (a reply)
+  sgSend(id: string, text: string, re?: string): Promise<boolean>;
+  // Edits a message of mine (the new text goes to the others) / deletes one on this computer only (a deletion tag stays so it is not shared back); true when done
+  sgEdit(id: string, msgId: string, text: string): Promise<boolean>;
+  sgDelete(id: string, msgId: string): Promise<boolean>;
+  // Clears the chat of a group on this computer (every message, whoever wrote it; nothing is sent to the others); true when done
+  sgClear(id: string): Promise<boolean>;
+  sgMessages(id: string): Promise<P2pGroupMessage[]>;
+  sgRead(id: string): Promise<void>;
+  // I am writing in this group (true) or stopped (false); the members linked with me are told. onSgTyping: who is writing now (call keys, in the order they started)
+  sgTyping(id: string, on: boolean): Promise<boolean>;
+  onSgTyping(fn: (id: string, keys: string[]) => void): () => void;
+  onSgChat(fn: (id: string, m: P2pGroupMessage) => void): () => void;
+  // What this device is and allows as a relay for the call (relayForOthers, relayMaxUploadKbps, metered, batteryPct, charging); sent when a
+  // call starts and every 10 s while it runs, so the election always has current facts
+  groupDevice(facts: { relayForOthers: boolean; relayMaxUploadKbps: number; metered: boolean; batteryPct: number; charging: boolean }): Promise<void>;
+  // What this device spends on carrying a group call for others now, kbit/s (0 when it relays nothing); the swarm budgets the rest
+  groupLoad(): Promise<number>;
+  // The DHT bootstrap nodes of Settings, Advanced, as typed (host:port, any separator); empty means the public ones. A node that is
+  // running keeps its list: true means it was running and has to be started again for the new list to count
+  setBootstrap(text: string): Promise<boolean>;
+  // The network under the app changed (went offline and back, or switched): the node announces itself again and friends who are away are tried at once
+  networkChanged(): Promise<void>;
   // My profile for friends (text, colors, and pictures as bytes with their type); a friend's profile as kept here;
   // and a ping that one of them changed (the key of the friend)
   setProfile(profile: { text: string; slots: Record<string, unknown> }): Promise<void>;
@@ -113,9 +176,15 @@ export interface P2pApi {
   onProfile(fn: (key: string) => void): () => void;
   setMute(muted: boolean, deafened: boolean): void;
   sendAudio(frame: number, last: boolean, opus: Uint8Array): void;
+  // Group calls: one Opus packet of my voice (level: my input level in dBFS), and one of a member's (by their number in the roster)
+  groupAudio(frame: number, last: boolean, level: number, opus: Uint8Array): void;
+  onGroupAudio(fn: (id: number, frame: number, last: boolean, opus: Uint8Array) => void): () => void;
   // Setup messages for what is shared in the call (core/p2p-wire.ts SIGNAL_CHANNEL); false when no call is active
   sendSignal(channel: number, packet: Uint8Array): Promise<boolean>;
   onSignal(fn: (key: string, channel: number, packet: Uint8Array) => void): () => void;
+  // The same in a group call: to one member, and from one, by their number in the call's roster
+  sendGroupSignal(to: number, channel: number, packet: Uint8Array): Promise<boolean>;
+  onGroupSignal(fn: (id: number, channel: number, packet: Uint8Array) => void): () => void;
   onState(fn: (state: P2pState) => void): () => void;
   onAudio(fn: (key: string, frame: number, last: boolean, opus: Uint8Array) => void): () => void;
 }
@@ -164,7 +233,14 @@ interface NativeApi extends PlatformApi {
   };
   files: {
     // Asks where to save (a Save dialog) and creates the file there; nothing is fetched before this says ok
-    begin(id: string, name: string, size: number, hash: string): Promise<FileBegin>;
+    // pieceBytes turns on the journal: what is safely on disk is kept, and begin() picks it up again after a restart
+    begin(id: string, name: string, size: number, hash: string, pieceBytes?: number): Promise<FileBegin>;
+    // These pieces have been written in full (digests: 32 bytes each, same order): sync the file, then record them
+    checkpoint(id: string, pieces: number[], digests: Uint8Array): Promise<boolean>;
+    // Stops writing but keeps the partial file and its journal, so the download can be picked up again
+    suspend(id: string): Promise<boolean>;
+    // Reads the pieces found on disk after a restart once more; the ones that are no longer as recorded (to be fetched again)
+    verify(id: string): Promise<number[]>;
     write(id: string, offset: number, bytes: Uint8Array): Promise<boolean>;
     // Puts the finished file in place and returns its path
     finish(id: string): Promise<string>;
@@ -195,11 +271,13 @@ interface NativeApi extends PlatformApi {
     subtitles(infoHash: string, fileIdx: number, query?: string): Promise<SubtitleOption[]>;
     subtitleFile(url: string, lang: string): Promise<Cue[]>;
     // The `count` episodes after the one the file is, looked up online in the same release (group and resolution) when possible
-    findEpisodes(filename: string, count: number): Promise<FoundEpisodes>;
+    findEpisodes(filename: string, count: number, providers: string[]): Promise<FoundEpisodes>;
+    // The straight-through number of the episode a file is (52 for "Black Clover S02E01"); null when it cannot be told
+    absoluteEpisode(filename: string): Promise<number | null>;
     // Films, series and anime matching a title typed by the person
     searchTitles(query: string): Promise<TitleResult[]>;
-    // The torrents of every Torrentio provider for a film, or for one episode of a series (season and episode are ignored for a film)
-    searchTorrents(title: Pick<TitleResult, 'source' | 'id' | 'type'>, season: number, episode: number): Promise<FoundTorrent[]>;
+    // The torrents the given torrent providers (Settings > Add-Ons) have for a film, or for one episode of a series (season and episode are ignored for a film)
+    searchTorrents(title: Pick<TitleResult, 'source' | 'id' | 'type'>, season: number, episode: number, providers: string[]): Promise<FoundTorrent[]>;
     // The text subtitle tracks inside the video file (a Matroska file; none for any other kind)
     embeddedTracks(infoHash: string, fileIdx: number): Promise<EmbeddedTrack[]>;
     // Reads the file for the cues of those tracks, starting at `startMs`; they arrive through onEmbeddedCues
@@ -253,8 +331,10 @@ interface NativeApi extends PlatformApi {
     test(kind: 'notification' | 'errorDialog' | 'gpuFailure' | 'gc'): Promise<string>;
     dhtInfo(): Promise<{ running: boolean; bootstrapped: boolean; host: string; port: number; firewalled: boolean; randomized: boolean; online: number; friends: number }>;
   };
-  // Updates from the latest GitHub release: AppImage replaces itself, the Windows installer is opened
+  // Updates from the latest release of the updates provider (Settings > Add-Ons; GitHub by default): AppImage replaces itself, the Windows installer is opened
   update: {
+    // The updates provider link; the main process keeps it for the check at start-up, which runs before the page is there
+    setSource(link: string): Promise<void>;
     check(): Promise<{ available: boolean; current: string; latest: string; kind: 'appimage' | 'windows' | 'manual'; page: string; size: number }>;
     install(): Promise<void>;
     onProgress(fn: (done: number, total: number) => void): () => void;
@@ -277,6 +357,17 @@ interface NativeApi extends PlatformApi {
   setFullScreen(fullscreen: boolean): Promise<void>;
   isFullScreen(): Promise<boolean>;
   // Full screen of one pop-out window (by the name it was opened with); omit `fullscreen` to toggle. Resolves to the state asked for.
+  // The OpenSubtitles.com login (see electron/opensubtitles-account.ts); the answers never hold the password
+  opensubtitles: {
+    account(): Promise<OpensubtitlesState>;
+    // Checked with the API, kept only when it accepts the login
+    save(c: { apiKey: string; username: string; password: string }): Promise<OpensubtitlesState & { error?: string }>;
+    paste(text: string): Promise<OpensubtitlesState & { error?: string }>;
+    openSite(which: 'login' | 'consumers'): Promise<void>;
+    // The in-app window; resolves when it closes, with the API keys it found on the site's page (maybe none)
+    window(): Promise<{ keys: string[] }>;
+    signOut(): Promise<OpensubtitlesState>;
+  };
   // The YouTube account of the embedded player (see electron/youtube-account.ts)
   youtube: {
     // Videos matching a title typed by the person
@@ -400,10 +491,15 @@ export const native: PlatformApi | null = desktop ?? androidPlatform();
 // Friends and calls: the desktop app's or the phone's (null in a browser)
 export const p2pApi: P2pApi | null = desktop?.p2p ?? androidP2p();
 
+// Settings > Developer: what the page needs from either app (the desktop's `developer` API, or the phone's, see developer-android.ts).
+// Opening folders, DevTools, GPU tests and the like are the desktop's own and are reached through `desktop.developer`.
+export type DeveloperApi = Pick<NativeApi['developer'], 'report' | 'live' | 'saveLogs' | 'storage' | 'environment' | 'ffmpeg' | 'activity' | 'crashes' | 'logTail' | 'setVerbose' | 'saveText' | 'test' | 'dhtInfo'>;
+export const developerApi: DeveloperApi | null = desktop?.developer ?? androidDeveloper();
+
 // Torrent Together: what the page needs from either app. The desktop app plays the torrent in the page's own <video> (and has
 // probe, embedded subtitle scans and so on for that); the Android app hands the video to an external player (see
 // src/lib/torrent-external.svelte.ts), so only these calls are shared. Same object as `desktop.torrent` on the desktop.
-export type TorrentApi = Pick<NativeApi['torrent'], 'inspect' | 'openFile' | 'play' | 'stats' | 'stop' | 'subtitles' | 'subtitleFile' | 'findEpisodes' | 'searchTitles' | 'searchTorrents'>;
+export type TorrentApi = Pick<NativeApi['torrent'], 'inspect' | 'openFile' | 'play' | 'stats' | 'stop' | 'subtitles' | 'subtitleFile' | 'findEpisodes' | 'absoluteEpisode' | 'searchTitles' | 'searchTorrents'>;
 // Android only: an online subtitle as a local .srt address, for a player that takes an address
 export type PhoneTorrentApi = TorrentApi & { subtitleUrl(url: string, lang: string): Promise<string> };
 export const torrentApi: (TorrentApi & { subtitleUrl?: PhoneTorrentApi['subtitleUrl'] }) | null = desktop?.torrent ?? androidTorrent();

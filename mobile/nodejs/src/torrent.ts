@@ -3,7 +3,7 @@ import path from 'node:path';
 import { randomBytes } from 'node:crypto';
 import type { AddressInfo } from 'node:net';
 import { createTorrentEngine, type TorrentEngine, type WtConstructor } from '../../../electron/torrent-core.ts';
-import { fetchLimited, fetchSubtitle, findSubtitles } from '../../../electron/subtitles.ts';
+import { absoluteEpisodeOf, fetchLimited, fetchSubtitle, findSubtitles } from '../../../electron/subtitles.ts';
 import { findEpisodes } from '../../../electron/episodes.ts';
 import { searchTitles, searchTorrents } from '../../../electron/search.ts';
 import { normalizeMagnet, MAX_MAGNET, MAX_QUEUE } from '../../../src/core/torrent-meta.ts';
@@ -156,9 +156,14 @@ export function createMobileTorrent(opts: MobileTorrentOptions) {
       return `http://127.0.0.1:${srv.port}/${srv.token}/sub/${id}.srt`;
     },
 
-    'torrent.findEpisodes': (filename: unknown, count: unknown) => {
+    'torrent.findEpisodes': (filename: unknown, count: unknown, providers: unknown) => {
       if (!okStr(filename, 400) || typeof count !== 'number' || !Number.isInteger(count) || count < 1 || count >= MAX_QUEUE) throw new Error('bad request');
-      return findEpisodes(filename, count);
+      return findEpisodes(filename, count, providers);
+    },
+
+    'torrent.absoluteEpisode': (filename: unknown) => {
+      if (!okStr(filename, 400)) throw new Error('bad request');
+      return absoluteEpisodeOf(filename);
     },
 
     'torrent.searchTitles': (query: unknown) => {
@@ -166,18 +171,20 @@ export function createMobileTorrent(opts: MobileTorrentOptions) {
       return searchTitles(query);
     },
 
-    'torrent.searchTorrents': (t: unknown, season: unknown, episode: unknown) => {
+    'torrent.searchTorrents': (t: unknown, season: unknown, episode: unknown, providers: unknown) => {
       const x = t as { source?: unknown; id?: unknown; type?: unknown } | null;
       const source = x?.source, type = x?.type;
       const idOk = typeof x?.id === 'string' && (source === 'imdb' ? /^tt\d{1,10}$/.test(x.id) : source === 'kitsu' && /^\d{1,9}$/.test(x.id));
       const num = (v: unknown) => typeof v === 'number' && Number.isInteger(v) && v >= 0 && v <= 9999;
       if (!idOk || (type !== 'movie' && type !== 'series') || !num(season) || !num(episode)) throw new Error('bad request');
-      return searchTorrents({ source: source as 'imdb' | 'kitsu', id: x!.id as string, type }, season as number, episode as number);
+      return searchTorrents({ source: source as 'imdb' | 'kitsu', id: x!.id as string, type }, season as number, episode as number, providers);
     }
   };
 
   return {
     calls,
+    // What Settings > Developer shows: the torrents held right now and the port
+    debug: () => engine.debug(),
     // A new page took over: what the old one was downloading goes
     newPage() {
       engine.release(owner);

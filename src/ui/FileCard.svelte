@@ -13,7 +13,7 @@
   const t = $derived<Transfer | undefined>(files.transfers[meta.i]);
   const kind = $derived(fileKind(meta));
   const ready = $derived(t?.state === 'ready');
-  const busy = $derived(t?.state === 'finding' || t?.state === 'loading');
+  const busy = $derived(t?.state === 'finding' || t?.state === 'loading' || t?.state === 'paused');
 
   $effect(() => { const m = meta; untrack(() => files.check(m)); });
 
@@ -27,6 +27,7 @@
     if (!t || t.state === 'idle') return formatBytes(meta.s);
     if (t.state === 'finding') return 'Looking for someone who has it';
     if (t.state === 'loading') return `${formatBytes(t.got)} of ${formatBytes(meta.s)}${t.rate ? `, ${formatBytes(Math.round(t.rate))}/s` : ''}`;
+    if (t.state === 'paused') return `Paused at ${formatBytes(t.got)} of ${formatBytes(meta.s)}: nobody is sending it right now`;
     if (t.state === 'failed') return t.error;
     if (t.error) return t.error;
     if (t.saved) return `${formatBytes(meta.s)}, saved ${desktop ? 'to' : 'as'} ${t.saved}`;
@@ -86,6 +87,7 @@
     {:else if ready}
       <button class="btn" title="Moves the file out of the app's storage to the place you pick" onclick={() => files.saveKept(meta)}>Save as...</button>
     {:else if busy}
+      {#if t?.state === 'paused'}<button class="btn" title="Look for someone who has it again" onclick={() => files.resumeDownload(meta.i)}>Resume</button>{/if}
       <button class="icon-btn" title="Stop" aria-label="Stop downloading {meta.n}" onclick={() => files.cancel(meta.i)}><Icon name="x" size={18} /></button>
     {:else}
       <button class="btn" title="Comes through the Mumble server, {eta(meta.s)} from one person" onclick={get}>{t?.state === 'failed' ? 'Try again' : 'Download'}</button>

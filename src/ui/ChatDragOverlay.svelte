@@ -1,10 +1,11 @@
 <script lang="ts">
   import { chatDock } from '../lib/chat-dock.svelte.ts';
   import { session } from '../lib/session.svelte.ts';
+  import { groups } from '../lib/groups.svelte.ts';
 
   // Shown while the chat is being dragged: where it would land, and a small copy of it at the pointer
   const drag = $derived(chatDock.drag);
-  const title = $derived(session.status === 'connected' ? session.viewTitle() : 'Chat');
+  const title = $derived(groups.active?.name ?? (session.status === 'connected' ? session.viewTitle() : 'Chat'));
   // Where the chat would land: over the member list for the right (or over the docked chat when it is
   // already there), over the middle for the middle
   const zone = $derived.by(() => {

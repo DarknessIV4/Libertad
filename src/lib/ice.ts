@@ -2,6 +2,10 @@
 // sharing), so that the STUN and relay servers chosen in Settings apply to all of them alike.
 import { store } from './settings.svelte.ts';
 import { native } from './native.ts';
+import { withoutRelay, parseTurn } from '../core/ice-filter.ts';
+import { stunList, countCandidates, diagnoseFailure, type IceNumbers } from '../core/ice-diagnose.ts';
+
+export { withoutRelay };
 
 // The Android WebView hides the phone's addresses behind random "<uuid>.local" names (mDNS), which the
 // other device usually cannot resolve, so on the same network neither side finds the other and the stream
@@ -62,10 +66,40 @@ export function describeIce(pc: RTCPeerConnection, local: string, remote: string
   return `ICE ${pc.iceConnectionState}, we offered [${types(local)}], they offered [${types(remote)}]`;
 }
 
+// What the connection's own statistics say, for the message when it fails: how many checks went out, how many came back
+export async function iceNumbers(pc: RTCPeerConnection): Promise<IceNumbers | undefined> {
+  try {
+    const n: IceNumbers = { pairs: 0, sent: 0, received: 0 };
+    (await pc.getStats()).forEach((r: Record<string, unknown>) => {
+      if (r.type !== 'candidate-pair') return;
+      n.pairs++;
+      n.sent += Number(r.requestsSent) || 0;
+      n.received += Number(r.responsesReceived) || 0;
+    });
+    return n;
+  } catch { return undefined; }
+}
+
+// The reason in plain words, from what both sides offered and what the checks did
+export async function explainFailure(pc: RTCPeerConnection, local: string, remote: string): Promise<string> {
+  const n = await iceNumbers(pc);
+  return `${diagnoseFailure(countCandidates(local), countCandidates(remote), n)}${n ? ` [${n.pairs} pairs, ${n.sent} checks sent, ${n.received} answered]` : ''}`;
+}
+
+// One line in the console for a connection that did not come up, whatever feature made it (files, watch together, ...):
+// what each side offered and the reason in words
+export async function logIceFailure(tag: string, pc: RTCPeerConnection, what = ''): Promise<void> {
+  const local = pc.localDescription?.sdp ?? '', remote = pc.remoteDescription?.sdp ?? '';
+  try { console.warn(`${tag} no direct connection${what ? ` (${what})` : ''}:`, describeIce(pc, local, remote), '| why:', await explainFailure(pc, local, remote)); } catch { /* nothing more to say */ }
+}
+
 // STUN and the relay of a Libertad relay server, for screen sharing. The relay needs credentials,
 // which the server hands out for a few hours at a time.
 const relays = new Map<string, { servers: RTCIceServer[]; until: number }>();
 export async function relayIce(address: string): Promise<RTCIceServer[]> {
+  // A plain TURN server (coturn) named directly, with its user and password
+  const turn = parseTurn(address);
+  if (turn) return turn as RTCIceServer[];
   let url: URL;
   try { url = new URL(/^https?:\/\//i.test(address) ? address : `https://${address}`); } catch { return []; }
   const root = url.href.replace(/\/*$/, '/');
@@ -89,8 +123,9 @@ export async function relayIce(address: string): Promise<RTCIceServer[]> {
 
 export async function iceServers(): Promise<RTCIceServer[]> {
   const stun = store.settings.stunServer.trim();
-  // Empty contacts nobody, as the setting says
-  const chosen: RTCIceServer[] = stun ? [{ urls: /^stuns?:/.test(stun) ? stun : `stun:${stun}` }] : [];
+  // Empty contacts nobody, as the setting says. With one chosen, backup servers are asked too (unless turned off), so a
+  // network that blocks one STUN server does not leave the connection without a public address.
+  const chosen: RTCIceServer[] = stunList(stun, store.settings.stunBackup !== false).map(urls => ({ urls }));
   // A Libertad relay server adds its STUN and its relay, which takes over by itself when no direct
   // connection comes up (mobile and company networks). It is the one set in Settings.
   const relay = store.settings.relayServer.trim();
@@ -99,9 +134,11 @@ export async function iceServers(): Promise<RTCIceServer[]> {
 
 // For testing the relay: localStorage libertad.iceDebug = "relay" uses only relayed routes,
 // "relay-tcp" only the relay reached over TCP (what a browser without direct UDP is left with)
-export async function rtcConfig(): Promise<RTCConfiguration> {
+export async function rtcConfig(opts: { relay?: boolean } = {}): Promise<RTCConfiguration> {
   await refreshAddresses();
-  const servers = await iceServers();
+  const servers = opts.relay === false ? withoutRelay(await iceServers()) : await iceServers();
+  // A swarm link never asks for relayed routes, even when the relay is being tested for the other connections
+  if (opts.relay === false) return { iceServers: servers };
   let debug = '';
   try { debug = localStorage.getItem('libertad.iceDebug') ?? ''; } catch { /* storage unavailable */ }
   if (!debug.startsWith('relay')) return { iceServers: servers };

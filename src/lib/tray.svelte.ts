@@ -90,7 +90,7 @@ export function startTray(): void {
     if (action === 'toggle-mute' && self) target.setSelfMute(!self.selfMute);
     else if (action === 'toggle-deafen' && self) target.setSelfDeaf(!self.selfDeaf);
     else if (action.startsWith('mode:')) voice.update({ mode: action.slice(5) as TransmitMode });
-    else if (action === 'settings') { ui.settingsTab = 'voice'; ui.settingsOpen = true; }
+    else if (action === 'settings') { ui.settingsTab = 'quick'; ui.settingsOpen = true; }
     else if (action === 'disconnect' && target.server) sessions.close(target.server.id);
   });
 }

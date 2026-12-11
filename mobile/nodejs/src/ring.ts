@@ -9,7 +9,8 @@ import http from 'node:http';
 export interface RingNotifier {
   link(port: number, token: string): void;
   // A friend is calling (name), or the call ended / was answered / declined (null). Repeating the same state does nothing.
-  update(name: string | null): void;
+  // A group invitation: name is the group's, and `from` the friend who invited me.
+  update(name: string | null, group?: { group: true; from: string }): void;
   // This backend went online by itself, with no page (see main.ts): the service changes its notification from "starting"
   online(): void;
 }
@@ -17,6 +18,7 @@ export interface RingNotifier {
 export function createRingNotifier(request: (port: number, token: string, path: string, body: string) => Promise<void> = post): RingNotifier {
   let address: { port: number; token: string } | null = null;
   let current: string | null = null;
+  let currentBody = '';
   let chain: Promise<unknown> = Promise.resolve();
 
   const send = (path: string, body: string) => {
@@ -30,13 +32,15 @@ export function createRingNotifier(request: (port: number, token: string, path: 
       if (!Number.isInteger(port) || port < 1 || port > 65535 || typeof token !== 'string' || !/^[0-9a-f]{16,64}$/.test(token)) throw new Error('Bad ring address');
       address = { port, token };
       // A call that rang before the service was known is announced now
-      if (current !== null) send('/ring', JSON.stringify({ name: current }));
+      if (current !== null) send('/ring', currentBody);
     },
-    update(name) {
-      if (name === current) return;
+    update(name, group) {
+      const body = name === null ? '' : JSON.stringify({ name: name.slice(0, 80), ...(group && { group: true, from: group.from.slice(0, 80) }) });
+      if (name === current && body === currentBody) return;
       current = name;
+      currentBody = body;
       if (name === null) send('/cancel', '');
-      else send('/ring', JSON.stringify({ name: name.slice(0, 80) }));
+      else send('/ring', body);
     },
     online() { send('/online', ''); }
   };

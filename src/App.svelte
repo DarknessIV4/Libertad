@@ -8,7 +8,9 @@
   import SettingsDialog from './ui/SettingsDialog.svelte';
   import CertDialog from './ui/CertDialog.svelte';
   import CertViewer from './ui/CertViewer.svelte';
+  import GroupRoles from './ui/GroupRoles.svelte';
   import PromptDialog from './ui/PromptDialog.svelte';
+  import CallChoice from './ui/CallChoice.svelte';
   import UpdateDialog from './ui/UpdateDialog.svelte';
   import RoomPicker from './ui/RoomPicker.svelte';
   import TitleBar from './ui/TitleBar.svelte';
@@ -36,8 +38,16 @@
   import { customBg, PANELS } from './lib/custom-bg.svelte.ts';
   import { isHex } from './lib/theme.ts';
   import Home from './ui/Home.svelte';
+  import GroupSidebar from './ui/GroupSidebar.svelte';
+  import GroupMain from './ui/GroupMain.svelte';
+  import GroupMembers from './ui/GroupMembers.svelte';
+  import GroupChatPanel from './ui/GroupChatPanel.svelte';
+  import GroupInviteDialog from './ui/GroupInviteDialog.svelte';
+  import NewGroupDialog from './ui/NewGroupDialog.svelte';
+  import { groups } from './lib/groups.svelte.ts';
   import Friends from './ui/Friends.svelte';
   import CallBar from './ui/CallBar.svelte';
+  import GroupCallMedia from './ui/GroupCallMedia.svelte';
   import CallScreen from './ui2/CallScreen.svelte';
   import { isAndroid } from './lib/platform.ts';
   import { startAndroidBackground } from './lib/android-background.ts';
@@ -70,12 +80,15 @@
   let editing = $state<{ server: SavedServer | null } | null>(null);
 
   // Not connected to the server shown: the start screen with the saved servers takes the window
-  const home = $derived(session.status === 'idle');
+  // A saved group open: its own three panels take the window, like a server's
+  const group = $derived(groups.active);
+  const home = $derived(session.status === 'idle' && !group);
 
   // The chat dragged to the right: it takes the member list's place and the user cards take the middle
-  const chatRight = $derived(chatDock.side === 'right' && panelInline && session.status === 'connected');
-  $effect(() => { chatDock.enabled = panelInline && session.status === 'connected' && !home; });
-  const showPanel = $derived(ui.panelOpen && session.status === 'connected');
+  // (also in a group: its chat takes the member list's place)
+  const chatRight = $derived(chatDock.side === 'right' && panelInline && (!!group || session.status === 'connected'));
+  $effect(() => { chatDock.enabled = panelInline && (!!group || session.status === 'connected') && !home; });
+  const showPanel = $derived(ui.panelOpen && (group ? true : session.status === 'connected'));
   // Panels that are on screen, for the backgrounds that sit behind them
   const present = $derived({ left: layout !== 'narrow', middle: true, right: panelInline && (chatRight || showPanel) });
   const colored = (k: 'left' | 'middle' | 'right') => store.settings.theme === 'custom' && isHex(store.settings.panelColors?.[k]);
@@ -161,7 +174,7 @@
   // On phones one drawer at a time
   $effect(() => { if (layout === 'narrow' && ui.panelOpen) navOpen = false; });
   // Opening a chat from anywhere (a profile card, a menu) shows it
-  $effect(() => { void session.view; navOpen = false; });
+  $effect(() => { void session.view; void groups.activeId; navOpen = false; });
 
   function togglePanel() {
     if (!ui.panelOpen) ui.panelOpen = true;
@@ -208,7 +221,16 @@
     <div class="homebg" aria-hidden="true" style:background-color={customBg.homeColor ?? undefined}>{#if customBg.has('home')}<CustomBg slot="home" />{/if}</div>
   {/if}
   {#if !home && customBg.any}<BgLayers {present} watch="{layout}{chatRight}{ui.panelOpen}{chatDock.width}{session.status}" />{/if}
-  {#if home}
+  {#if group}
+    {#if layout !== 'narrow' || navOpen}
+      <div class="nav" class:drawer={layout === 'narrow'}>
+        {@render rail()}
+        <GroupSidebar {group} resizable={layout !== 'narrow'} onnavigate={() => { if (layout === 'narrow') navOpen = false; }} />
+      </div>
+      {#if layout === 'narrow'}<button class="scrim" aria-label="Close" onclick={() => (navOpen = false)}></button>{/if}
+    {/if}
+    <GroupMain {group} showMenu={layout === 'narrow'} onmenu={() => (navOpen = true)} onpanel={() => (ui.panelOpen = !ui.panelOpen)} docked={chatRight} />
+  {:else if home}
     {@render rail()}
     <Home onadd={() => (editing = { server: null })} onedit={s => (editing = { server: s })} onbrowse={() => (ui.publicServers = true)} />
   {:else}
@@ -222,7 +244,18 @@
     {@render chat()}
   {/if}
 
-  {#if chatRight && !home}
+  {#if group}
+    {#if chatRight}
+      <GroupChatPanel {group} />
+    {:else if ui.panelOpen}
+      {#if panelInline}
+        <GroupMembers {group} onclose={() => (ui.panelOpen = false)} />
+      {:else}
+        <button class="scrim" aria-label="Close" onclick={() => (ui.panelOpen = false)}></button>
+        <div class="panel-drawer"><GroupMembers {group} onclose={() => (ui.panelOpen = false)} /></div>
+      {/if}
+    {/if}
+  {:else if chatRight && !home}
     <ChatPanel />
   {:else if showPanel}
     {#if panelInline}
@@ -236,11 +269,13 @@
 {/if}
 {/if}
 
+{#if ui.groupInvite}<GroupInviteDialog id={ui.groupInvite} onclose={() => (ui.groupInvite = null)} />{/if}
+{#if ui.newGroup}<NewGroupDialog onclose={() => (ui.newGroup = false)} />{/if}
 {#if editing}<ConnectDialog server={editing.server} onclose={() => (editing = null)} />{/if}
 {#if ui.addServer}<ConnectDialog server={null} prefill={ui.addServer} onclose={() => (ui.addServer = null)} />{/if}
 {#if ui.publicServers}<PublicServers onclose={() => (ui.publicServers = false)} />{/if}
 {#if ui.serverInfo && session.status === 'connected'}<ServerInfoDialog onclose={() => (ui.serverInfo = false)} />{/if}
-{#if ui.settingsOpen}<SettingsDialog tab={ui.settingsTab} onclose={() => { ui.settingsOpen = false; ui.settingsTab = 'voice'; }} />{/if}
+{#if ui.settingsOpen}<SettingsDialog tab={ui.settingsTab} onclose={() => { ui.settingsOpen = false; ui.settingsTab = 'quick'; }} />{/if}
 {#if ui.quickAudio}<QuickAudio />{/if}
 {#if ui.shareSound && share.stream && share.kind === 'screen'}<ShareSoundMenu />{/if}
 {#if ui.userInfo != null && session.status === 'connected'}
@@ -260,9 +295,12 @@
 <ChatDragOverlay />
 {#if p2p.open}<Friends />{/if}
 <!-- After the windows it can be opened from (Friends, ...), so it is drawn over them -->
+{#if ui.callChoice}<CallChoice id={ui.callChoice} onclose={() => (ui.callChoice = null)} />{/if}
+{#if ui.groupRoles}<GroupRoles id={ui.groupRoles} onclose={() => (ui.groupRoles = null)} />{/if}
 {#if ui.prompt}<PromptDialog {...ui.prompt} onclose={() => { const p = ui.prompt; ui.prompt = null; p?.oncancel?.(); }} />{/if}
 <!-- A friend call: its own screen on a phone, the floating bar on a computer -->
 {#if isAndroid()}<CallScreen />{:else}<CallBar />{/if}
+<GroupCallMedia />
 <ImageViewer />
 <ContextMenu />
 <ColorPicker />

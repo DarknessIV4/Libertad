@@ -1,7 +1,7 @@
 {
-  "name": "Libertad",
+  "name": "libertad",
   "productName": "Libertad",
-  "version": "0.6.0",
+  "version": "0.7.0",
   "description": "A modern Mumble client: Supports screen sharing, watch together, and more.",
   "license": "MIT",
   "type": "module",
@@ -17,6 +17,7 @@
     "dist:mac": "npm run build && electron-builder --mac",
     "test:e2e": "node test/e2e/app.e2e.ts",
     "test:e2e:share": "node test/e2e/share.e2e.ts",
+    "test:e2e:group": "node test/e2e/group.e2e.ts",
     "test:e2e:files": "node test/e2e/files-disk.e2e.ts",
     "test:e2e:hidden": "node test/e2e/hidden.e2e.mjs",
     "proto": "pbjs -t static-module -w es6 --keep-case --no-delimited --no-service --no-comments --force-number proto/Mumble.proto -o src/core/mumble-pb.js && pbjs -t static-module -w es6 --keep-case --no-delimited --no-service --no-comments --force-number proto/MumbleUDP.proto -o src/core/mumble-udp-pb.js",
@@ -136,6 +137,9 @@
     "@capacitor/core": "^8.0.0",
     "@capacitor/filesystem": "^8.0.0",
     "@fontsource-variable/inter": "^5.3.0",
+    "@hpke/chacha20poly1305": "1.8.1",
+    "@noble/ciphers": "2.4.0",
+    "@noble/hashes": "2.4.0",
     "@ricky0123/vad-web": "0.0.30",
     "@sapphi-red/web-noise-suppressor": "0.4.1",
     "@workadventure/noise-suppression": "0.2.0",
@@ -151,6 +155,7 @@
     "onnxruntime-web": "1.31.1",
     "protobufjs": "^8.8.0",
     "qrcode-generator": "^1.4.4",
+    "ts-mls": "2.0.0",
     "webtorrent": "^3.0.21"
   },
   "optionalDependencies": {
@@ -164,10 +169,7 @@
     "ffmpeg-static@5.2.0": true,
     "ffmpeg-static@5.3.0": true
   },
-  "author": {
-    "name": "Kibi Kelburton",
-    "email": "git@f0ck.it"
-  },
+  "author": "Kibi Kelburton <git@f0ck.it>",
   "repository": {
     "type": "git",
     "url": "gitea@git.lat:kibi/Libertad.git"
@@ -178,5 +180,6 @@
     "webtorrent-node18": {
       "uint8-util": "2.2.5"
     }
-  }
+  },
+  "keywords": []
 }

@@ -38,6 +38,7 @@ export const ICON_PATHS: Record<string, string> = {
   gif: 'M3 5h18v14H3zM10 10H7v4h3v-2H8.5M13 10v4M16 14v-4h3M16 12h2.5',
   send: 'M22 2L11 13M22 2l-7 20-4-9-9-4z',
   message: 'M21 15H7l-4 4V3h18z',
+  copy: 'M9 9h12v12H9zM5 15H3V3h12v2',
   trash: 'M3 6h18M8 6V3h8v3M19 6l-1 15H6L5 6',
   server: 'M2 3h20v8H2zM2 13h20v8H2zM6 7h.01M6 17h.01',
   shield: 'M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z',

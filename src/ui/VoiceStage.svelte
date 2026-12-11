@@ -9,7 +9,9 @@
   import Icon from './Icon.svelte';
   import MediaFill from './MediaFill.svelte';
   import Avatar from './Avatar.svelte';
-  import { session } from '../lib/session.svelte.ts';
+  import { session as shown_session, type Session } from '../lib/session.svelte.ts';
+  import type { StageView } from '../lib/stage-view.ts';
+  import type { Snippet } from 'svelte';
   import { store } from '../lib/settings.svelte.ts';
   import { menu } from '../lib/menu.svelte.ts';
   import { ui } from '../lib/ui.svelte.ts';
@@ -40,7 +42,15 @@
   // is shown large above the tiles, which become a strip. One bar on top serves every running
   // session: who is watching, pop out, full screen, leave (door) and, for the host, end (x).
   // fill: take all the room the parent gives, without a height of its own (the voice screen)
-  let { fill = false }: { fill?: boolean } = $props();
+  // group: the call of a saved group instead of the voice channel of the server on screen: the same stage, over the call's stand-in
+  // session (see lib/group-media.svelte.ts), with the people known the way the group knows them. actions: more buttons for the bar.
+  let { fill = false, group = null, actions }: { fill?: boolean; group?: StageView | null; actions?: Snippet } = $props();
+
+  // The session this stage is about: the call's, or the server on screen
+  const session = $derived<Session>(group?.session ?? shown_session);
+  const owner = $derived<Session>(group?.session ?? sessions.active);
+  const nameOf = (u: { hash: string; name: string; session?: number }) => group && 'session' in u ? group.name(u as never) : store.displayName(u);
+  const avatarOf = (n: number): string | null => group ? group.avatar(n) : session.avatar(n);
 
 // Track popup window reference for YouTube
 let youtubePopupWindow = $state<Window | null>(null);
@@ -49,7 +59,7 @@ let popoutBarStop: (() => void) | null = null;
 const self = $derived(session.self);
   const channel = $derived(self ? session.channel(self.channelId) : undefined);
   const inChannel = $derived(self ? session.usersIn(self.channelId) : []);
-  const here = (s: { server?: { id: string } | null } | null | undefined) => !!s && s.server?.id === session.server?.id;
+  const here = (s: { server?: { id: string } | null } | null | undefined) => !!s && (group ? s === session : s.server?.id === session.server?.id);
 
   const watches = $derived(share.watches.filter(w => here(w.host)));
   const watchOf = (s: number) => watches.find(w => w.session === s);
@@ -108,7 +118,7 @@ const self = $derived(session.self);
   $effect(() => {
     for (const u of inChannel) {
       void u.comment; void u.commentHash; void u.name;
-      untrack(() => session.ensureProfile(u));
+      if (!group) untrack(() => session.ensureProfile(u));
     }
   });
   // The picture we have of someone: our own stream, or one we are watching
@@ -173,7 +183,7 @@ const self = $derived(session.self);
     const hostId = id === WT ? watchTogether.party?.hostSession : id;
     if (hostId == null || !self || hostId === self.session) return '';
     const u = session.user(hostId);
-    return u && u.channelId !== self.channelId ? `${store.displayName(u)} in ${session.channel(u.channelId)?.name || 'Root'}` : '';
+    return u && u.channelId !== self.channelId ? `${nameOf(u)} in ${session.channel(u.channelId)?.name || 'Root'}` : '';
   }
   // What we host (a screen, a camera, a watch together) knows who watches: the people in our room, and
   // those who watch from other rooms (counted apart, and listed with a picture and a name on hover)
@@ -246,12 +256,14 @@ const self = $derived(session.self);
   let movingCards = $state(false);
   let sizingCards = $state(false);
   const MIN_CARDS = 70;
+  const CHAT_ROOM = 260;
   const saveCards = () => {
     try { localStorage.setItem('libertad.cardsPos', cardsPos); localStorage.setItem('libertad.cardsHeight', String(cardsHeight)); } catch { /* storage unavailable */ }
   };
   // The cards' height as it is shown. cardsHeight is the size the user chose (and what is saved); when the picture is dragged
   // down into the cards' room they shrink (down to MIN_CARDS) instead of being pushed out of the window, and grow back to
   // cardsHeight when the picture is dragged up again. Only after that does dragging up pull the cards up with it.
+  // svelte-ignore state_referenced_locally
   let cardsShown = $state(cardsHeight);
   // The room the picture and the cards share together: from where the first of them starts, down to the edge: the bottom of the
   // stage when it fills its column (the voice screen and the docked chat, where the stage is always as tall as the column),
@@ -260,7 +272,8 @@ const self = $derived(session.self);
     if (!stageEl) return 0;
     const tops = [meetingEl, cardsEl].filter((e): e is HTMLElement => !!e).map(e => e.getBoundingClientRect().top);
     if (!tops.length) return 0;
-    const edge = fill ? stageEl.getBoundingClientRect().bottom : window.innerHeight - 5;
+    // Not all the way down: the messages and the box to write in keep their own room under it (CHAT_ROOM)
+    const edge = fill ? stageEl.getBoundingClientRect().bottom : window.innerHeight - 5 - CHAT_ROOM;
     return edge - Math.min(...tops);
   }
   // How tall the picture may be: the cards can give way down to their smallest size
@@ -403,7 +416,7 @@ const self = $derived(session.self);
     try { localStorage.setItem('libertad.stageCollapsed', folded ? '1' : '0'); } catch { /* storage unavailable */ }
   }
 
-  const talking = (s: number) => !!voice.talking[s] || (s === self?.session && voice.transmitting);
+  const talking = (s: number) => group ? group.talking(s) : !!voice.talking[s] || (s === self?.session && voice.transmitting);
 
   // Mobile browsers do not always honour autoplay for a stream attached later, so play is asked for too
   function media(node: HTMLMediaElement, stream: MediaStream | null) {
@@ -432,12 +445,12 @@ const self = $derived(session.self);
       if (session.sharing[session_] === 'camera') focus = focus === session_ ? null : session_;
       else hidden[session_] = !hidden[session_];
     } else if (session.sharing[session_] && session_ !== self?.session) {
-      share.watch(sessions.active, session_);
+      share.watch(owner, session_);
     }
     // A card with only a watch together session: a click enters it, another leaves it (the host who left goes back into their own)
     else if (session_ !== self?.session && session.watchTogether[session_]) openWatch(session_, true);
     else if (session_ === self?.session && watchTogether.isHost && (watchTogether.isWatching || watchTogether.hasActiveParty)) openWatch(session_, true);
-    else openProfile(session_, at ?? { x: window.innerWidth / 2, y: window.innerHeight / 3 });
+    else if (!group) openProfile(session_, at ?? { x: window.innerWidth / 2, y: window.innerHeight / 3 });
   }
 
   // The share indicator of a tile: its screen is shown or closed, its camera enlarged or put back, or the stream is asked for
@@ -470,7 +483,7 @@ const self = $derived(session.self);
     if (streamOf(id) || (watchOf(id) && session.sharing[id] !== 'camera')) {
       if (session.sharing[id] === 'camera') focus = focus === id ? null : id;
       else hidden[id] = !hidden[id];
-    } else if (id !== self?.session) share.watch(sessions.active, id);
+    } else if (id !== self?.session) share.watch(owner, id);
   }
   // The indicator next to your name in the channel list or the members list opens your own screen or camera here
   $effect(() => {
@@ -713,11 +726,11 @@ const self = $derived(session.self);
       if (watchTogether.mode !== 2) return null;
       const host = watchTogether.party?.hostSession;
       const cap = !watchTogether.isHost && host != null
-        ? { get: () => watchFileStreamState.qualityOf(host), set: (c: ViewerCap) => watchFileStream.setQuality(sessions.active, host, c) } : null;
+        ? { get: () => watchFileStreamState.qualityOf(host), set: (c: ViewerCap) => watchFileStream.setQuality(owner, host, c) } : null;
       return { cap, speed: true };
     }
     if (!self || id === self.session || kindOf(id) !== 'screen') return null;
-    return { cap: { get: () => share.qualityOf(id), set: (c: ViewerCap) => share.setQuality(sessions.active, id, c) }, speed: false };
+    return { cap: { get: () => share.qualityOf(id), set: (c: ViewerCap) => share.setQuality(owner, id, c) }, speed: false };
   }
 
   // A picture that is a plain <video> (a screen, a camera, the stream of a watch together session
@@ -908,7 +921,7 @@ const self = $derived(session.self);
 
 <svelte:window onpopstate={fsBack} />
 
-{#if voice.error && session.status === 'connected'}<div class="bar bad" role="alert"><span>Voice is not working: {voice.error}</span></div>{/if}
+{#if !group && voice.error && session.status === 'connected'}<div class="bar bad" role="alert"><span>Voice is not working: {voice.error}</span></div>{/if}
 {#if share.error}<div class="bar bad" role="alert"><span>{share.error}</span><button class="btn" onclick={() => (share.error = '')}>Dismiss</button></div>{/if}
 
 {#snippet viewerList(ids: number[], status = false)}
@@ -917,8 +930,8 @@ const self = $derived(session.self);
       {@const u = session.user(v)}
       {#if u}
         <span class="vrow" role="listitem">
-          <Avatar name={u.name} size={22} src={session.avatar(v)} />
-          <span class="vname">{store.displayName(u)}{#if u.channelId !== self?.channelId}<em>{session.channel(u.channelId)?.name || 'Root'}</em>{/if}</span>
+          <Avatar name={nameOf(u)} size={22} src={avatarOf(v)} />
+          <span class="vname">{nameOf(u)}{#if u.channelId !== self?.channelId}<em>{session.channel(u.channelId)?.name || 'Root'}</em>{/if}</span>
           {#if status}
             {@const st = watchTogether.peerReady[v]}
             {#if st}<span class="vstat" class:ready={st.ready}>{st.ready ? 'Ready' : 'Loading'}{#if st.pct !== undefined} · {st.pct}%{/if}</span>{/if}
@@ -939,12 +952,14 @@ const self = $derived(session.self);
   <span class="ctl" role="group" aria-label={isWT ? 'Watch together' : kind === 'camera' ? 'Camera' : 'Screen share'}>
     {#if hostedBySelf(id)}
       {@const v = viewersOf(id)}
+      <!-- svelte-ignore a11y_no_noninteractive_tabindex -->
       <span class="viewers" role="status" tabindex="0" aria-label="{v.inside.length} watching in your room">
         <span class="status"><Icon name={kind} size={14} />{v.inside.length}</span>
         {#if v.inside.length}{@render viewerList(v.inside, isWT && watchTogether.mode === 3)}{/if}
       </span>
       {#if v.outside.length}
         <span class="vsep" aria-hidden="true"></span>
+        <!-- svelte-ignore a11y_no_noninteractive_tabindex -->
         <span class="viewers" role="status" tabindex="0" aria-label="{v.outside.length} watching from other rooms">
           <span class="status"><Icon name="globe" size={14} />{v.outside.length}</span>
           {@render viewerList(v.outside, isWT && watchTogether.mode === 3)}
@@ -952,6 +967,7 @@ const self = $derived(session.self);
       {/if}
     {:else}
     {@const all = othersOf(id)}
+    <!-- svelte-ignore a11y_no_noninteractive_tabindex -->
     <span class="viewers" role="status" tabindex="0" aria-label="{all.length || n} watching{away ? `, from ${away}` : ''}">
       <span class="status"><Icon name={kind} size={14} />{all.length || n}{#if away} · {away}{/if}</span>
       {#if all.length}{@render viewerList(all, isWT && watchTogether.mode === 3)}{/if}
@@ -1002,7 +1018,7 @@ const self = $derived(session.self);
               ? 'Could not connect to the stream. Across the internet both of you need a STUN server; networks that block direct connections need a relay. Both are in Settings, Voice.'
               : 'Connecting to the stream...'}</p>
           {/if}
-          {#if statsFor === id}<ShareStats own={isMine} session={id} onclose={() => (statsFor = null)} />{/if}
+          {#if statsFor === id}<ShareStats own={isMine} session={id} from={group?.session ?? null} onclose={() => (statsFor = null)} />{/if}
         {/if}
         <!-- The stream's volume, bottom right, in the app and in full screen, only while the mouse is over it (watch together has its own bar) -->
         {#if !isWT && !isMine && hasSound(id)}
@@ -1040,9 +1056,9 @@ const self = $derived(session.self);
           <button class="tile" class:split class:dragging={movingCards} class:talking={talking(u.session)} class:self={isSelf} class:focused={inStack(u.session)}
             onpointerdown={cardDrag}
             onclick={e => { if (dragged || Date.now() - badgeAt < 600) { e.preventDefault(); return; } tileClick(u.session, e.currentTarget); }}
-            oncontextmenu={e => menu.show(e, userMenu(u))}
-            title={stream ? (inStack(u.session) ? 'Hide the stream' : 'Show the stream') : sharing && !isSelf ? `Sharing their ${sharing}. Click to watch` : effectiveWatchTogether && !isSelf ? `Watching together: ${effectiveWatchTogether.title}. Click to ${inStack(WT) && watchTogether.party?.hostSession === u.session ? 'leave' : 'join'}` : isSelf && hostWatchTogether ? `Hosting watch together: ${hostWatchTogether.title}. Click to ${inStack(WT) ? 'leave' : 'enter'}` : store.displayName(u)}
-            aria-label={stream ? `${inStack(u.session) ? 'Hide' : 'Show'} the ${sharing || 'stream'} of ${store.displayName(u)}` : sharing && !isSelf ? `Watch the ${sharing} of ${store.displayName(u)}` : effectiveWatchTogether && !isSelf ? `Join watch together: ${effectiveWatchTogether.title}` : isSelf && hostWatchTogether ? `Hosting watch together: ${hostWatchTogether.title}` : store.displayName(u)}>
+            oncontextmenu={e => { if (group) group.menu(e, u); else menu.show(e, userMenu(u)); }}
+            title={stream ? (inStack(u.session) ? 'Hide the stream' : 'Show the stream') : sharing && !isSelf ? `Sharing their ${sharing}. Click to watch` : effectiveWatchTogether && !isSelf ? `Watching together: ${effectiveWatchTogether.title}. Click to ${inStack(WT) && watchTogether.party?.hostSession === u.session ? 'leave' : 'join'}` : isSelf && hostWatchTogether ? `Hosting watch together: ${hostWatchTogether.title}. Click to ${inStack(WT) ? 'leave' : 'enter'}` : nameOf(u)}
+            aria-label={stream ? `${inStack(u.session) ? 'Hide' : 'Show'} the ${sharing || 'stream'} of ${nameOf(u)}` : sharing && !isSelf ? `Watch the ${sharing} of ${nameOf(u)}` : effectiveWatchTogether && !isSelf ? `Join watch together: ${effectiveWatchTogether.title}` : isSelf && hostWatchTogether ? `Hosting watch together: ${hostWatchTogether.title}` : nameOf(u)}>
             {#if cam}
               <!-- svelte-ignore a11y_media_has_caption -->
               <video class:mirror={isSelf && share.mirror} use:media={cam} autoplay playsinline muted></video>
@@ -1051,8 +1067,8 @@ const self = $derived(session.self);
               {@const scrOpen = inStack(u.session)}
               {@const wtOpen = inStack(WT) && (isSelf || watchTogether.party?.hostSession === u.session)}
               <span class="half left" class:off={!scrOpen} role="button" tabindex="0"
-                title={isSelf ? (scrOpen ? `Close your screen` : `Open your screen`) : scrOpen ? `Hide the screen of ${store.displayName(u)}` : `Watch the screen of ${store.displayName(u)}`}
-                aria-label={isSelf ? `Your screen` : `Screen of ${store.displayName(u)}`}
+                title={isSelf ? (scrOpen ? `Close your screen` : `Open your screen`) : scrOpen ? `Hide the screen of ${nameOf(u)}` : `Watch the screen of ${nameOf(u)}`}
+                aria-label={isSelf ? `Your screen` : `Screen of ${nameOf(u)}`}
                 onclick={e => { e.stopPropagation(); if (dragged) return; openShare(u.session, true); }}
                 onkeydown={e => { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); e.stopPropagation(); openShare(u.session, true); } }}>
                 {#if scrFrame}<img src={scrFrame} alt="" draggable="false" />{/if}
@@ -1060,24 +1076,24 @@ const self = $derived(session.self);
               </span>
               <span class="half right" class:off={!wtOpen} role="button" tabindex="0"
                 title={isSelf ? (wtOpen ? `Close your watch together` : `Open your watch together`) : wtOpen ? `Hide watch together: ${effectiveWatchTogether.title}` : `Join watch together: ${effectiveWatchTogether.title}`}
-                aria-label={isSelf ? `Your watch together` : `Watch together of ${store.displayName(u)}`}
+                aria-label={isSelf ? `Your watch together` : `Watch together of ${nameOf(u)}`}
                 onclick={e => { e.stopPropagation(); if (dragged) return; openWatch(u.session, true); }}
                 onkeydown={e => { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); e.stopPropagation(); openWatch(u.session, true); } }}>
                 {#if isSelf && wtThumb}<img src={wtThumb} alt="" draggable="false" />{/if}
                 <span class="half-ico"><Icon name="watch" size={16} /><em>{effectiveWatchTogether.title}</em></span>
               </span>
               <span class="split-line" aria-hidden="true"></span>
-              <Avatar name={u.name} size={avatar} speaking={talking(u.session)} src={session.avatar(u.session)} />
+              <Avatar name={nameOf(u)} size={avatar} speaking={talking(u.session)} src={avatarOf(u.session)} />
             {:else}
               <!-- Hosting: a frame of the share or the watch together session instead of the avatar -->
               {@const frame = sharing === 'screen' || (isSelf && !!mine && share.kind === 'screen') || effectiveWatchTogether ? session.frame(u.session) : null}
               {#if frame && !meeting}<img class="frame-bg" src={frame} alt="" draggable="false" />
-              {:else}{@const bv = session.cardBackground(u.session)}
+              {:else}{@const bv = group ? group.background(u.session) : session.cardBackground(u.session)}
                 {#if bv?.kind === 'color'}<span class="card-bg" style="background-color:{bv.color}" aria-hidden="true"></span>
-                {:else if bv?.kind === 'image'}<MediaFill class="card-bg" view={bv} paused={bgPause.paused(u)} crop={bv.mime.startsWith('video/') ? null : stills.crop(bv)} />{/if}{/if}
-              <Avatar name={u.name} size={avatar} speaking={talking(u.session)} src={session.avatar(u.session)} />
+                {:else if bv?.kind === 'image'}<MediaFill class="card-bg" view={bv} paused={bgPause.paused(group && isSelf ? group.backgroundKey : u)} crop={bv.mime.startsWith('video/') ? null : stills.crop(bv)} />{/if}{/if}
+              <Avatar name={nameOf(u)} size={avatar} speaking={talking(u.session)} src={avatarOf(u.session)} />
             {/if}
-            <span class="who">{store.displayName(u)}</span>
+            <span class="who">{nameOf(u)}</span>
             {#if w && w.state !== 'live'}
               <span class="note">{w.state === 'connecting' ? 'Connecting...' : 'Could not connect'}</span>
             {/if}
@@ -1085,7 +1101,7 @@ const self = $derived(session.self);
               <!-- Each indicator opens its own session (a button cannot sit inside the tile's button) -->
               <span class="badges">
                 {#if sharing}
-                  <span class="badge live click" role="button" tabindex="0" title={isSelf ? `Your ${sharing}` : `Sharing their ${sharing}. Click to watch`} aria-label={isSelf ? `Your ${sharing}` : `Watch the ${sharing} of ${store.displayName(u)}`}
+                  <span class="badge live click" role="button" tabindex="0" title={isSelf ? `Your ${sharing}` : `Sharing their ${sharing}. Click to watch`} aria-label={isSelf ? `Your ${sharing}` : `Watch the ${sharing} of ${nameOf(u)}`}
                     onpointerdown={e => e.stopPropagation()}
                     onclick={e => { e.stopPropagation(); if (dragged) return; openShare(u.session); }}
                     onkeydown={e => { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); e.stopPropagation(); openShare(u.session); } }}><Icon name={sharing} size={13} /></span>
@@ -1113,16 +1129,16 @@ const self = $derived(session.self);
 {/snippet}
 
 {#if visible && self}
-  <section class="stage" bind:this={stageEl} class:meeting class:collapsed class:fill class:fs={isFullscreen} aria-label="Voice channel"
+  <section class="stage" bind:this={stageEl} class:meeting class:collapsed class:fill class:fs={isFullscreen} aria-label={group ? 'Call' : 'Voice channel'}
     style:height={collapsed || fill || meeting ? undefined : `${tilesHeight}px`}>
     <header class="top">
     <button class="title" onclick={toggle} aria-expanded={!collapsed}>
         <svg class="caret" class:collapsed width="10" height="10" viewBox="0 0 10 10" aria-hidden="true"><path d="M2 3l3 4 3-4" fill="none" stroke="currentColor" stroke-width="1.6" /></svg>
-        <span class="name">{channel?.name || 'Root'}</span>
+        <span class="name">{group?.title ?? (channel?.name || 'Root')}</span>
         <span class="count">{people.length}</span>
         {#if collapsed}
           <span class="mini" aria-hidden="true">
-            {#each people.slice(0, 8) as u (u.session)}<Avatar name={u.name} size={18} speaking={talking(u.session)} src={session.avatar(u.session)} />{/each}
+            {#each people.slice(0, 8) as u (u.session)}<Avatar name={nameOf(u)} size={18} speaking={talking(u.session)} src={avatarOf(u.session)} />{/each}
           </span>
         {/if}
       </button>
@@ -1130,6 +1146,7 @@ const self = $derived(session.self);
       {#if !isFullscreen}
       {#each barIds as id, i (id)}{#if i > 0}<span class="gsep" aria-hidden="true"></span>{/if}{@render controls(id)}{/each}
       {/if}
+      {@render actions?.()}
     </header>
     {#if !collapsed && !fill && !(meeting && popped)}
       {#if !meeting}
@@ -1171,7 +1188,7 @@ const self = $derived(session.self);
 
 <style>
   .stage.fill { flex: 1; border-bottom: 0; }
-  .stage { position: relative; flex: none; display: flex; flex-direction: column; min-height: 0; border-bottom: 5px solid transparent; background: transparent; --rh-shift: 2.5px; z-index: 1; }
+  .stage { position: relative; flex: 0 1 auto; display: flex; flex-direction: column; min-height: 0; border-bottom: 5px solid transparent; background: transparent; --rh-shift: 2.5px; z-index: 1; }
   /* The divider under the tiles: 5px, 40% dark and 10px blur like the others; the resize handle is centered on it */
   /* Full screen: the stage is its own stacking context, so lift the whole stage above the side panels, their resize handles and dividers (otherwise they draw over the picture), and drop the stage's own divider */
   .stage.fs { z-index: 9999; }
@@ -1188,7 +1205,7 @@ const self = $derived(session.self);
   .mini { display: flex; gap: 3px; min-width: 0; overflow: hidden; margin-left: 4px; }
 
   /* Tile view: equal 16:9 tiles, centered, sized by the script to fill the stage */
-  .cards { position: relative; flex: none; display: flex; flex-direction: column; min-height: 0; order: 1; }
+  .cards { position: relative; flex: 0 1 auto; display: flex; flex-direction: column; min-height: 70px; order: 1; }
   /* The bar stays on top of the picture (same order, and first in the markup); the cards go before it when they are above */
   .cards.above { order: -1; }
   .cards .tiles { flex: 1; }
@@ -1273,14 +1290,12 @@ const self = $derived(session.self);
   .pending.bad { color: #ffb3ad; }
   .spot video { flex: 1; min-width: 0; min-height: 0; width: 100%; height: 100%; object-fit: contain; background: #000; display: block; }
   /* One row of a fixed height; tiles share the width and scroll sideways when there are many */
-  .tiles.strip { flex: none; height: 92px; padding: 6px 8px; overflow-x: auto; overflow-y: hidden; }
-  .tiles.strip .tile { flex: 1 0 120px; max-width: 220px; }
 
   /* Meeting view: spot + its resize handle as a unit, tiles below */
   /* In a small window the picture never gets less room than its own content needs (header row,
      video): the view grows past the dragged height instead of spilling over the tiles below,
      and the resize handle stays on its bottom edge */
-  .meeting-view { flex: 0 0 auto; display: flex; flex-direction: column; position: relative; min-height: min-content; }
+  .meeting-view { flex: 0 1 auto; display: flex; flex-direction: column; position: relative; min-height: min-content; }
   .meeting-view .spot { min-height: min-content; }
   /* The picture's own size must not count towards that floor (a video's natural height would
      stop the view from being made smaller): it needs 200 px, and gets the rest by flex */

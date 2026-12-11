@@ -74,6 +74,7 @@ class CallMedia {
     const client = new CallClient();
     client.setPeer(name, key);
     const s = new Session();
+    s.kind = 'call';
     s.client = client;
     s.status = 'connected';
     this.client = client;

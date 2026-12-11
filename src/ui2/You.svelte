@@ -17,14 +17,19 @@
   const stateOf = (id: string) => sessions.byServer(id)?.status ?? 'idle';
   type Tab = typeof ui.settingsTab;
   const SETTINGS: { tab: Tab; name: string; note: string }[] = [
-    { tab: 'voice', name: 'Voice', note: 'Microphone, speakers, how you transmit' },
+    { tab: 'voice', name: 'Voice', note: 'Microphone and speakers' },
+    { tab: 'voice-input', name: 'Input Engine', note: 'Transmit, processing, quality' },
     { tab: 'sounds', name: 'Sounds', note: 'Notification sounds' },
-    { tab: 'appearance', name: 'Appearance', note: 'Colors and interface' },
-    { tab: 'accessibility', name: 'Accessibility', note: '' },
-    { tab: 'files', name: 'Chat and files', note: 'Files, previews, embeds' },
+    { tab: 'themes', name: 'Themes', note: 'Colors and backgrounds' },
+    { tab: 'interface', name: 'Interface', note: 'Layout, transparency, roundness' },
+    { tab: 'shortcuts', name: 'Shortcuts', note: 'Hints and keyboard shortcuts' },
+    { tab: 'networking', name: 'Networking', note: 'Screen sharing, relays, files, embeds' },
+    { tab: 'groups', name: 'Groups', note: 'Message history' },
+    { tab: 'addons', name: 'Add-Ons', note: 'Torrent providers, updates provider' },
     ...(desktop || isAndroid() ? [{ tab: 'system' as Tab, name: 'System', note: 'Battery, notifications, background' }] : []),
-    ...(native?.devices ? [{ tab: 'devices' as Tab, name: 'Devices', note: 'Your linked devices, sync' }] : []),
-    { tab: 'identities', name: 'Identities', note: 'Your certificates' }
+    ...((desktop || isAndroid()) && store.settings.developerMenu ? [{ tab: 'developer' as Tab, name: 'Developer', note: 'Logs, device and network details' }] : []),
+    { tab: 'identities', name: 'Identities', note: 'Your certificates and linked devices' },
+    ...(desktop ? [{ tab: 'accounts' as Tab, name: 'Accounts', note: 'YouTube, OpenSubtitles' }] : [])
   ];
   const openSettings = (tab: Tab) => { ui.settingsTab = tab; ui.settingsOpen = true; };
   function profile(edit: boolean) {

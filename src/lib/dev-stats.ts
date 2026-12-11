@@ -1,6 +1,8 @@
 // Page-side numbers for Settings > Developer. Two things must run from the start (they count what happens before the tab is opened):
 // a note of every RTCPeerConnection, and a count of event listeners. Everything else only runs while the tab is open.
 
+import { parseCandidate, judge, normalizeStun, type NatKind, type Probe, type Failure } from '../core/ice-diagnose.ts';
+
 // ─── From the start ───
 const pcs = new Set<WeakRef<RTCPeerConnection>>();
 const Native = globalThis.RTCPeerConnection;
@@ -133,26 +135,143 @@ export async function rtcSnapshot(): Promise<RtcRow[]> {
 }
 
 // ─── STUN: the public address and what kind of NAT is in the way ───
-// One connection asks two STUN servers from the same local port. The same public address and port from both means the router keeps one
-// mapping per local port ("cone": direct connections work); a different port per server means a new mapping per destination ("symmetric": a relay is needed).
-export interface StunResult { ip: string; nat: string; seen: string[] }
-export async function stunTest(first: string, ms = 4000): Promise<StunResult> {
-  const urls = [first.startsWith('stun') ? first : `stun:${first}`, 'stun:stun.cloudflare.com:3478'];
-  const pc = new Native({ iceServers: urls.map(u => ({ urls: u })) });
+// One connection asks every server from the same local sockets and notes which server answered with which public address (the event names
+// the server). The same address and port from all of them means the router keeps one mapping per socket ("cone": direct connections
+// work); a different port per server means a new mapping per destination ("symmetric": a relay is needed). Servers that did not answer, and
+// a relay (TURN) that is set, are reported by name with the error the browser gave, and everything is written to `log`.
+export interface StunServerRow { server: string; status: 'answered' | 'same' | 'failed'; mapped: string; ms: number; note: string }
+export interface StunResult {
+  ip: string;            // the public address, '' when none was found
+  nat: string;           // what the router does, in words
+  kind: NatKind;
+  advice: string;        // what to do about it
+  seen: string[];        // every public address:port reported
+  servers: StunServerRow[];
+  relay: string;         // '' when no relay is set, else whether it works
+  ipv6: boolean;
+  log: string[];         // timestamped lines, also written to the console
+}
+
+const errorWords = (code: number, text: string): string =>
+  code === 401 ? 'wrong user or password (the relay refused the login)'
+  : code === 403 ? 'the relay forbids this request'
+  : code === 438 ? 'the relay credentials have expired'
+  : code === 701 ? 'the server did not answer (UDP blocked, wrong address or port, or the server is down)'
+  : code === 300 ? 'the server redirected the request'
+  : `${text || 'error'} (code ${code})`;
+
+// One STUN server asked on its own. In the combined run a server that reports the same public address as another is not shown (the browser lists one
+// candidate for both), and when others stay silent the test ends before it is known whether it answered. On its own it is certain.
+async function askAlone(url: string, ms: number): Promise<{ mapped: string; ms: number } | { code: number; text: string }> {
+  const t0 = performance.now();
+  const pc = new Native({ iceServers: [{ urls: url }] });
   pc.createDataChannel('x');
-  const seen = new Set<string>();
-  pc.onicecandidate = e => {
-    const m = e.candidate && /(\d+\.\d+\.\d+\.\d+) (\d+) typ srflx/.exec(e.candidate.candidate);
-    if (m) seen.add(`${m[1]}:${m[2]}`);
-  };
-  await pc.setLocalDescription(await pc.createOffer());
-  await new Promise<void>(res => { const t = setTimeout(res, ms); pc.onicegatheringstatechange = () => { if (pc.iceGatheringState === 'complete') { clearTimeout(t); res(); } }; });
+  try {
+    return await new Promise(resolve => {
+      const t = setTimeout(() => resolve({ code: 0, text: '' }), ms);
+      let err = { code: 0, text: '' };
+      pc.addEventListener('icecandidate', e => {
+        const c = e.candidate && parseCandidate(e.candidate.candidate);
+        if (c?.type === 'srflx') { clearTimeout(t); resolve({ mapped: `${c.ip}:${c.port}`, ms: Math.round(performance.now() - t0) }); }
+      });
+      pc.addEventListener('icecandidateerror', ev => { const e = ev as RTCPeerConnectionIceErrorEvent; if (e.url) err = { code: e.errorCode, text: e.errorText ?? '' }; });
+      pc.addEventListener('icegatheringstatechange', () => { if (pc.iceGatheringState === 'complete') { clearTimeout(t); resolve(err); } });
+      pc.setLocalDescription().catch(() => { clearTimeout(t); resolve(err); });
+    });
+  } finally { pc.close(); }
+}
+
+export async function stunTest(servers: RTCIceServer[], ms = 6000): Promise<StunResult> {
+  const t0 = performance.now();
+  const log: string[] = [];
+  const say = (line: string) => { const l = `[+${((performance.now() - t0) / 1000).toFixed(2)}s] ${line}`; log.push(l); console.info('[stun-test]', l); };
+  const clean = (u: string) => u.replace(/\?.*$/, "");
+  const stunUrls: string[] = [], turnUrls: string[] = [];
+  const list: RTCIceServer[] = servers.map(s => ({ ...s, urls: [s.urls].flat().map(u => (/^(stuns?|turns?):/i.test(u) ? u : normalizeStun(u))) }));
+  for (const s of list) for (const u of s.urls as string[]) { if (/^turns?:/i.test(u)) turnUrls.push(u); else stunUrls.push(clean(u)); }
+  const uniqueStun = [...new Set(stunUrls)];
+  say(`Asking ${uniqueStun.length} STUN server${uniqueStun.length === 1 ? '' : 's'}${turnUrls.length ? ` and ${turnUrls.length} relay address${turnUrls.length === 1 ? '' : 'es'}` : ''}: ${[...uniqueStun, ...turnUrls.map(clean)].join(', ')}`);
+
+  const probes: Probe[] = [];
+  const errors: { server: string; code: number; text: string; address: string }[] = [];
+  const relays: string[] = [];
+  const hosts: string[] = [];
+  let ipv6 = false, hidden = false;
+  const pc = new Native({ iceServers: list });
+  pc.createDataChannel('x');
+  pc.addEventListener('icecandidate', e => {
+    const c = e.candidate && parseCandidate(e.candidate.candidate);
+    if (!c) return;
+    const url = clean((e as RTCPeerConnectionIceEvent & { url?: string }).url ?? (e.candidate as RTCIceCandidate & { url?: string }).url ?? '');
+    const at = Math.round(performance.now() - t0);
+    if (c.ip.endsWith('.local')) hidden = true;
+    else if (c.ip.includes(':')) ipv6 = true;
+    if (c.type === 'host') { hosts.push(`${c.ip}:${c.port}`); say(`local address ${c.ip}:${c.port} (${c.proto})`); }
+    else if (c.type === 'srflx') {
+      const base = `${c.raddr ?? '?'}:${c.rport ?? 0}`;
+      probes.push({ server: url || 'a server', base, mapped: `${c.ip}:${c.port}`, ms: at });
+      say(`public address ${c.ip}:${c.port} from ${url || 'a server'} (local socket ${base}, ${at} ms)`);
+    } else if (c.type === 'relay') { relays.push(`${c.ip}:${c.port}`); say(`relay address ${c.ip}:${c.port} from ${url || 'the relay'} (${at} ms)`); }
+  });
+  pc.addEventListener('icecandidateerror', ev => {
+    const e = ev as RTCPeerConnectionIceErrorEvent;
+    const server = clean(e.url ?? '');
+    const bits = `${e.errorCode} ${e.errorText ?? ''}`.trim();
+    // An error with no server named is about one local address (a VPN or virtual adapter that cannot reach out); it says nothing about a server
+    if (!server) { say(`local address ${e.address ?? '?'} could not reach the network (${bits})`); return; }
+    errors.push({ server, code: e.errorCode, text: e.errorText ?? '', address: e.address ?? '' });
+    say(`${server}: ${errorWords(e.errorCode, e.errorText ?? '')}${e.address ? ` [from local ${e.address}]` : ''}`);
+  });
+  const done = new Promise<boolean>(res => {
+    const t = setTimeout(() => res(false), ms);
+    pc.addEventListener('icegatheringstatechange', () => { if (pc.iceGatheringState === 'complete') { clearTimeout(t); res(true); } });
+  });
+  try {
+    await pc.setLocalDescription(await pc.createOffer());
+  } catch (e) {
+    pc.close();
+    say(`The test could not start: ${e instanceof Error ? e.message : String(e)}`);
+    return { ip: '', nat: 'The test could not start', kind: 'unknown', advice: 'See the log.', seen: [], servers: [], relay: '', ipv6, log };
+  }
+  const finished = await done;
   pc.close();
-  const list = [...seen];
-  if (!list.length) return { ip: '', nat: 'No answer from the STUN servers (blocked, or offline)', seen: list };
-  const ips = new Set(list.map(s => s.slice(0, s.lastIndexOf(':'))));
-  const nat = ips.size > 1 ? 'Several public addresses (VPN or load-balanced): direct connections may be unreliable'
-    : list.length > 1 ? 'Symmetric NAT: the port changes per destination, so a relay is likely needed'
-    : 'Cone NAT: direct connections should work';
-  return { ip: [...ips][0], nat, seen: list };
+  say(finished ? 'Gathering finished' : `Stopped after ${ms / 1000} s (slow or silent servers are counted as not answering)`);
+
+  const rows: StunServerRow[] = [];
+  let silent = 0;
+  const failed: Failure[] = [];
+  // Every server that the combined run did not show an answer for is asked on its own, all at once, so each one is really tested
+  const missing = uniqueStun.filter(s => !probes.some(x => x.server === s));
+  if (missing.length) say(`Asking ${missing.length} server${missing.length === 1 ? '' : 's'} on ${missing.length === 1 ? 'its' : 'their'} own, to be sure: ${missing.join(', ')}`);
+  const alone = new Map(await Promise.all(missing.map(async s => [s, await askAlone(s, 4000)] as const)));
+  for (const server of uniqueStun) {
+    const p = probes.find(x => x.server === server);
+    const errs = errors.filter(x => x.server === server);
+    const a = alone.get(server);
+    if (p) rows.push({ server, status: 'answered', mapped: p.mapped, ms: p.ms, note: '' });
+    else if (a && 'mapped' in a) {
+      silent++;
+      say(`${server}: answered on its own with ${a.mapped} (${a.ms} ms)`);
+      rows.push({ server, status: 'answered', mapped: a.mapped, ms: a.ms, note: 'answered when asked on its own (in the combined run another server had reported the same address first)' });
+    } else {
+      const e = errs[0] ?? (a && 'code' in a && a.code ? a : undefined);
+      failed.push({ server, code: e?.code ?? 0, text: e?.text ?? '' });
+      rows.push({ server, status: 'failed', mapped: '', ms: 0, note: e ? errorWords(e.code, e.text) : 'no answer, also when asked on its own (UDP to it is blocked, or the server is down)' });
+    }
+  }
+  const verdict = judge(probes, failed, silent, uniqueStun.length);
+  say(`Result: ${verdict.text}`);
+  let relay = '';
+  if (turnUrls.length) {
+    if (relays.length) relay = `Relay works (it allocated ${relays[0]}).`;
+    else {
+      const e = errors.find(x => turnUrls.some(u => clean(u) === x.server));
+      relay = `Relay did not give an address: ${e ? errorWords(e.code, e.text) : 'no answer before the test ended'}.`;
+    }
+    say(relay);
+  }
+  if (!hosts.length && !hidden) say('No local address was found: the browser may be hiding them or has no network.');
+  const seen = [...new Set(probes.map(p => p.mapped))];
+  const ips = [...new Set(seen.map(a => a.slice(0, a.lastIndexOf(':'))))];
+  return { ip: ips[0] ?? '', nat: verdict.text, kind: verdict.kind, advice: verdict.advice, seen, servers: rows, relay, ipv6, log };
 }

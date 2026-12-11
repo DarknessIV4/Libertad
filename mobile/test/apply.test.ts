@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import { mkdtemp, mkdir, readFile, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
+// @ts-expect-error apply.mjs is plain JavaScript with no declaration file
 import { apply } from '../android/apply.mjs';
 
 // A project the way `npx cap add android` leaves it (the parts apply.mjs touches)
@@ -64,12 +65,13 @@ public class MainActivity extends BridgeActivity {
   const p = await project(old);
   const changes = await apply(p.root);
   const activity = await readFile(p.activity, 'utf8');
-  assert.equal((activity.match(/registerPlugin\(/g) ?? []).length, 6);
+  // The two it had plus the other five that apply.mjs registers (PLUGINS there)
+  assert.equal((activity.match(/registerPlugin\(/g) ?? []).length, 7);
   const gradle = await readFile(path.join(p.root, 'android', 'app', 'build.gradle'), 'utf8');
   assert.match(gradle, /org\.videolan\.android:libvlc-all:/);
   assert.equal((gradle.match(/libvlc-all/g) ?? []).length, 1);
   assert.match(activity, /public void onUserLeaveHint\(\)/);
-  assert.ok(changes.some(c => c.includes('picture-in-picture')));
+  assert.ok(changes.some((c: string) => c.includes('picture-in-picture')));
   assert.deepEqual(await apply(p.root), []);
 });
 

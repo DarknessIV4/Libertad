@@ -1,10 +1,10 @@
 import { getJson } from './subtitles.ts';
 import type { AddonStream } from '../src/core/episodes.ts';
-import { ALL_PROVIDERS_CONFIG, mergeTitles, parseCinemeta, parseKitsu, streamRequest, streamsToFound, type FoundTorrent, type TitleResult } from '../src/core/search.ts';
+import { mergeFound, mergeTitles, parseCinemeta, parseKitsu, streamRequest, streamsToFound, type FoundTorrent, type TitleResult } from '../src/core/search.ts';
+import { cleanProviderList, providerName } from '../src/core/addons.ts';
 
 const CINEMETA = 'https://v3-cinemeta.strem.io';
 const KITSU = 'https://kitsu.io/api/edge';
-const TORRENTIO = 'https://torrentio.strem.fun';
 
 // Films, series and anime matching what was typed. A service that does not answer only leaves its part out.
 export async function searchTitles(query: string): Promise<TitleResult[]> {
@@ -21,12 +21,20 @@ export async function searchTitles(query: string): Promise<TitleResult[]> {
   return mergeTitles(mixed, parseKitsu(anime));
 }
 
-// The torrents of every Torrentio provider for a film or an episode
-export async function searchTorrents(title: Pick<TitleResult, 'source' | 'id' | 'type'>, season: number, episode: number): Promise<FoundTorrent[]> {
+export const NO_PROVIDERS = 'No torrent providers added yet. Add one in Settings > Add-Ons.';
+
+// The torrents every torrent provider the person added has for a film or an episode, listed together. A provider that does not
+// answer only leaves its part out; the search fails when none answers.
+export async function searchTorrents(title: Pick<TitleResult, 'source' | 'id' | 'type'>, season: number, episode: number, providers: unknown): Promise<FoundTorrent[]> {
+  const list = cleanProviderList(providers);
+  if (!list.length) throw new Error(NO_PROVIDERS);
   const req = streamRequest(title, season, episode);
   const id = encodeURIComponent(req.id).replace(/%3A/gi, ':');
-  const r = await getJson<{ streams?: AddonStream[] }>(`${TORRENTIO}/${ALL_PROVIDERS_CONFIG}/stream/${req.type}/${id}.json`, undefined, undefined, 25000);
-  console.log('[search] asked', req.type, req.id, '->', r ? `${r.streams?.length ?? 0} streams` : 'no answer');
-  if (r === null) throw new Error('Torrentio did not answer. Try again in a moment.');
-  return streamsToFound(Array.isArray(r.streams) ? r.streams : []);
+  const answers = await Promise.all(list.map(async base => {
+    const r = await getJson<{ streams?: AddonStream[] }>(`${base}/stream/${req.type}/${id}.json`, undefined, undefined, 25000);
+    console.log('[search] asked', providerName(base), req.type, req.id, '->', r ? `${r.streams?.length ?? 0} streams` : 'no answer');
+    return r === null ? null : streamsToFound(Array.isArray(r.streams) ? r.streams : [], providerName(base));
+  }));
+  if (answers.every(a => a === null)) throw new Error(list.length === 1 ? 'The torrent provider did not answer. Try again in a moment.' : 'None of the torrent providers answered. Try again in a moment.');
+  return mergeFound(...answers.filter((a): a is FoundTorrent[] => a !== null));
 }

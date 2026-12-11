@@ -2,19 +2,24 @@
 // of the browser (which follows the "Use hardware acceleration" setting: with it off there is no such encoder to find).
 // The codec that has one goes first in the offer or answer; the viewer takes the first it can decode, so nothing breaks
 // when it cannot.
+import { codecOrder } from '../core/codec-ladder.ts';
+
 type EncodingInfo = { supported: boolean; powerEfficient: boolean };
 type Caps = { encodingInfo(c: unknown): Promise<EncodingInfo> };
 
 const picks = new Map<string, Promise<string | null>>();
 
-export function hardwareCodec(height: number, fps: number, bitrateMbit: number): Promise<string | null> {
-  const key = `${height}:${fps}:${bitrateMbit}`;
+// AV1 goes first only when the person turned it on and the graphics card can encode it (powerEfficient, checked below).
+// Software AV1 is never picked here: it can overload the processor (the step-down in src/core/codec-ladder.ts covers
+// what a software encoder would need).
+export function hardwareCodec(height: number, fps: number, bitrateMbit: number, av1 = false): Promise<string | null> {
+  const key = `${height}:${fps}:${bitrateMbit}:${av1 ? 1 : 0}`;
   let p = picks.get(key);
   if (!p) {
     p = (async () => {
       const caps = (navigator as unknown as { mediaCapabilities?: Caps }).mediaCapabilities;
       if (!caps) return null;
-      for (const mime of ['video/H264', 'video/VP9', 'video/VP8']) {
+      for (const mime of codecOrder(av1)) {
         try {
           const info = await caps.encodingInfo({ type: 'webrtc', video: { contentType: mime, width: Math.round(height * 16 / 9), height, bitrate: bitrateMbit * 1_000_000, framerate: fps } });
           if (info.supported && info.powerEfficient) return mime;
@@ -28,9 +33,9 @@ export function hardwareCodec(height: number, fps: number, bitrateMbit: number):
 }
 
 // Puts the hardware codec first for every video sender of the connection (call before createOffer / createAnswer)
-export async function preferHardwareVideo(pc: RTCPeerConnection, track: MediaStreamTrack | null | undefined, bitrateMbit = 8): Promise<string | null> {
+export async function preferHardwareVideo(pc: RTCPeerConnection, track: MediaStreamTrack | null | undefined, bitrateMbit = 8, av1 = false): Promise<string | null> {
   const st = track?.getSettings?.() ?? {};
-  const hw = await hardwareCodec(Math.round(st.height ?? 1080), Math.round(st.frameRate ?? 30), bitrateMbit);
+  const hw = await hardwareCodec(Math.round(st.height ?? 1080), Math.round(st.frameRate ?? 30), bitrateMbit, av1);
   const offered = typeof RTCRtpSender !== 'undefined' ? RTCRtpSender.getCapabilities('video') : null;
   if (!hw || !offered) return null;
   const order = [...offered.codecs.filter(x => x.mimeType === hw), ...offered.codecs.filter(x => x.mimeType !== hw)];

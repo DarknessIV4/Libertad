@@ -159,7 +159,7 @@ test('with no relay to use, a request is not sent and an offer is not answered',
   // Sender without a relay: it does not even make an offer
   const none = new FriendRtc(host({ config: refuse }), RTC);
   assert.equal(await none.send(2, { kind: 'req', key: KEY, nonce: NONCE }, 1000), false);
-  assert.deepEqual(out, []);
+  assert.equal(out.length, 0);
 
   // A real offer, captured instead of delivered
   const maker = new FriendRtc(host({}), RTC);
@@ -171,7 +171,7 @@ test('with no relay to use, a request is not sent and an offer is not answered',
   // Receiver without a relay: the offer gets no answer, so no address goes back, and nothing is delivered
   const receiver = new FriendRtc(host({ config: refuse }), RTC);
   for (const p of await encodeFriendSignal('offer', offer.sdp)) await receiver.receive(1, p);
-  assert.deepEqual(out, []);
+  assert.equal(out.length, 0);
   assert.deepEqual(delivered, []);
   none.close(); maker.close(); receiver.close();
 });

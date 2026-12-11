@@ -20,7 +20,21 @@
 
   const s = $derived(p2p.state);
   const self = $derived(s.self);
-  const inCall = $derived(!!s.call);
+  const inCall = $derived(!!s.call || !!s.group);
+
+  // Group call: pick online friends, then Start. The first start shows the one-time notice (p2p.startGroup).
+  let picking = $state(false);
+  let picked = $state<string[]>([]);
+  const canPick = (f: { status: string; online: boolean }) => f.status === 'friend' && f.online;
+  $effect(() => { if (inCall) { picking = false; picked = []; } });
+  // A friend who went offline drops out of the picks; nothing is assigned when nobody did (this runs on every presence change)
+  $effect(() => {
+    const keep = picked.filter(k => s.friends.some(f => f.key === k && canPick(f)));
+    if (keep.length !== picked.length) picked = keep;
+  });
+  async function startGroup() {
+    if (await p2p.startGroup(picked)) { picking = false; picked = []; }
+  }
   const serverCount = $derived(session.status === 'connected' ? session.allUsers().length : 0);
 
   let query = $state('');
@@ -153,6 +167,8 @@
       <div class="acts">
         <button class="btn" onclick={() => (view = 'add')}><Icon name="plus" size={16} />Add a friend</button>
         <button class="btn" onclick={() => (view = 'code')}>Your code</button>
+        <button class="btn" aria-pressed={picking} disabled={inCall || !s.running} onclick={() => { picking = !picking; picked = []; }}><Icon name="users" size={16} />Group call</button>
+        <button class="btn" disabled={!s.running} title="A saved group: kept like a server by everyone you call into it" onclick={() => (ui.newGroup = true)}><Icon name="plus" size={16} />New group</button>
       </div>
 
       {#if s.requests.length}
@@ -173,8 +189,10 @@
       {/if}
       {#if !s.friends.length}<p class="hint">No friends yet. Add one with their code, and send them yours.</p>{/if}
       {#if s.friends.length && !shown.length}<p class="hint">No friend matches that name.</p>{/if}
+      {#if picking}<p class="hint">Pick the friends to call. Friends who are offline cannot be picked.</p>{/if}
       {#each shown as f (f.key)}
         <div class="person">
+          {#if picking}<input type="checkbox" class="pick" value={f.key} bind:group={picked} disabled={!canPick(f)} aria-label="Add {label(f)} to the group call" />{/if}
           <button class="hit" aria-label="Open profile of {label(f)}" onclick={() => (card = f.key)}>
             <span class="face"><Avatar name={label(f)} size={44} src={pictureOf(f.key, f.hash)} /><span class="pip" class:on={f.online}></span></span>
             <span class="who">
@@ -182,12 +200,18 @@
               <span>{f.status === 'pending' ? 'Waiting for them to accept' : f.online ? 'Online' : s.running ? 'Offline' : 'Go online to see who is here'}</span>
             </span>
           </button>
-          {#if f.status === 'friend'}
+          {#if f.status === 'friend' && !picking}
             <button class="round call" disabled={!f.online || inCall} aria-label="Call {label(f)}" title="Call" onclick={() => p2p.callFriend(f.key)}><Icon name="phone" size={20} /></button>
           {/if}
           <button class="icon-btn" aria-label="More for {label(f)}" onclick={e => more(e, f)}><Icon name="more" size={18} /></button>
         </div>
       {/each}
+      {#if picking}
+        <div class="row">
+          <button class="btn" onclick={() => { picking = false; picked = []; }}>Cancel</button>
+          <button class="btn primary" disabled={!picked.length || inCall} onclick={startGroup}><Icon name="users" size={16} />Start group call{picked.length ? ` (${picked.length + 1})` : ''}</button>
+        </div>
+      {/if}
     </div>
   {/if}
 </section>
@@ -239,6 +263,7 @@
 
   .code { margin-top: 8px; font-family: var(--mono); font-size: 14px; line-height: 1.7; padding: 12px; background: var(--bg-0); border: 1px solid var(--line); word-break: break-all; user-select: all; }
   .row { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 10px; }
+  .pick { flex: none; width: 22px; height: 22px; }
   .row .btn { min-height: 44px; }
   .hint { margin: 10px 0 0; font-size: 13px; color: var(--text-dim); }
   .error { margin: 10px 0 0; font-size: 13px; color: var(--danger); }

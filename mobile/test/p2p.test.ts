@@ -9,7 +9,7 @@ import { AndroidIdentityStore } from '../nodejs/src/identities.ts';
 import { execFileSync } from 'node:child_process';
 import { build, copyPackages, NODE_LIBRARY } from '../scripts/build-node.mjs';
 import { createAndroidApi, createP2pApi, type Bridge } from '../../src/lib/native-android.ts';
-import { serviceText, CALL_PREFIX, RING_PREFIX, ONLINE_LABEL } from '../../src/lib/android-service.ts';
+import { serviceText, CALL_PREFIX, RING_PREFIX, GROUP_CALL_PREFIX, GROUP_RING_PREFIX, ONLINE_LABEL } from '../../src/lib/android-service.ts';
 import { CH, type CallMsg, type CastMsg } from '../shared/protocol.ts';
 import { SIGNAL_CHANNEL, type P2pState } from '../../src/core/p2p-wire.ts';
 
@@ -18,6 +18,15 @@ import { SIGNAL_CHANNEL, type P2pState } from '../../src/core/p2p-wire.ts';
 // not installed.
 //
 //   node --test mobile/test/p2p.test.ts
+
+// localStorage the way the page has it, kept in memory. "Keep the app online for friends in the background" is off until chosen
+// (see backgroundPref in lib/android-service.ts), and these tests are about a phone that chose it.
+const prefs = new Map<string, string>([['libertad.android.keepOnline', '1']]);
+(globalThis as any).localStorage = {
+  getItem: (k: string) => prefs.get(k) ?? null,
+  setItem: (k: string, v: string) => { prefs.set(k, v); },
+  removeItem: (k: string) => { prefs.delete(k); }
+};
 
 let DHT: DhtModule | null = null;
 let createTestnet: ((n: number) => Promise<{ bootstrap: unknown; destroy(): Promise<void> }>) | null = null;
@@ -105,6 +114,10 @@ async function phone(name: string, bootstrap: unknown): Promise<Phone> {
 test('the notification says what the phone is up to', () => {
   assert.equal(serviceText(['Home']), 'Connected to Home');
   assert.equal(serviceText(['A', 'B']), 'Connected to 2 servers');
+  // A group call: the service says so too, and a ringing invitation comes first
+  assert.equal(serviceText([GROUP_CALL_PREFIX + 'Team']), 'In the group call Team');
+  assert.equal(serviceText([GROUP_CALL_PREFIX + 'Team', 'Home']), 'In the group call Team. Connected to Home');
+  assert.equal(serviceText([GROUP_RING_PREFIX + 'Team', GROUP_CALL_PREFIX + 'Other']), 'Invited to the group call Team');
   assert.equal(serviceText([ONLINE_LABEL]), 'Online for friends');
   assert.equal(serviceText([ONLINE_LABEL, `${CALL_PREFIX}Ann`]), 'In a call with Ann');
   assert.equal(serviceText([ONLINE_LABEL, `${RING_PREFIX}Ann`]), 'Ann is calling you');

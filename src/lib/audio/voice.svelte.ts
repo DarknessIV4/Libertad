@@ -107,7 +107,8 @@ const PACKET_OVERHEAD_BYTES = 60;
 export interface CallLink {
   muted: boolean;
   deafened: boolean;
-  send(opus: Uint8Array, frame: number, last: boolean): void;
+  // level: the input level in dBFS at the time (0 loudest, -100 silent), which a group call's relay uses to pick the loudest speakers
+  send(opus: Uint8Array, frame: number, last: boolean, level: number): void;
 }
 
 export const userKey = (u: { hash: string; name: string }) => u.hash || `name:${u.name}`;
@@ -150,7 +151,7 @@ class VoiceEngine {
   // The browser's Opus codec (WebCodecs), or our own in WebAssembly where the browser has none
   private opus: Opus | null = null;
   private encoder: AudioEncoder | WasmEncoder | null = null;
-  private decoders = new Map<number, { decoder: AudioDecoder | WasmDecoder; lastFrame: number; timer: ReturnType<typeof setTimeout> | null }>();
+  private decoders = new Map<number, { decoder: AudioDecoder | WasmDecoder; lastFrame: number; lastAt: number; timer: ReturnType<typeof setTimeout> | null }>();
   private client: MumbleClient | null = null;
   private call: CallLink | null = null;
   // Where your voice goes: 0 normal talking, 1 the whisper list of "Deafen for me" (see deafen-for.svelte.ts)
@@ -834,7 +835,7 @@ class VoiceEngine {
 
   private sendPacket(opus: Uint8Array, last: boolean): void {
     if (this.call) {
-      this.call.send(opus, this.frameCounter, last);
+      this.call.send(opus, this.frameCounter, last, this.levelRaw);
       this.frameCounter += this.settings.frameMs / 10;
       this.stats.sent++;
       return;
@@ -889,9 +890,19 @@ class VoiceEngine {
   // Friends' sessions are numbered above anything a server hands out (they are 32-bit and small)
   static readonly CALL_SESSION = 0x7fff0001;
 
+  // A group call's members are sessions above CALL_SESSION: CALL_SESSION + 1 + the member's number in the roster. Their volume and
+  // local mute are kept under the member's key (setGroupMembers), as friends' are under their hash.
+  static groupSession = (id: number) => VoiceEngine.CALL_SESSION + 1 + id;
+  private groupKeys = new Map<number, string>();
+  // A session that has been silent this long gives up its decoder, so at most a few are alive at once
+  private static readonly IDLE_MS = 5000;
+  private sweep: ReturnType<typeof setInterval> | undefined;
+
   async joinCall(link: CallLink): Promise<void> {
     this.call = link;
     this.frameCounter = 0;
+    clearInterval(this.sweep);
+    this.sweep = setInterval(() => this.dropIdle(), 1000);
     this.startCallLog();
     await this.start();
     this.refresh();
@@ -926,10 +937,13 @@ class VoiceEngine {
 
   leaveCall(): void {
     clearInterval(this.callLog);
+    clearInterval(this.sweep);
     if (!this.call) return;
     this.endTransmission();
     this.call = null;
     this.dropSession(VoiceEngine.CALL_SESSION);
+    for (const session of [...this.decoders.keys()]) if (session > VoiceEngine.CALL_SESSION) this.dropSession(session);
+    this.groupKeys.clear();
     if (this.client) this.refresh();
     else if (!this.testing) this.stop();
   }
@@ -943,13 +957,43 @@ class VoiceEngine {
     if (this.call) this.play({ session: VoiceEngine.CALL_SESSION, target: 0, frame, opus, last });
   }
 
+  // A member of a group call, by their number in the roster
+  receiveGroup(memberId: number, frame: number, last: boolean, opus: Uint8Array): void {
+    if (!this.call) return;
+    const session = VoiceEngine.groupSession(memberId);
+    this.play({ session, target: 0, frame, opus, last });
+  }
+
+  // A group member's voice is being heard right now (the ring around them in the call window)
+  groupTalking(memberId: number): boolean { return !!this.talking[VoiceEngine.groupSession(memberId)]; }
+
+  // A group member's volume (0 to 2, 1 is as sent) and my own mute of them: kept by their call key, like a person's on a server
+  memberVolume = (key: string): number => this.settings.userVolumes[key] ?? 1;
+  memberMuted = (key: string): boolean => !!this.settings.localMutes[key];
+  setMemberVolume(id: number, key: string, volume: number): void { this.setUserVolume({ session: VoiceEngine.groupSession(id), hash: key, name: key }, volume); }
+  setMemberMute(id: number, key: string, muted: boolean): void { this.setLocalMute({ session: VoiceEngine.groupSession(id), hash: key, name: key }, muted); }
+
+  // Who the group's members are (number and call key): a member who left loses their decoder, and volumes follow the key
+  setGroupMembers(members: { id: number; key: string }[]): void {
+    const now = new Map(members.map(m => [VoiceEngine.groupSession(m.id), m.key]));
+    for (const session of [...this.groupKeys.keys()]) if (!now.has(session)) this.dropSession(session);
+    this.groupKeys = now;
+  }
+
+  private dropIdle(): void {
+    const at = performance.now();
+    for (const [session, d] of this.decoders) if (session > VoiceEngine.CALL_SESSION && at - d.lastAt > VoiceEngine.IDLE_MS) this.dropSession(session);
+  }
+
   private play(p: VoicePacket): void {
     this.stats.received++;
     const self = this.client?.self;
-    const isCall = p.session === VoiceEngine.CALL_SESSION;
+    const isCall = p.session >= VoiceEngine.CALL_SESSION;
     if (!this.ctx || !this.playback || (isCall ? !this.call || this.call.deafened : self?.selfDeaf || self?.deaf)) return;
     const user = isCall ? undefined : this.client?.users.get(p.session);
+    const memberKey = this.groupKeys.get(p.session);
     if (user && this.settings.localMutes[userKey(user)]) return;
+    if (memberKey && this.settings.localMutes[memberKey]) return;
 
     let d = this.decoders.get(p.session);
     if (!d) {
@@ -963,10 +1007,12 @@ class VoiceEngine {
         });
         decoder.configure({ codec: 'opus', sampleRate: SAMPLE_RATE, numberOfChannels: 1 });
       }
-      d = { decoder, lastFrame: -1, timer: null };
+      d = { decoder, lastFrame: -1, lastAt: 0, timer: null };
       this.decoders.set(session, d);
       if (user) this.setSessionGain(session, this.settings.userVolumes[userKey(user)] ?? 1);
+      else if (memberKey) this.setSessionGain(session, this.settings.userVolumes[memberKey] ?? 1);
     }
+    d.lastAt = performance.now();
     if (d.lastFrame >= 0 && p.frame > d.lastFrame + 6 && p.frame - d.lastFrame < 500) this.stats.lost++;
     d.lastFrame = p.frame;
 

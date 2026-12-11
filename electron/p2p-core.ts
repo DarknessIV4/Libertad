@@ -7,23 +7,42 @@
 // - A friend is a public key. Both sides keep one encrypted connection open while they are online; that
 //   connection is presence (online or not), friend requests, call signalling and the call's audio.
 // - People who are not friends can only send a friend request. Nothing else they say is read.
+import { MOD_OPS, type ModOp } from '../src/core/group-roles.ts';
 import { promises as fs } from 'node:fs';
 import path from 'node:path';
-import { createHash, createHmac, createPrivateKey } from 'node:crypto';
+import { createHash, createHmac, createPrivateKey, randomBytes } from 'node:crypto';
 import type { Duplex } from 'node:stream';
 import {
   P2P, FrameReader, encodeFrame, encodeJson, decodeJson, encodeAudio, decodeAudio, encodeSignalFrame, decodeSignalFrame, SIGNAL_CHANNEL, MAX_SIGNAL, keepsOutgoing, MAX_NAME, MAX_CHAT, MAX_CHAT_KEPT,
   emptyP2pState, type P2pState, type P2pCall, type P2pChatMessage, cleanHash, cleanNonce,
   PROFILE_SLOTS, PROFILE_CHUNK, PROFILE_MIME, MAX_PROFILE_FILE, MAX_PROFILE_TEXT, cleanManifest, cleanProfileHash, cleanProfileItem, isProfileSlot,
   sameProfileItem, encodeProfileData, decodeProfileData,
-  type ProfileSlot, type ProfileItem, type ProfileManifest, type FriendProfileData
+  type ProfileSlot, type ProfileItem, type ProfileManifest, type FriendProfileData, type P2pGroupMessage
 } from '../src/core/p2p-wire.ts';
+import { cleanCallKey } from '../src/core/group-wire.ts';
+import { refreshNode } from '../src/core/dht-net.ts';
+import { GroupCalls, type DeviceFacts, type GroupTune } from './group-core.ts';
+import { GroupHub } from './group-hub.ts';
+import { GroupStore } from './group-store.ts';
 
 // The seed of the DHT key pair: a keyed hash of the identity's private key. The certificate's fingerprint
 // is public, so it must never be the seed.
 export function keySeed(keyPem: string): Uint8Array {
   const der = createPrivateKey(keyPem).export({ type: 'pkcs8', format: 'der' });
   return new Uint8Array(createHmac('sha256', der).update('libertad/hyperdht/v1').digest());
+}
+
+// The seed of the second key pair, the one group calls use. Keeping it apart from the friend key means a member of a call who is not
+// my friend never learns my friend code, and the friend firewall stays as it is.
+export function callKeySeed(keyPem: string): Uint8Array {
+  const der = createPrivateKey(keyPem).export({ type: 'pkcs8', format: 'der' });
+  return new Uint8Array(createHmac('sha256', der).update('libertad/hyperdht/call/v1').digest());
+}
+
+// The seed of my MLS signature key in group calls: separate from the Noise key, derived from the identity
+export function mlsSignSeed(keyPem: string): Uint8Array {
+  const der = createPrivateKey(keyPem).export({ type: 'pkcs8', format: 'der' });
+  return new Uint8Array(createHmac('sha256', der).update('libertad/mls-sign/v1').digest());
 }
 
 // ─── What the DHT gives us ────────────────────────────────────────────────────
@@ -35,8 +54,19 @@ export interface DhtSocket extends Duplex {
 export interface DhtServer {
   listen(keyPair: { publicKey: Uint8Array; secretKey: Uint8Array }): Promise<void>;
   close(): Promise<void>;
+  // Announces again (the network under the node changed)
+  refresh?(): void;
 }
 export interface Dht {
+  // What the node knows about its own network (HyperDHT): it reached the bootstrap nodes, no one can connect to it
+  // from outside (a NAT that does not let a hole be punched), its public address as the others see it
+  bootstrapped?: boolean;
+  firewalled?: boolean;
+  randomized?: boolean;
+  host?: string | null;
+  port?: number;
+  // Looks the network up again (the network under the node changed)
+  refresh?(): void;
   connect(publicKey: Uint8Array, opts: { keyPair: { publicKey: Uint8Array; secretKey: Uint8Array } }): DhtSocket;
   createServer(opts: { firewall?: (remotePublicKey: Uint8Array) => boolean }, onconnection: (socket: DhtSocket) => void): DhtServer;
   destroy(): Promise<void>;
@@ -56,13 +86,14 @@ export interface Saved {
   // answer: the secret of a request I accepted, shown to them over the friend network until they answer
   // at: when it became a friend here (a sync of the person's devices compares it with a removal)
   friends: { key: string; name: string; status: 'friend' | 'pending'; hash?: string; answer?: string; at?: number }[];
-  requests: { key: string; name: string; hash?: string; nonce?: string }[];
+  requests: { key: string; name: string; hash?: string; nonce?: string; callKey?: string }[];
   blocked: string[];
   // Friends removed on purpose, and when: a sync passes the removal on to the person's other devices (electron/pair-core.ts)
   removed: { key: string; at: number }[];
   acceptRequests: boolean;
   // Requests I sent through a server: the person's certificate hash, and the secret that only they received
-  sent: { hash: string; nonce: string; at: number }[];
+  // callKey: a request I sent to a member of a group instead (no certificate hash; their friend code stays unknown to me until they answer)
+  sent: { hash: string; nonce: string; at: number; callKey?: string }[];
 }
 
 const MAX_REMOVED = 500;
@@ -126,10 +157,10 @@ export function applyRequest(d: Saved, self: string, key: string, name: string, 
   return 'changed';
 }
 
-function befriend(d: Saved, key: string, name: string, hash: string): ServerResult {
+function befriend(d: Saved, key: string, name: string, hash = ''): ServerResult {
   const friend = d.friends.find(f => f.key === key);
-  if (friend) { friend.hash = hash; friend.status = 'friend'; if (!friend.name) friend.name = cleanName(name); return 'changed'; }
-  d.friends.push({ key, name: cleanName(name), status: 'friend', hash, at: Date.now() });
+  if (friend) { if (hash) friend.hash = hash; friend.status = 'friend'; if (!friend.name) friend.name = cleanName(name); return 'changed'; }
+  d.friends.push({ key, name: cleanName(name), status: 'friend', ...(hash && { hash }), at: Date.now() });
   clearRemoved(d, key);
   return 'friend';
 }
@@ -151,7 +182,49 @@ export function applyNonceAnswer(d: Saved, self: string, key: string, name: stri
   return befriend(d, key, name, asked.hash);
 }
 
-export const sentHashes = (d: Saved): string[] => d.sent.map(s => s.hash);
+// A request of mine to a member of a group (by their call key), with the secret only they received
+const callKeyOk = (v: unknown): v is string => typeof v === 'string' && /^[0-9a-f]{64}$/.test(v);
+export function noteSentGroup(d: Saved, callKey: string, nonce: string): boolean {
+  const n = cleanNonce(nonce);
+  if (!callKeyOk(callKey) || !n) return false;
+  d.sent = freshSent({ ...d, sent: [...d.sent.filter(s => s.callKey !== callKey), { hash: '', nonce: n, at: Date.now(), callKey }] });
+  return true;
+}
+
+// A friend request from a member of a group. callKey is the member's call key, which the link it came on proved (a request is only ever
+// taken from the link of the member it names); code is the friend code they offer. As with a server's request, nothing is opened here:
+// the person accepts, and only then does their computer reach the sender, who learns the accepter's friend code by that connection.
+export function applyGroupRequest(d: Saved, self: string, callKey: string, code: string, name: string, nonce: string): ServerResult {
+  const n = cleanNonce(nonce);
+  const label = cleanName(name);
+  if (!callKeyOk(callKey) || !callKeyOk(code) || !n || code === self || d.blocked.includes(code)) return 'none';
+  const friend = d.friends.find(f => f.key === code);
+  const asked = d.sent.find(s => s.callKey === callKey);
+  if (friend) {
+    // They asked and we already are, or I had asked them by code: that settles it
+    friend.status = 'friend';
+    d.sent = d.sent.filter(s => s !== asked);
+    return 'changed';
+  }
+  if (asked) {
+    // We asked each other: nothing left to accept
+    d.sent = d.sent.filter(s => s !== asked);
+    d.requests = d.requests.filter(r => r.key !== code && r.callKey !== callKey);
+    d.friends.push({ key: code, name: label, status: 'friend', at: Date.now() });
+    clearRemoved(d, code);
+    return 'friend';
+  }
+  if (!d.acceptRequests) return 'none';
+  // One open request per member: a new one from them replaces the old
+  const known = d.requests.find(r => r.callKey === callKey || r.key === code);
+  if (known) { known.key = code; known.callKey = callKey; known.nonce = n; if (label) known.name = label; return 'changed'; }
+  if (d.requests.length >= 50) return 'none';
+  d.requests.push({ key: code, name: label, callKey, nonce: n });
+  return 'changed';
+}
+
+export const sentHashes = (d: Saved): string[] => d.sent.map(s => s.hash).filter(Boolean);
+export const sentCallKeys = (d: Saved): string[] => d.sent.map(s => s.callKey).filter((k): k is string => !!k);
 export const friendHashes = (d: Saved): string[] => d.friends.map(f => f.hash).filter((h): h is string => !!h);
 
 export class FriendStore {
@@ -164,13 +237,13 @@ export class FriendStore {
       const d = JSON.parse(await fs.readFile(this.file, 'utf8')) as Partial<Saved>;
       this.data = {
         friends: Array.isArray(d.friends) ? d.friends.filter(f => /^[0-9a-f]{64}$/.test(f?.key)).map(f => ({ key: f.key, name: cleanName(f.name), status: f.status === 'pending' ? 'pending' as const : 'friend' as const, ...(cleanHash(f.hash) && { hash: cleanHash(f.hash) }), ...(cleanNonce(f.answer) && { answer: cleanNonce(f.answer) }), ...(Number(f.at) > 0 && { at: Number(f.at) }) })) : [],
-        requests: Array.isArray(d.requests) ? d.requests.filter(r => /^[0-9a-f]{64}$/.test(r?.key)).map(r => ({ key: r.key, name: cleanName(r.name), ...(cleanHash(r.hash) && { hash: cleanHash(r.hash) }), ...(cleanNonce(r.nonce) && { nonce: cleanNonce(r.nonce) }) })) : [],
+        requests: Array.isArray(d.requests) ? d.requests.filter(r => /^[0-9a-f]{64}$/.test(r?.key)).map(r => ({ key: r.key, name: cleanName(r.name), ...(cleanHash(r.hash) && { hash: cleanHash(r.hash) }), ...(cleanNonce(r.nonce) && { nonce: cleanNonce(r.nonce) }), ...(callKeyOk(r.callKey) && { callKey: r.callKey }) })) : [],
         blocked: Array.isArray(d.blocked) ? d.blocked.filter(k => /^[0-9a-f]{64}$/.test(k)) : [],
         removed: Array.isArray(d.removed) ? d.removed.filter(r => /^[0-9a-f]{64}$/.test(r?.key) && Number(r.at) > 0).map(r => ({ key: r.key, at: Number(r.at) })).slice(-MAX_REMOVED) : [],
         acceptRequests: d.acceptRequests !== false,
         sent: []
       };
-      this.data.sent = Array.isArray(d.sent) ? d.sent.filter(s => s && cleanHash(s.hash) && cleanNonce(s.nonce)).map(s => ({ hash: cleanHash(s.hash), nonce: cleanNonce(s.nonce), at: Number(s.at) || Date.now() })) : [];
+      this.data.sent = Array.isArray(d.sent) ? d.sent.filter(s => s && (cleanHash(s.hash) || callKeyOk(s.callKey)) && cleanNonce(s.nonce)).map(s => ({ hash: cleanHash(s.hash), nonce: cleanNonce(s.nonce), at: Number(s.at) || Date.now(), ...(callKeyOk(s.callKey) && { callKey: s.callKey }) })) : [];
       this.data.sent = freshSent(this.data);
     } catch { /* first run */ }
   }
@@ -337,10 +410,37 @@ export interface P2pOptions {
   onSignal?: (key: string, channel: number, packet: Uint8Array) => void;
   // Waits before trying again to reach a friend who is not online, doubling up to the last one
   retryMs?: number[];
+  // Resolves when the node knows enough of the network to punch through a router (dht-net.ts warmUp). Friends are tried at once, and the
+  // ones who did not answer are tried again as soon as this resolves. Without it (tests) nothing is waited for.
+  warm?: () => Promise<void>;
   ringMs?: number;
   // Where friends' profiles are kept, and who to tell when one of them changed (without these nothing is kept)
   profiles?: ProfileStore;
   onProfile?: (key: string) => void;
+  // A packet of a group call member's voice, to be played: the member's number in the call's roster
+  onGroupAudio?: (id: number, frame: number, last: boolean, opus: Uint8Array) => void;
+  // A setup message of something a member of the group call shares (screen, camera, Watch Together): the member's number in the call's roster
+  onGroupSignal?: (id: number, channel: number, packet: Uint8Array) => void;
+  // The saved groups of this identity (without one, groups are kept in memory), and who is told when a message of a group arrives
+  groupStore?: GroupStore;
+  onGroupChat?: (id: string, m: P2pGroupMessage) => void;
+  // Who is writing in a saved group changed: their call keys, in the order they started
+  onGroupTyping?: (id: string, keys: string[]) => void;
+  // The key pair of group calls (callKeySeed); without it this node takes no part in group calls
+  callKeyPair?: { publicKey: Uint8Array; secretKey: Uint8Array };
+  // The seed of the MLS signature key (mlsSignSeed)
+  mlsSeed?: Uint8Array;
+  // Group calls, for tests: how long before a member makes the commit the admin was slow to make
+  groupFallbackMs?: number;
+  // Group calls: how long a lost link may be mended, and how long someone who accepted has to get through (tests make them short)
+  groupGraceMs?: number;
+  groupJoinMs?: number;
+  // Group calls: the Opus bitrate (kbit/s) the relay's speed limit on a sender is figured from
+  groupAudioKbps?: number;
+  // Group calls, Step 4: what this device is and allows as a relay (the page keeps it current with setGroupDevice), and the timers of the
+  // relay machinery (tests make them short)
+  groupDevice?: Partial<DeviceFacts>;
+  groupTune?: Partial<GroupTune>;
 }
 
 export class P2p {
@@ -364,10 +464,48 @@ export class P2p {
   // The largest picture of a friend that is fetched (bytes): the limit in Settings. 0: none. 64 Mbit until the page says.
   private pictureLimit = 8_000_000;
   private profileWork = new Map<string, Promise<void>>();
+  // The call key each friend told us in their hello, and the other way round. A call key is claimed by the first friend who says it.
+  private callKeys = new Map<string, string>();
+  private callOwners = new Map<string, string>();
+  private groups: GroupCalls | null = null;
+  private hub: GroupHub | null = null;
 
   constructor(o: P2pOptions) {
     this.o = o;
     this.selfKey = hex(o.keyPair.publicKey);
+    if (o.callKeyPair) {
+      this.groups = new GroupCalls({
+        dht: o.dht, keyPair: o.callKeyPair, ringMs: o.ringMs, graceMs: o.groupGraceMs, joinMs: o.groupJoinMs, audioKbps: o.groupAudioKbps, mlsSeed: o.mlsSeed, fallbackMs: o.groupFallbackMs, device: o.groupDevice, tune: o.groupTune,
+        host: {
+          selfKey: this.selfKey,
+          selfName: () => this.o.name,
+          online: key => !!this.peers.get(key)?.greeted,
+          friendCallKey: key => this.callKeys.get(key),
+          friendOfCallKey: callKey => this.callOwners.get(callKey),
+          friendName: key => this.friend(key)?.name || this.peers.get(key)?.theirName || `${key.slice(0, 8)}…`,
+          sendFriend: (key, frame) => this.sendTo(key, frame),
+          inCall: () => !!this.call,
+          changed: () => this.push(),
+          audio: (id, frame, last, opus) => this.o.onGroupAudio?.(id, frame, last, opus),
+          signal: (id, channel, packet) => this.o.onGroupSignal?.(id, channel, packet),
+          groupInfo: id => this.hub?.info(id),
+          granted: g => { void this.hub?.granted(g); },
+          joined: (id, key, name) => this.hub?.joined(id, key, name),
+          handover: h => this.hub?.handover(h)
+        }
+      });
+      this.hub = new GroupHub({
+        dht: o.dht, keyPair: o.callKeyPair, store: o.groupStore ?? new GroupStore(), calls: this.groups,
+        name: () => this.o.name,
+        friendOfCallKey: callKey => this.callOwners.get(callKey),
+        friendName: key => this.friend(key)?.name || this.peers.get(key)?.theirName || `${key.slice(0, 8)}…`,
+        changed: () => this.push(),
+        onRemoved: id => { if (this.groups?.groupCall()?.groupId === id) this.groups.leave(); },
+        onChat: (id, m) => this.o.onGroupChat?.(id, m),
+        onTyping: (id, keys) => this.o.onGroupTyping?.(id, keys),
+        onFriendRequest: (callKey, code, name, nonce) => { void this.viaServer((d, self) => applyGroupRequest(d, self, callKey, code, name, nonce), code); }
+      });
+    }
   }
 
   get publicKey(): string { return this.selfKey; }
@@ -388,6 +526,11 @@ export class P2p {
       await server.listen(this.o.keyPair);
       if (this.stopped) return;
       for (const f of this.data.friends) this.reach(f.key, 0);
+      // A node that has just started cannot tell what its router does, so a hole punch to a friend over the internet is given up at once
+      // (friends on the same Wi-Fi need no punch and are fine). Once the node is warm the friends who did not answer are tried again now,
+      // not after the next wait in the list.
+      await this.hub?.start();
+      if (this.o.warm) void this.o.warm().catch(() => {}).then(() => this.reachMissing());
     } catch (e) {
       this.error = (e as Error).message || 'Could not join the network';
       this.stopped = true;
@@ -401,6 +544,9 @@ export class P2p {
     if (this.stopped && !this.server) return;
     this.stopped = true;
     if (this.call) this.finishCall('hangup', true);
+    // Before the friend links go: ending a group call takes back invites over them
+    await this.groups?.stop();
+    await this.hub?.stop();
     for (const r of this.retries.values()) clearTimeout(r.timer);
     this.retries.clear();
     for (const c of [...this.peers.values(), ...this.strangers]) { clearTimeout(c.timer); c.socket.destroy(); }
@@ -449,7 +595,7 @@ export class P2p {
     }
     this.peers.set(key, conn);
     this.retries.delete(key);
-    socket.write(encodeJson(P2P.hello, { name: this.o.name, ...(this.o.hash && { hash: this.o.hash }) }));
+    socket.write(encodeJson(P2P.hello, { name: this.o.name, ...(this.o.hash && { hash: this.o.hash }), ...(this.groups && { callKey: this.groups.callKey }) }));
     const f = this.friend(key)!;
     socket.write(f.status === 'pending' ? encodeJson(P2P.request, { name: this.o.name }) : f.answer ? encodeJson(P2P.accept, { nonce: f.answer }) : encodeFrame(P2P.accept));
     if (this.call?.key === key && this.call.state === 'active') this.sendTo(key, encodeJson(P2P.state, this.myMute));
@@ -476,6 +622,21 @@ export class P2p {
     this.retries.set(key, { timer, step });
   }
 
+  // Every friend who is not connected is tried now, with the waits starting over (the ones in the middle of a try are left alone)
+  private reachMissing(delay = 0): void {
+    if (this.stopped) return;
+    for (const f of this.data.friends) if (!this.peers.has(f.key) && !this.connecting.has(f.key)) this.reach(f.key, 0, delay);
+  }
+
+  // The network under the node changed (Wi-Fi to mobile data, a new Wi-Fi, the phone woke up): the node and its server tell the DHT where
+  // they are now, and the friends who are away are tried again at once instead of after a wait of up to a minute. A friend whose link is
+  // still up is left alone: a link that died with the old network closes by itself, and onClose dials again.
+  networkChanged(): void {
+    if (this.stopped) return;
+    refreshNode(this.o.dht, this.server ? [this.server] : []);
+    this.reachMissing(500);
+  }
+
   private connect(key: string, step: number): void {
     this.retries.delete(key);
     if (this.stopped || !this.friend(key) || this.peers.has(key) || this.connecting.has(key)) return;
@@ -484,7 +645,10 @@ export class P2p {
     const next = () => { this.connecting.delete(key); this.reach(key, step + 1, waits[Math.min(step, waits.length - 1)]); };
     let socket: DhtSocket;
     try { socket = this.o.dht.connect(unhex(key), { keyPair: this.o.keyPair }); } catch { return next(); }
-    socket.on('error', () => {});
+    // The reason is what tells a phone that cannot reach the network (no bootstrap), a friend who is not online
+    // (PEER_NOT_FOUND) and routers that do not let a connection through (HOLEPUNCH_*, CONNECTION_FAILED) apart
+    let why = '';
+    socket.on('error', e => { why = (e as { code?: string })?.code || (e as Error)?.message || 'error'; });
     let opened = false;
     socket.once('open', () => {
       opened = true;
@@ -492,7 +656,12 @@ export class P2p {
       if (this.stopped) return socket.destroy();
       this.attach(socket, true);
     });
-    socket.once('close', () => { if (!opened) next(); });
+    socket.once('close', () => {
+      if (opened) return;
+      const d = this.o.dht;
+      console.log(`[p2p] could not reach ${key.slice(0, 8)} (try ${step + 1}): ${why || 'closed'} | bootstrapped ${d.bootstrapped} | firewalled ${d.firewalled} | randomized ${d.randomized} | public ${d.host ?? '-'}:${d.port ?? '-'}`);
+      next();
+    });
   }
 
   private sendTo(key: string, frame: Uint8Array): boolean {
@@ -548,6 +717,7 @@ export class P2p {
         conn.greeted = true;
         conn.theirName = cleanName(decodeJson(payload)?.name);
         const hash = cleanHash(decodeJson(payload)?.hash);
+        this.noteCallKey(key, cleanCallKey(decodeJson(payload)?.callKey));
         if (!f.name && conn.theirName) { f.name = conn.theirName; this.o.store.save(); }
         // Which Mumble certificate they have, so a profile card knows they are a friend
         if (hash && f.hash !== hash) { f.hash = hash; this.o.store.save(); }
@@ -568,11 +738,17 @@ export class P2p {
         break;
       case P2P.invite:
         if (f.status !== 'friend' || !conn.greeted) break;
-        if (this.call) { this.sendTo(key, encodeJson(P2P.decline, { busy: true })); break; }
+        if (this.call || this.groups?.busy()) { this.sendTo(key, encodeJson(P2P.decline, { busy: true })); break; }
         this.call = { key, dir: 'in', state: 'ringing', muted: false, deafened: false };
         this.lastEnd = null;
         this.startRing();
         this.push();
+        break;
+      case P2P.gcallInvite:
+        if (f.status === 'friend' && conn.greeted) this.groups?.onInvite(key, payload);
+        break;
+      case P2P.gcallReply:
+        if (f.status === 'friend' && conn.greeted) this.groups?.onReply(key, payload);
         break;
       case P2P.answer:
         if (this.call?.key === key && this.call.dir === 'out' && this.call.state === 'ringing') this.activate();
@@ -649,6 +825,18 @@ export class P2p {
         break;
       }
     }
+  }
+
+  // The call key in a friend's hello: how a member of a group call is recognized as a friend. Not proof of anything by itself (the
+  // friend only says it), so the first friend to claim a key keeps it, and it decides a label and never who may join.
+  private noteCallKey(friend: string, callKey: string): void {
+    if (!callKey || callKey === this.groups?.callKey) return;
+    const owner = this.callOwners.get(callKey);
+    if (owner && owner !== friend) return;
+    const old = this.callKeys.get(friend);
+    if (old && old !== callKey) this.callOwners.delete(old);
+    this.callKeys.set(friend, callKey);
+    this.callOwners.set(callKey, friend);
   }
 
   // ─── Profiles ───────────────────────────────────────────────────────────────
@@ -899,7 +1087,7 @@ export class P2p {
 
   callFriend(key: string): boolean {
     const c = this.peers.get(key);
-    if (this.call || !c?.greeted || this.friend(key)?.status !== 'friend') return false;
+    if (this.call || this.groups?.busy() || !c?.greeted || this.friend(key)?.status !== 'friend') return false;
     this.call = { key, dir: 'out', state: 'ringing', muted: false, deafened: false };
     this.lastEnd = null;
     this.sendTo(key, encodeFrame(P2P.invite));
@@ -947,7 +1135,130 @@ export class P2p {
   setMute(muted: boolean, deafened: boolean): void {
     this.myMute = { muted, deafened };
     if (this.call?.state === 'active') this.sendTo(this.call.key, encodeJson(P2P.state, this.myMute));
+    this.groups?.setMute(muted, deafened);
   }
+
+  // ─── Group calls (the logic is in group-core.ts) ────────────────────────────
+
+  // Starts a group call and invites these friends (who have to be online); false when nobody could be invited or a call is on
+  async startGroup(friendKeys: unknown, name = ''): Promise<boolean> {
+    if (!this.groups || this.stopped || this.call || !Array.isArray(friendKeys)) return false;
+    const keys = friendKeys.filter((k): k is string => typeof k === 'string' && this.friend(k)?.status === 'friend');
+    return this.groups.create(keys, name);
+  }
+
+  // ─── Saved groups (the logic is in group-hub.ts) ────────────────────────────
+
+  // Makes a group and, when friends are given, calls them into its first call (they get the group by accepting it). The group's id.
+  async createSavedGroup(name: unknown, friendKeys: unknown): Promise<string> {
+    if (!this.hub) throw new Error('Group calls are not available on this build');
+    if (this.stopped) throw new Error('You are offline');
+    if (typeof name !== 'string') throw new Error('The group needs a name');
+    const id = await this.hub.create(name);
+    if (!id) throw new Error('The group could not be made (name not accepted, or the network is not ready)');
+    const keys = Array.isArray(friendKeys) ? friendKeys.filter((k): k is string => typeof k === 'string' && this.friend(k)?.status === 'friend') : [];
+    if (keys.length && !this.call) await this.groups?.create(keys, '', { id, secret: this.hub.secretOf(id)!, name: this.hub.nameOf(id)! });
+    return id;
+  }
+  forgetSavedGroup(id: unknown): Promise<boolean> { return typeof id === 'string' && this.hub ? this.hub.forget(id) : Promise.resolve(false); }
+  renameSavedGroup(id: unknown, name: unknown): boolean { return typeof id === 'string' && typeof name === 'string' && !!this.hub?.rename(id, name); }
+  // Starts a call in a group: its people who are online are rung, or with ring false nobody is (the others see the call is on and can join)
+  async callSavedGroup(id: unknown, ring: unknown = true): Promise<boolean> {
+    if (!this.hub || this.stopped || this.call || typeof id !== 'string') return false;
+    return this.hub.call(id, ring === false ? [] : undefined);
+  }
+  // Joins the call of a group that is on, late or not
+  joinSavedGroup(id: unknown): boolean {
+    if (!this.hub || this.stopped || this.call || typeof id !== 'string') return false;
+    return this.hub.join(id);
+  }
+  // Rings members of the group into the call I am in, friends or not; friends that are not members yet are called in by the admin as before
+  inviteSavedGroup(id: unknown, who: unknown): number {
+    if (!this.hub || typeof id !== 'string' || !who || typeof who !== 'object') return 0;
+    const o = who as Record<string, unknown>;
+    const members = Array.isArray(o.members) ? o.members.filter((k): k is string => typeof k === 'string') : [];
+    const friends = Array.isArray(o.friends) ? o.friends.filter((k): k is string => typeof k === 'string' && this.friend(k)?.status === 'friend') : [];
+    // Bringing in people who are not in the group yet is a power of the group's roles; ringing its members is not
+    return this.hub.ring(id, members) + (friends.length && this.hub.allowed(id, 'invite') ? this.groups?.invite(friends) ?? 0 : 0);
+  }
+  // Roles of a saved group (src/core/group-roles.ts): a change to them (see GroupHub.rolesAct), and a command for a person in the call: mute, deafen or
+  // take out of the call. Both answer what to tell the person, '' when done.
+  async groupRoles(id: unknown, act: unknown): Promise<string> {
+    if (!this.hub || this.stopped) return 'You are offline. Go online in Friends.';
+    return typeof id === 'string' ? this.hub.rolesAct(id, act) : 'That group could not be found.';
+  }
+  async groupMod(id: unknown, member: unknown, op: unknown): Promise<string> {
+    if (!this.hub || this.stopped) return 'You are offline. Go online in Friends.';
+    if (typeof id !== 'string' || typeof member !== 'string' || typeof op !== 'string' || !(MOD_OPS as readonly string[]).includes(op)) return 'Nothing to do.';
+    return this.hub.mod(id, member, op as ModOp);
+  }
+  // Add friend, from a member of a group who is not a friend (their call key): my friend code goes to them over the group's own link and nothing
+  // of theirs is learned until they accept. Both have to be online. Answers what to tell the person, or '' when it was sent (or accepted).
+  async requestGroupFriend(id: unknown, callKey: unknown): Promise<string> {
+    if (!this.hub || this.stopped) return 'You are offline. Go online in Friends.';
+    if (typeof id !== 'string' || !callKeyOk(callKey)) return 'That person could not be found.';
+    const owner = this.callOwners.get(callKey);
+    if (owner && this.friend(owner)?.status === 'friend') return 'They are already your friend.';
+    // They asked me first: adding them back is accepting
+    const theirs = this.data.requests.find(r => r.callKey === callKey);
+    if (theirs) { await this.acceptRequest(theirs.key); return ''; }
+    if (this.data.sent.some(s => s.callKey === callKey)) return 'You already sent them a request. It waits for them to accept.';
+    const nonce = randomBytes(16).toString('hex');
+    if (!(await this.hub.friendRequest(id, callKey, { code: this.selfKey, name: this.o.name, nonce }))) return 'They are not online right now (or their app cannot take a request from a group yet). A request can be sent while you are both online.';
+    noteSentGroup(this.data, callKey, nonce);
+    await this.o.store.save();
+    this.push();
+    return '';
+  }
+  sendSavedGroup(id: unknown, text: unknown, re?: unknown): boolean { return typeof id === 'string' && typeof text === 'string' && !!this.hub?.send(id, text, re); }
+  // A picture, as its bytes (a Uint8Array over IPC), with a few words
+  sendSavedGroupImage(id: unknown, bytes: unknown, text: unknown, re?: unknown): boolean {
+    const b = bytes instanceof Uint8Array ? bytes : bytes && typeof bytes === 'object' && 'byteLength' in bytes ? new Uint8Array(bytes as ArrayBuffer) : null;
+    return typeof id === 'string' && !!b && !!this.hub?.sendImage(id, b, typeof text === 'string' ? text : '', re);
+  }
+  // Edits a message of mine (everybody linked gets the new text) / deletes one on this device (a deletion tag stays, nothing is sent)
+  editSavedGroupMessage(id: unknown, msgId: unknown, text: unknown): boolean { return typeof id === 'string' && typeof msgId === 'string' && typeof text === 'string' && !!this.hub?.edit(id, msgId, text); }
+  deleteSavedGroupMessage(id: unknown, msgId: unknown): boolean { return typeof id === 'string' && typeof msgId === 'string' && !!this.hub?.deleteMessage(id, msgId); }
+  clearSavedGroupMessages(id: unknown): boolean { return typeof id === 'string' && !!this.hub?.clearMessages(id); }
+  savedGroupImage(id: unknown, h: unknown): Uint8Array | null { return typeof id === 'string' ? this.hub?.image(id, h) ?? null : null; }
+  savedGroupShareChanged(): void { this.hub?.shareChanged(); }
+  savedGroupMessages(id: unknown): P2pGroupMessage[] { return typeof id === 'string' ? this.hub?.messages(id) ?? [] : []; }
+  // I am writing in this group (or stopped): the members I am linked with are told, over the same links as the messages
+  typingSavedGroup(id: unknown, on: unknown): boolean { return typeof id === 'string' && typeof on === 'boolean' && !!this.hub?.typing(id, on); }
+  readSavedGroup(id: unknown): void { if (typeof id === 'string') this.hub?.read(id); }
+  // More friends into the call I started: how many were invited
+  inviteGroup(friendKeys: unknown): number {
+    if (!Array.isArray(friendKeys)) return 0;
+    return this.groups?.invite(friendKeys.filter((k): k is string => typeof k === 'string' && this.friend(k)?.status === 'friend')) ?? 0;
+  }
+  acceptGroup(): boolean { return this.groups?.accept() ?? false; }
+  declineGroup(): void { this.groups?.decline(); }
+  // A member leaves; for the admin this ends the call for everyone
+  leaveGroup(): void { this.groups?.leave(); }
+  endGroup(): boolean { return this.groups?.end() ?? false; }
+  // One packet of my voice in the group call; late ones are dropped rather than queued. level: my input level in dBFS.
+  sendGroupAudio(frame: unknown, last: boolean, level: unknown, opus: unknown): void {
+    if (typeof frame !== 'number' || !(opus instanceof Uint8Array)) return;
+    this.groups?.sendAudio(frame, last, typeof level === 'number' ? level : -100, opus);
+  }
+  groupAudioStats() { return this.groups?.audioStats() ?? null; }
+  // What this device spends on carrying a group call for others now (kbit/s); 0 when it relays nothing
+  groupLoadKbps(): number { return this.groups?.loadKbps() ?? 0; }
+  // The two shared relay settings and the device's metered / battery / charging state, for the relay decision (Step 4)
+  setGroupDevice(d: unknown): void {
+    if (!d || typeof d !== 'object') return;
+    const o = d as Record<string, unknown>;
+    const num = (v: unknown) => typeof v === 'number' && Number.isFinite(v) ? v : undefined;
+    this.groups?.setDevice({
+      ...(typeof o.relayForOthers === 'boolean' && { relayForOthers: o.relayForOthers }), ...(num(o.relayMaxUploadKbps) !== undefined && { relayMaxUploadKbps: Math.max(0, num(o.relayMaxUploadKbps)!) }),
+      ...(typeof o.metered === 'boolean' && { metered: o.metered }), ...(num(o.batteryPct) !== undefined && { batteryPct: Math.max(-1, Math.min(100, num(o.batteryPct)!)) }),
+      ...(typeof o.charging === 'boolean' && { charging: o.charging }), ...(num(o.cpu) !== undefined && { cpu: Math.max(0, Math.min(1, num(o.cpu)!)) }),
+      ...(typeof o.busy === 'boolean' && { busy: o.busy })
+    });
+  }
+  // Test and diagnostics hooks
+  groupInternals() { return this.groups; }
+  kickGroup(id: unknown): boolean { return typeof id === 'number' && Number.isInteger(id) ? this.groups?.kick(id) ?? false : false; }
 
   // A setup message for what is shared in the call; false when there is no call in progress to send it in
   sendSignal(channel: unknown, packet: unknown): boolean {
@@ -955,6 +1266,13 @@ export class P2p {
     if (c?.state !== 'active' || (channel !== SIGNAL_CHANNEL.share && channel !== SIGNAL_CHANNEL.watch)) return false;
     if (!(packet instanceof Uint8Array) || !packet.length || packet.length > MAX_SIGNAL) return false;
     return this.sendTo(c.key, encodeSignalFrame(channel, packet));
+  }
+
+  // A setup message for what I share in the group call, to one member (by roster number); false when it could not be sent
+  sendGroupSignal(to: unknown, channel: unknown, packet: unknown): boolean {
+    if (!this.groups || typeof to !== 'number' || (channel !== SIGNAL_CHANNEL.share && channel !== SIGNAL_CHANNEL.watch)) return false;
+    if (!(packet instanceof Uint8Array) || !packet.length || packet.length > MAX_SIGNAL) return false;
+    return this.groups.sendSignal(to, channel, packet);
   }
 
   // One packet of my voice; late ones are dropped rather than queued behind a slow connection
@@ -1016,13 +1334,18 @@ export class P2p {
       requests: this.data.requests.map(r => ({ ...r })),
       friendHashes: friendHashes(this.data),
       sentHashes: sentHashes(this.data),
+      sentCallKeys: sentCallKeys(this.data),
       call: this.call ? { ...this.call } : null,
       chat: this.chat.map(m => ({ ...m })),
-      lastEnd: this.lastEnd
+      lastEnd: this.lastEnd,
+      group: this.groups?.snapshot() ?? null,
+      groupEnd: this.groups?.lastEnd ? { ...this.groups.lastEnd } : null,
+      groups: this.hub?.snapshot() ?? []
     };
   }
 
   private push(): void {
+    this.hub?.refresh();
     this.o.onState(this.snapshot());
   }
 }

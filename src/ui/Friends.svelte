@@ -13,7 +13,22 @@
 
   const s = $derived(p2p.state);
   const self = $derived(s.self);
-  const inCall = $derived(!!s.call);
+  const inCall = $derived(!!s.call || !!s.group);
+
+  // Group call: pick friends (online ones), then Start. The first start shows the one-time notice (p2p.startGroup).
+  let picking = $state(false);
+  let picked = $state<string[]>([]);
+  const canPick = (f: { status: string; online: boolean }) => f.status === 'friend' && f.online;
+  $effect(() => { if (inCall) { picking = false; picked = []; } });
+  // A friend who went offline drops out of the picks; nothing is assigned when nobody did (this runs on every presence change)
+  $effect(() => {
+    const keep = picked.filter(k => s.friends.some(f => f.key === k && canPick(f)));
+    if (keep.length !== picked.length) picked = keep;
+  });
+  async function startGroup() {
+    const keys = picked;
+    if (await p2p.startGroup(keys)) { picking = false; picked = []; }
+  }
 
   let code = $state('');
   let name = $state('');
@@ -118,6 +133,8 @@
       <div class="actions">
         <button class="btn" onclick={() => (view = 'code')}>View Code</button>
         <button class="btn" onclick={() => (view = 'add')}>Add a Friend{s.requests.length ? ` (${s.requests.length})` : ''}</button>
+        <button class="btn" aria-pressed={picking} disabled={inCall || !s.running} title="Pick friends and call them together" onclick={() => { picking = !picking; picked = []; }}><Icon name="users" size={16} />Group call</button>
+        <button class="btn" disabled={!s.running} title="A saved group: kept like a server by everyone you call into it" onclick={() => { ui.newGroup = true; }}><Icon name="plus" size={16} />New group</button>
       </div>
     </div>
 
@@ -136,8 +153,10 @@
       <input class="search" type="search" bind:value={query} placeholder="Search friends" autocomplete="off" spellcheck="false" aria-label="Search friends" />
       {#if !s.friends.length}<p class="hint">No friends yet. Use Add a Friend, and send them your code with View Code.</p>{/if}
       {#if s.friends.length && !shown.length}<p class="hint">No friend matches that name.</p>{/if}
+      {#if picking}<p class="hint">Pick the friends to call. Friends who are offline cannot be picked.</p>{/if}
       {#each shown as f (f.key)}
         <div class="person">
+          {#if picking}<input type="checkbox" class="pick" value={f.key} bind:group={picked} disabled={!canPick(f)} aria-label="Add {label(f)} to the group call" />{/if}
           <button class="hit" title="Open profile" onclick={() => (card = f.key)}>
             <span class="face"><Avatar name={label(f)} size={36} src={pictureOf(f.key, f.hash)} /><span class="pip" class:on={f.online}></span></span>
             <span class="who">
@@ -145,13 +164,19 @@
               <span>{f.status === 'pending' ? 'Waiting for them to accept' : f.online ? 'Online' : s.running ? 'Offline' : 'Go online to see who is here'}</span>
             </span>
           </button>
-          {#if f.status === 'friend'}
+          {#if f.status === 'friend' && !picking}
             <button class="btn primary" disabled={!f.online || inCall} aria-label="Call {label(f)}" title="Call" onclick={() => p2p.callFriend(f.key)}><Icon name="phone" size={16} />{#if !panel}Call{/if}</button>
           {/if}
           <button class="icon-btn" aria-label="Rename" title="Rename" onclick={() => rename(f.key, f.name)}><Icon name="pen" size={16} /></button>
           <button class="icon-btn" aria-label="Remove" title="Remove" onclick={() => remove(f.key, label(f))}><Icon name="trash" size={16} /></button>
         </div>
       {/each}
+      {#if picking}
+        <div class="row">
+          <button class="btn" onclick={() => { picking = false; picked = []; }}>Cancel</button>
+          <button class="btn primary" disabled={!picked.length || inCall} onclick={startGroup}><Icon name="users" size={16} />Start group call{picked.length ? ` (${picked.length + 1})` : ''}</button>
+        </div>
+      {/if}
     </section>
   {/if}
 {/snippet}
@@ -190,6 +215,7 @@
   .head h3 { margin: 0; }
   .actions { display: flex; gap: 8px; margin-left: auto; }
   .back { margin-bottom: 4px; }
+  .pick { flex: none; }
   .search { width: 100%; box-sizing: border-box; margin-bottom: 6px; }
   section { margin-top: 18px; }
   h3 { margin: 0 0 8px; font-size: 12px; font-weight: 650; letter-spacing: 0.06em; text-transform: uppercase; color: var(--text-faint); }

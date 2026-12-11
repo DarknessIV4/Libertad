@@ -38,6 +38,17 @@ Open **Friends** on the start screen, choose **View Code**, and send your code t
 - **Strangers can only send a request.** Declining blocks that code, and you can turn requests off completely.
 - **Inside a call:** mute and deafen, a call chat, screen share, camera and Watch Together, each draggable into its own window.
 
+### Group calls
+
+Choose **Group call** in Friends, pick the friends who are online, and start. Friends get a ring and join with one tap, and you can invite more people from inside the call. There is no server: the call runs over the same peer to peer network as friend calls.
+
+- **One member's device carries the call.** Every voice frame is end-to-end encrypted (MLS, with ChaCha20-Poly1305 for each frame), so the member who relays cannot hear it. The relay does see your IP address, who speaks and when, and members can see each other's IP addresses. A note says this once before your first group call. The call window always shows who relays.
+- **Who relays is chosen by the call**, by upload speed, and a metered or low-battery device is avoided. If that member leaves, another takes over. If nobody can carry more people, the call says how many can join, or that nobody else can.
+- **Settings, Voice:** "Relay for others" and a maximum upload speed (shared with the screen share swarm, group calls first), and an optional list of DHT bootstrap nodes of your own for a network that blocks the default ones. A change to the list applies the next time you go online.
+- **In the call:** a volume and a mute of your own for each person, mute and deafen, and, for whoever started it, removing someone, inviting more, and ending the call for everyone. The bar drags into its own window like a friend call. On Android there is a call screen, and the foreground service keeps the call alive.
+
+Group calls have been tested in simulation and between local test instances on a local network, not yet with real people over the internet. Calls of up to 100 people are what the code allows; the room's real limit is what the relays' upload can carry, and the call says so.
+
 ## Get started
 
 1. **Download Libertad** from the [releases page](https://github.com/DarknessIV4/Libertad/releases) and install it (the AppImage might require fuse2).
@@ -100,7 +111,7 @@ The Android version is **Up Do date** with the desktop version. It is the same a
 - Screen, window or camera as the source, with sound from one program or the whole system (Linux: PipeWire).
 - Host limits for bitrate, height and FPS; viewers can lower their own further. Hardware encoding when your GPU has an encoder.
 - Watch several shares at once, pop any stream into its own window, zoom, save the current frame.
-- Watch Together sources: YouTube (search and sign-in), local files, torrents (Torrentio search, magnet links, queues). Files the browser can not play are converted on the fly with ffmpeg.
+- Watch Together sources: YouTube (search and sign-in), local files, torrents (search through the torrent providers you add in Settings > Add-Ons, magnet links, queues). Files the browser can not play are converted on the fly with ffmpeg.
 - Subtitles from OpenSubtitles, playback speed, and a memo of the last shows watched.
 
 </details>
@@ -158,8 +169,8 @@ Files go directly between Libertad users over encrypted WebRTC, with no file hos
 - Finish the Android version: new UI.
 - System-wide push to talk and whisper/shout
 - Rich chat between Libertad users: replies, reactions, typing indicators
-- Better file sharing and screen sharing (every extra viewer currently splits your upload)
-- Group calls and chats independent from Mumble servers
+- Better file sharing and screen sharing (every extra viewer currently splits your upload). AV1 (used when your graphics card can encode it) and sharing a stream between viewers (up to 16 viewers by default, changeable in the Share dialog) are on by default but experimental: tested in simulation and one browser, not yet with real groups. Both can be turned off in the Share dialog
+- Group chats independent from Mumble servers
 - More polish and quality-of-life improvements
 
 ## For developers

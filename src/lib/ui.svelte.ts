@@ -7,10 +7,15 @@ export interface PromptRequest {
   // The label of the button that closes without confirming (default "Cancel")
   cancel?: string;
   danger?: boolean;
-  input?: 'text' | 'password' | 'none';
+  // multiline: a box for several lines (Enter is a new line, Ctrl or Cmd with Enter saves)
+  input?: 'text' | 'password' | 'multiline' | 'none';
   initial?: string;
   text?: string;
-  onsubmit: (value: string) => void;
+  // The most characters the box takes (multiline)
+  maxlength?: number;
+  // A checkbox under the text; its state is the second argument of onsubmit
+  option?: { label: string; note?: string; initial: boolean };
+  onsubmit: (value: string, option?: boolean) => void;
   // Closed without confirming
   oncancel?: () => void;
 }
@@ -33,8 +38,16 @@ class Ui {
   quickAudio = $state<{ kind: 'input' | 'output'; x: number; y: number } | null>(null);
   // Sound of the screen share, from right-clicking (or holding, on a phone) the screen button while sharing
   shareSound = $state<{ x: number; y: number } | null>(null);
-  settingsTab = $state<'voice' | 'sounds' | 'appearance' | 'accessibility' | 'files' | 'system' | 'developer' | 'devices' | 'identities'>('voice');
+  settingsTab = $state<'quick' | 'voice' | 'groups' | 'sounds' | 'appearance' | 'accessibility' | 'files' | 'addons' | 'system' | 'developer' | 'devices' | 'identities' | 'voice-input' | 'themes' | 'interface' | 'shortcuts' | 'networking' | 'accounts'>('quick');
   publicServers = $state(false);
+  // The New group window
+  newGroup = $state(false);
+  // The choice between Call Everyone and Start Call for a saved group (its id)
+  callChoice = $state<string | null>(null);
+  // The group whose Roles window is open (its id)
+  groupRoles = $state<string | null>(null);
+  // A group whose Invite picker is to be opened (from the group's menu); the member list takes it and clears it
+  groupInvite = $state<string | null>(null);
   serverInfo = $state(false);
   // Image shown large (clicked in the chat or in a description)
   image = $state<string | null>(null);

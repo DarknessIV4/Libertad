@@ -24,11 +24,30 @@ export function registerFileStore(): void {
   store.sweep().catch(() => {});
 
   // Asks where to save, then makes the file there; nothing is fetched if this says no
-  ipcMain.handle('files:begin', async (e, id: unknown, name: unknown, size: unknown, hash: unknown) => {
+  // pieceBytes (optional) turns on the journal. A download that was stopped earlier is picked up from where it was,
+  // into the file the person chose then, without asking again.
+  ipcMain.handle('files:begin', async (e, id: unknown, name: unknown, size: unknown, hash: unknown, pieceBytes?: unknown) => {
     if (!okStr(id, 64) || !okNum(size) || size < 1 || !okStr(hash, 128)) throw new Error('bad request');
+    const c = okNum(pieceBytes) && pieceBytes > 0 && pieceBytes <= 16 * 1024 * 1024 ? pieceBytes : undefined;
+    if (c) {
+      const again = await store.resume(id, size, hash, c);
+      if (again) return again;
+    }
     const place = await pickPlace(e, name);
     if (!place) return { ok: false, reason: 'canceled' };
-    return store.begin(id, place, size, hash);
+    return store.begin(id, place, size, hash, c);
+  });
+  ipcMain.handle('files:checkpoint', (_e, id: unknown, pieces: unknown, digests: unknown) => {
+    if (!okStr(id, 64) || !Array.isArray(pieces) || pieces.length > 65536 || !pieces.every(okNum) || !(digests instanceof Uint8Array)) throw new Error('bad checkpoint');
+    return store.checkpoint(id, pieces, digests);
+  });
+  ipcMain.handle('files:verify', (_e, id: unknown) => {
+    if (!okStr(id, 64)) throw new Error('bad request');
+    return store.verify(id);
+  });
+  ipcMain.handle('files:suspend', (_e, id: unknown) => {
+    if (!okStr(id, 64)) throw new Error('bad request');
+    return store.suspend(id);
   });
   ipcMain.handle('files:write', (_e, id: unknown, offset: unknown, bytes: unknown) => {
     if (!okStr(id, 64) || !okNum(offset) || !(bytes instanceof Uint8Array) || bytes.byteLength > MAX_IO) throw new Error('bad write');

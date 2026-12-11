@@ -43,6 +43,7 @@ export type CallMethod =
   | 'identities.bundleOut'
   | 'identities.importBundle'
   | DevicesCall
+  | DeveloperCall
   | 'open'
   | 'udpClientNonce'
   | 'native.link'
@@ -51,6 +52,18 @@ export type CallMethod =
 
 // Linked devices (the desktop app's `devices` IPC; see mobile/nodejs/src/devices.ts)
 export type DevicesCall = 'devices.state' | 'devices.start' | 'devices.add' | 'devices.remove' | 'devices.rename' | 'devices.send';
+
+// Settings > Developer (the desktop app's `developer` IPC, the part a phone has; see mobile/nodejs/src/developer.ts)
+export type DeveloperCall =
+  | 'developer.report'
+  | 'developer.live'
+  | 'developer.activity'
+  | 'developer.storage'
+  | 'developer.crashes'
+  | 'developer.logTail'
+  | 'developer.logText'
+  | 'developer.setVerbose'
+  | 'developer.dhtInfo';
 
 // Friends and calls over HyperDHT (the desktop app's `p2p` IPC; see mobile/nodejs/src/p2p.ts). Pictures and call packets travel as base64.
 export type P2pCall =
@@ -71,17 +84,50 @@ export type P2pCall =
   | 'p2p.decline'
   | 'p2p.hangUp'
   | 'p2p.sendChat'
+  | 'p2p.groupStart'
+  | 'p2p.groupInvite'
+  | 'p2p.groupAccept'
+  | 'p2p.groupDecline'
+  | 'p2p.groupLeave'
+  | 'p2p.groupEnd'
+  | 'p2p.groupKick'
+  | 'p2p.sgCreate'
+  | 'p2p.sgForget'
+  | 'p2p.sgHistory'
+  | 'p2p.sgShare'
+  | 'p2p.sgSendImage'
+  | 'p2p.sgImage'
+  | 'p2p.sgRename'
+  | 'p2p.sgCall'
+  | 'p2p.sgJoin'
+  | 'p2p.sgInvite'
+  | 'p2p.sgFriendRequest'
+  | 'p2p.sgRoles'
+  | 'p2p.sgMod'
+  | 'p2p.sgSend'
+  | 'p2p.sgEdit'
+  | 'p2p.sgDelete'
+  | 'p2p.sgClear'
+  | 'p2p.sgMessages'
+  | 'p2p.sgRead'
+  | 'p2p.sgTyping'
+  | 'p2p.groupDevice'
+  | 'p2p.groupLoad'
+  | 'p2p.setBootstrap'
+  | 'p2p.networkChanged'
   | 'p2p.upload'
   | 'p2p.setProfile'
   | 'p2p.setPictureLimit'
   | 'p2p.profile'
   | 'p2p.profileBytes'
-  | 'p2p.sendSignal';
+  | 'p2p.sendSignal'
+  | 'p2p.sendGroupSignal';
 
 // Torrent Together (the desktop app's `torrent` IPC, plus `inspectFile` and `subtitleUrl` for phones; see mobile/nodejs/src/torrent.ts)
 export type TorrentCall =
   | 'torrent.inspect'
   | 'torrent.inspectFile'
+  | 'torrent.absoluteEpisode'
   | 'torrent.play'
   | 'torrent.stats'
   | 'torrent.stop'
@@ -94,7 +140,8 @@ export type TorrentCall =
 
 // Messages that are not answered (the Electron app's ipcRenderer.send)
 // p2pMute: my mute and deafen in the friend call; p2pAudio: one Opus frame of it
-export type CastMethod = 'send' | 'close' | 'udpSetup' | 'udpNonce' | 'udpSend' | 'p2pMute' | 'p2pAudio';
+// p2pGroupAudio: my Opus frames in a group call, those of one 20 ms tick together: GroupAudioOut[]
+export type CastMethod = 'send' | 'close' | 'udpSetup' | 'udpNonce' | 'udpSend' | 'p2pMute' | 'p2pAudio' | 'p2pGroupAudio';
 
 // What a connection reports, the same events the Electron app's preload API has
 export type EventName = 'secure' | 'data' | 'close' | 'udpVoice' | 'udpState' | 'udpResync';
@@ -106,7 +153,11 @@ export interface EventMsg { name: EventName; connId: string; args: unknown[] }
 
 // What the friend network reports (not tied to a connection): the state, the friend's audio frames and call setup messages
 // (bytes as base64), and a ping that a friend's profile changed, and a line from the device an identity is being received from (null: the link closed), and the linked devices (their state; a line from one of them: key, text)
-export type P2pEventName = 'state' | 'audio' | 'signal' | 'profile' | 'pair' | 'devicesState' | 'devicesLine';
+export type P2pEventName = 'state' | 'audio' | 'groupAudio' | 'sgChat' | 'sgTyping' | 'signal' | 'groupSignal' | 'profile' | 'pair' | 'devicesState' | 'devicesLine';
+// A group call's audio crosses the channel in batches, one per 20 ms tick (a JSON message with base64 for each packet is costly at
+// 150 or more a second): what the phone's backend hands the page (GroupAudioIn[]) and the page the backend (GroupAudioOut[])
+export interface GroupAudioIn { id: number; frame: number; last: boolean; b64: string }
+export interface GroupAudioOut { frame: number; last: boolean; level: number; b64: string }
 export interface P2pEventMsg { name: P2pEventName; args: unknown[] }
 
 // What `identities.exportP12` answers with: the page saves the file (Android has no save dialog in Node)

@@ -52,7 +52,9 @@ const fakeService: ConnectionService = {
   setImmersive: async () => ({}),
   diagnose: async () => ({ sdk: 35, release: '15', device: 'test' }),
   openSettings: async () => {},
-  setSpeakerphone: async () => { /* not under test */ }
+  setSpeakerphone: async () => { /* not under test */ },
+  setBackground: async () => {},
+  launchInfo: async () => ({ background: false, keepOnline: false })
 };
 
 async function until(done: () => boolean, ms = 3000, what = 'the service'): Promise<void> {

@@ -1,4 +1,5 @@
 <script lang="ts">
+  import Help from './Help.svelte';
   import { store } from '../lib/settings.svelte.ts';
   import { desktop } from '../lib/native.ts';
   import { SHORTCUTS, comboOf, problemWith, setShortcut, show, shortcutState, type ShortcutId } from '../lib/shortcuts.svelte.ts';
@@ -39,8 +40,13 @@
   });
 </script>
 
-<h3>Keyboard shortcuts</h3>
-<p class="help">Click a shortcut, then press the keys you want. Press Escape to cancel.</p>
+<div class="hfield head">
+  <h3>Keyboard shortcuts</h3>
+  <Help>
+    <p>Click a shortcut, then press the keys you want. Press Escape to cancel.</p>
+    <p>Full screen and Pop-out act on the picture shown on the stage; while one is in full screen, the shortcut leaves it.</p>
+  </Help>
+</div>
 <ul class="keys">
   {#each rows as r (r.id)}
     {@const combo = s.shortcuts[r.id]}
@@ -59,13 +65,14 @@
   {/each}
 </ul>
 {#if message}<p class="problem" role="alert">{message}</p>{/if}
-<p class="help">Full screen and Pop-out act on the picture shown on the stage; while one is in full screen, the shortcut leaves it.</p>
 {#if desktop}
-  <label class="check"><input type="checkbox" bind:checked={s.shortcutsGlobal} onchange={() => store.saveSettings()} /> Also work when Libertad is in the background</label>
-  <p class="help">The keys then belong to Libertad on the whole computer, so other programs no longer get them.</p>
-  {#if s.shortcutsGlobal && shortcutState.wayland}
-    <p class="help">This desktop uses Wayland, which decides for itself whether an app may listen for keys in the background, and may not offer it. The shortcuts always work while Libertad is in front.</p>
-  {/if}
+  <div class="hrow">
+    <label class="check"><input type="checkbox" bind:checked={s.shortcutsGlobal} onchange={() => store.saveSettings()} /> Also work when Libertad is in the background</label>
+    <Help>
+      <p>The keys then belong to Libertad on the whole computer, so other programs no longer get them.</p>
+      {#if s.shortcutsGlobal && shortcutState.wayland}<p>This desktop uses Wayland, which decides for itself whether an app may listen for keys in the background, and may not offer it. The shortcuts always work while Libertad is in front.</p>{/if}
+    </Help>
+  </div>
 {/if}
 
 <style>

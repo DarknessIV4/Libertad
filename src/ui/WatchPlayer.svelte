@@ -115,6 +115,15 @@
     subsOpen = voiceOpen = speedOpen = false;
     swallowClick(e);
   }
+  // A subtitle file from this computer: it plays here, and the others in the party get it too, until the episode is over
+  async function addOwnSubtitle(f: File) {
+    const text = await tp.loadFile(f);
+    if (text == null) return;
+    const why = await watchTogether.shareSubtitle(f.name, text);
+    if (why) tp.subError = why;
+  }
+  // What the party holds shows in this menu; an empty list (the episode is over) takes it away again
+  $effect(() => { tp.setShared(watchTogether.sharedSubs); });
   function pickSub(id: string) {
     // Picking the one that is already on opens and closes its menu
     if (id !== 'off' && tp.chosen === id) { subAdjust = !subAdjust; return; }
@@ -179,7 +188,8 @@
     tEnded = false;
     // The memo is this person's own: it is set when they start watching, as host or as a joiner
     untrack(() => watchMemo.record(meta.fileName || meta.name));
-    const onEnded = () => { tEnded = true; };
+    // The episode or movie is over: the subtitles people added for it are let go (the next episode or the end of the party does it too)
+    const onEnded = () => { tEnded = true; watchTogether.clearSharedSubs(); };
     const onAgain = () => { tEnded = false; };
     video.addEventListener('ended', onEnded);
     video.addEventListener('playing', onAgain);
@@ -306,7 +316,7 @@
   // Download the whole file the host plays, through the file transfer (asks where to save it)
   const share = $derived(watchTogether.party?.fileShare ?? null);
   const dl = $derived(share ? files.transfers[share.i] : undefined);
-  const dlBusy = $derived(dl?.state === 'finding' || dl?.state === 'loading');
+  const dlBusy = $derived(dl?.state === 'finding' || dl?.state === 'loading' || dl?.state === 'paused');
   const dlPct = $derived(share && dl?.state === 'loading' ? Math.min(99, Math.floor(dl.got / share.s * 100)) : 0);
   let wantSave = false;
   $effect(() => { const m = share; if (m) untrack(() => files.check(m)); });
@@ -444,7 +454,7 @@
 
 {#snippet speedMenu()}
   {#if speedOpen}
-    <div class="subs speeds" role="dialog" aria-label="Playback speed" ondblclick={stop}>
+    <div class="subs speeds" role="dialog" tabindex="-1" aria-label="Playback speed" ondblclick={stop}>
       {#each RATES as r (r)}
         <button class="opt" class:sel={rate === r} aria-pressed={rate === r} onclick={() => pickRate(r)}>{r === 1 ? 'Normal' : rateLabel(r)}</button>
       {/each}
@@ -498,7 +508,7 @@
     {/if}
     {#if share && !watchTogether.isHost}
       <button use:tip class="ctl dl" onclick={download} aria-label={dlBusy ? 'Stop downloading' : 'Download the video'}
-        title={dlBusy ? `Downloading ${dlPct}% (click to stop)` : dl?.state === 'ready' ? (dl.saved ? `Saved as ${dl.saved}` : 'Save the video') : dl?.state === 'failed' ? `${dl.error} (click to try again)` : `Download the whole video (${share.n})`}>
+        title={dl?.state === 'paused' ? 'Paused: nobody is sending it right now (click to stop)' : dlBusy ? `Downloading ${dlPct}% (click to stop)` : dl?.state === 'ready' ? (dl.saved ? `Saved as ${dl.saved}` : 'Save the video') : dl?.state === 'failed' ? `${dl.error} (click to try again)` : `Download the whole video (${share.n})`}>
         {#if dlBusy}<span class="pct">{dlPct}%</span>{/if}
         <Icon name={dlBusy ? 'x' : 'download'} size={18} />
       </button>
@@ -565,7 +575,7 @@
               onpointerdown={subDown} onpointermove={subMove} onpointerup={subUp} onpointercancel={subUp}>{@html tp.shown}</div>
           {/if}
           {#if subsOpen}
-            <div class="subs" role="dialog" aria-label="Subtitles" ondblclick={stop}>
+            <div class="subs" role="dialog" tabindex="-1" aria-label="Subtitles" ondblclick={stop}>
               <button class="opt" class:sel={tp.chosen === 'off'} onclick={() => pickSub('off')}>Off</button>
               {#each tp.embedded as t, i (t.number)}
                 {@const id = `emb:${t.number}`}
@@ -581,18 +591,25 @@
                 </button>
                 {#if tp.chosen === s.id && subAdjust}{@render look()}{/if}
               {/each}
+              {#each tp.shared as x (x.id)}
+                {@const sid = `shared:${x.id}`}
+                <button class="opt" class:sel={tp.chosen === sid} aria-expanded={tp.chosen === sid ? subAdjust : undefined} onclick={() => pickSub(sid)}>
+                  {x.name}<span class="src">({x.mine ? 'Shared by you' : 'Shared in the party'})</span>
+                </button>
+                {#if tp.chosen === sid && subAdjust}{@render look()}{/if}
+              {/each}
               {#if tp.chosen.startsWith('emb:') && tp.scan.state === 'running'}<p class="note" aria-live="polite">Reading the subtitles from the video... {Math.round(tp.scan.progress * 100)}%</p>{/if}
               {#if tp.subsState === 'searching'}<p class="note">Looking for subtitles...</p>
-              {:else if !tp.subs.length && !tp.embedded.length}<p class="note">No subtitles were found for this video. Try its English title or IMDb id below.</p>{/if}
+              {:else if !tp.subs.length && !tp.embedded.length && !tp.shared.length}<p class="note">No subtitles were found for this video. Try its English title or IMDb id below.</p>{/if}
               {#if tp.subError}<p class="note err">{tp.subError}</p>{/if}
               <form class="find" onsubmit={e => { e.preventDefault(); void tp.search(subQuery); }}>
                 <input bind:value={subQuery} placeholder="Title or IMDb id (tt...)" aria-label="Search subtitles by title or IMDb id" maxlength="200" />
                 <button class="opt" type="submit" disabled={!subQuery.trim() || tp.subsState === 'searching'}>Search</button>
               </form>
-              <button class="opt" class:sel={tp.chosen === 'file'} onclick={() => { subAdjust = true; subFile?.click(); }}>From a file...{#if tp.chosen === 'file'}<span class="src">(File)</span>{/if}</button>
+              <button class="opt" class:sel={tp.chosen === 'file'} onclick={() => { subAdjust = true; subFile?.click(); }}>From a file...{#if tp.chosen === 'file'}<span class="src">(File{watchTogether.party?.meta.mode === 3 ? ', shared with the party' : ''})</span>{/if}</button>
               {#if tp.chosen === 'file' && subAdjust}{@render look()}{/if}
               <input bind:this={subFile} type="file" accept=".srt,.vtt,text/vtt,application/x-subrip" hidden
-                onchange={e => { const f = e.currentTarget.files?.[0]; if (f) void tp.loadFile(f); e.currentTarget.value = ''; }} />
+                onchange={e => { const f = e.currentTarget.files?.[0]; e.currentTarget.value = ''; if (f) void addOwnSubtitle(f); }} />
               <div class="delay">
                 <span>Delay</span>
                 <button class="ctl" onclick={() => tp.setDelay(tp.delayMs - 500)} aria-label="Show subtitles 0.5 seconds earlier">-</button>
@@ -602,7 +619,7 @@
             </div>
           {/if}
           {#if voiceOpen}
-            <div class="subs" role="dialog" aria-label="Voice" ondblclick={stop}>
+            <div class="subs" role="dialog" tabindex="-1" aria-label="Voice" ondblclick={stop}>
               {#each tp.audio as a (a.index)}
                 <button class="opt" class:sel={a.on} aria-pressed={a.on} onclick={() => tp.setAudio(a.index)}>
                   {a.label}{#if a.detail}<span class="src">({a.detail})</span>{/if}

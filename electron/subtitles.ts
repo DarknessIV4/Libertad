@@ -1,7 +1,11 @@
 import { net } from 'electron';
+import { gunzipSync } from 'node:zlib';
+import { searchPodnapisi } from './providers.ts';
+import { isZip, unzipSubtitle } from './zip.ts';
+import { downloadCom, searchCom, SCHEME as COM } from './opensubtitles-com.ts';
 import {
-  decodeSubtitle, normLang, parseReleaseName, parseSubtitles, readQuery, subtitlesPath,
-  type Cue, type ReleaseName, type SubtitleOption
+  absoluteToSeasonEpisode, decodeSubtitle, looksLikeAnime, normLang, parseReleaseName, parseSubtitles, readQuery, isGzip, legacySearchPath, parseLegacyRows, seasonEpisodeToAbsolute, seasonSizes, splitByProbing, subtitlesPath,
+  type Cue, type EpisodeEntry, type ReleaseName, type ShowMeta, type SubtitleOption
 } from '../src/core/subtitles.ts';
 
 // The same two services Stremio's player asks: the OpenSubtitles addon (which answers a file hash
@@ -10,7 +14,10 @@ const ADDON = 'https://opensubtitles-v3.strem.io';
 const CINEMETA = 'https://v3-cinemeta.strem.io';
 
 const MAX_SUBTITLE_BYTES = 3 * 1024 * 1024;
+const LEGACY = 'https://rest.opensubtitles.org';
+const LEGACY_UA = 'TemporaryUserAgent'; // the public search accepts this name without an account
 const PER_LANGUAGE = 5;
+const PER_LANGUAGE_COM = 8; // the OpenSubtitles.com catalogue is large: a few more of each language
 
 // Only public web addresses: an address in a list from the network never reaches this computer's own services
 export function isPublicUrl(raw: string, allowHttp = false): boolean {
@@ -22,24 +29,58 @@ export function isPublicUrl(raw: string, allowHttp = false): boolean {
   return !/(^|\.)(localhost|local|internal|lan|home|corp)$/.test(h);
 }
 
+// One request with no redirect followed: the answer, or the address it points to. Electron's net.fetch with `redirect: 'manual'`
+// throws "Redirect was cancelled" instead of returning the redirect, so on the desktop net.request is used, which reports it as an
+// event. The phone's backend has only Node's fetch (see mobile/nodejs/src/electron-shim.ts), whose manual mode works.
+interface Hop { status: number; location: string | null; declared: number; bytes: Uint8Array | null }
+function hop(target: string, maxBytes: number, ms: number, headers?: Record<string, string>, init?: { method: string; body: string }): Promise<Hop> {
+  const request = (net as unknown as { request?: (o: object) => any }).request;
+  if (typeof request !== 'function') {
+    return net.fetch(target, { redirect: 'manual', headers, ...init, signal: AbortSignal.timeout(ms) }).then(async res => {
+      if (res.status >= 300 && res.status < 400) return { status: res.status, location: res.headers.get('location'), declared: 0, bytes: null };
+      if (!res.ok) return { status: res.status, location: null, declared: 0, bytes: null };
+      return { status: res.status, location: null, declared: Number(res.headers.get('content-length') ?? 0), bytes: new Uint8Array(await res.arrayBuffer()) };
+    });
+  }
+  return new Promise<Hop>((resolve, reject) => {
+    const req = request({ url: target, method: init?.method ?? 'GET', redirect: 'manual' });
+    for (const [k, v] of Object.entries(headers ?? {})) req.setHeader(k, v);
+    const timer = setTimeout(() => { req.abort(); reject(new Error('The operation was aborted due to timeout')); }, ms);
+    const done = (fn: () => void) => { clearTimeout(timer); fn(); };
+    req.on('redirect', (status: number, _method: string, url: string) => { req.abort(); done(() => resolve({ status, location: url, declared: 0, bytes: null })); });
+    req.on('error', (e: Error) => done(() => reject(e)));
+    req.on('response', (res: any) => {
+      const declared = Number([res.headers['content-length']].flat()[0] ?? 0);
+      if (res.statusCode >= 400 || declared > maxBytes) { req.abort(); done(() => resolve({ status: res.statusCode, location: null, declared, bytes: null })); return; }
+      const chunks: Buffer[] = [];
+      let total = 0;
+      res.on('data', (c: Buffer) => { total += c.length; if (total > maxBytes) { req.abort(); done(() => reject(new Error('The file is too large'))); } else chunks.push(c); });
+      res.on('end', () => done(() => resolve({ status: res.statusCode, location: null, declared, bytes: new Uint8Array(Buffer.concat(chunks)) })));
+      res.on('error', (e: Error) => done(() => reject(e)));
+    });
+    if (init?.body) req.write(init.body);
+    req.end();
+  });
+}
+
 // A fetch that follows redirects only to public addresses, with a time limit and a size limit
 export async function fetchLimited(url: string, maxBytes: number, ms: number, allowHttp = false, headers?: Record<string, string>, init?: { method: string; body: string }): Promise<Uint8Array> {
   let target = url;
-  for (let hop = 0; hop < 4; hop++) {
+  let body = init;
+  for (let n = 0; n < 5; n++) {
     if (!isPublicUrl(target, allowHttp)) throw new Error('This address is not allowed');
-    const res = await net.fetch(target, { redirect: 'manual', headers, ...init, signal: AbortSignal.timeout(ms) });
+    const res = await hop(target, maxBytes, ms, headers, body);
     if (res.status >= 300 && res.status < 400) {
-      const next = res.headers.get('location');
-      if (!next) throw new Error('Bad redirect');
-      target = new URL(next, target).toString();
+      if (!res.location) throw new Error('Bad redirect');
+      const next = new URL(res.location, target).toString();
+      console.log('[subtitles] redirected:', new URL(target).host, '->', new URL(next).host);
+      target = next;
+      if (res.status !== 307 && res.status !== 308) body = undefined; // 301-303 turn into a plain GET
       continue;
     }
-    if (!res.ok) throw new Error(`The server answered ${res.status}`);
-    const declared = Number(res.headers.get('content-length') ?? 0);
-    if (declared > maxBytes) throw new Error('The file is too large');
-    const buf = new Uint8Array(await res.arrayBuffer());
-    if (buf.byteLength > maxBytes) throw new Error('The file is too large');
-    return buf;
+    if (res.status < 200 || res.status >= 300 || !res.bytes) throw new Error(res.declared > maxBytes ? 'The file is too large' : `The server answered ${res.status}`);
+    if (res.bytes.byteLength > maxBytes) throw new Error('The file is too large');
+    return res.bytes;
   }
   throw new Error('Too many redirects');
 }
@@ -193,6 +234,60 @@ export async function resolveShowIds(rel: ReleaseName, episode: boolean): Promis
   return { imdb, kitsu, show: name };
 }
 
+// Cinemeta lists every episode of a show (the same list Stremio shows), with the season IMDb files it under
+interface SeriesMeta extends ShowMeta { videos?: EpisodeEntry[] }
+const metaCache = new Map<string, Promise<SeriesMeta | null>>();
+function seriesMeta(imdb: string): Promise<SeriesMeta | null> {
+  let hit = metaCache.get(imdb);
+  if (!hit) {
+    hit = getJson<{ meta?: SeriesMeta }>(`${CINEMETA}/meta/series/${imdb}.json`).then(r => r?.meta ?? null);
+    metaCache.set(imdb, hit);
+    // A failed answer is not kept: the next try may work
+    void hit.then(m => { if (!m) metaCache.delete(imdb); });
+  }
+  return hit;
+}
+
+// Where IMDb files a straight-through episode number, found by asking the addon; remembered, because it takes a few requests
+const splitCache = new Map<string, Promise<{ season: number; episode: number } | null>>();
+function imdbSplit(imdb: string, absolute: number) {
+  const key = `${imdb}:${absolute}`;
+  let hit = splitCache.get(key);
+  if (!hit) {
+    const has = async (season: number, episode: number) => {
+      const r = await getJson<{ subtitles?: unknown[] }>(ADDON + subtitlesPath('series', `${imdb}:${season}:${episode}`, {}), undefined, undefined, 6000);
+      return (r?.subtitles?.length ?? 0) > 0;
+    };
+    hit = splitByProbing(absolute, has).then(r => {
+      console.log('[subtitles] IMDb split found by asking the addon:', absolute, '->', r ? `S${r.season}E${r.episode}` : 'not found');
+      return r;
+    });
+    splitCache.set(key, hit);
+    void hit.then(r => { if (!r) splitCache.delete(key); });
+  }
+  return hit;
+}
+
+async function seasonEpisodeOf(imdb: string, absolute: number) {
+  return absoluteToSeasonEpisode((await seriesMeta(imdb))?.videos ?? [], absolute);
+}
+
+// The straight-through number of the episode a file is (52 for Black Clover S02E01), for showing to the person.
+// A file that already counts straight through ("Show - 52", or season 1) is returned as it is; so is any show that is not
+// an anime: "The Office S02E01" stays season 2. null when it cannot be told.
+export async function absoluteEpisodeOf(filename: string): Promise<number | null> {
+  const rel = parseReleaseName(filename);
+  if (rel.episode == null) return null;
+  if ((rel.season ?? 1) <= 1) return rel.episode;
+  const imdb = await imdbIdOf(rel.title, rel.year, 'series');
+  const meta = imdb ? await seriesMeta(imdb) : null;
+  if (!imdb || !meta) return null;
+  const anime = looksLikeAnime(meta);
+  const absolute = anime ? seasonEpisodeToAbsolute(meta.videos ?? [], rel.season!, rel.episode) : null;
+  console.log('[subtitles] absolute episode of', filename, '| imdb', imdb, '| anime:', anime, '->', absolute);
+  return absolute;
+}
+
 // `query` is what the person typed when the file's own name found nothing
 export async function findSubtitles(q: { filename: string; size: number; hash: string | null; query?: string }): Promise<SubtitleOption[]> {
   const fileRel = parseReleaseName(q.filename);
@@ -206,7 +301,23 @@ export async function findSubtitles(q: { filename: string; size: number; hash: s
   const extra = { hash: q.hash, size: q.size, filename: q.filename };
 
   const asked: string[] = [];
-  if (imdb) asked.push(subtitlesPath(type, type === 'series' ? `${imdb}:${rel.season ?? 1}:${rel.episode}` : imdb, extra));
+  if (imdb && type === 'series' && rel.episode != null) {
+    // IMDb's own season and episode first when the number counts straight through, then the file's own reading
+    const ids = [`${imdb}:${rel.season ?? 1}:${rel.episode}`];
+    const meta = await seriesMeta(imdb);
+    const videos = meta?.videos ?? [];
+    const mapped = (rel.season ?? 1) === 1 ? absoluteToSeasonEpisode(videos, rel.episode) : null;
+    // Says which case this is: no list at all, a list that keeps everything in season 1, or one split like IMDb's
+    console.log('[subtitles] episode list of', imdb, ':', meta ? `${videos.length} entries, episodes per season ${JSON.stringify(seasonSizes(videos))}` : 'not received',
+      '| anime:', meta ? looksLikeAnime(meta) : '?', '| absolute', rel.episode, '->', mapped ? `S${mapped.season}E${mapped.episode}` : 'no such episode');
+    if (mapped) ids.unshift(`${imdb}:${mapped.season}:${mapped.episode}`);
+    for (const id of new Set(ids)) asked.push(subtitlesPath('series', id, extra));
+    // Found under IMDb, so Kitsu was never asked: an anime is filed there by its straight-through number
+    if (!kitsu && meta && looksLikeAnime(meta)) {
+      kitsu = (await findShow(rel.title))?.kitsu ?? null;
+      console.log('[subtitles] kitsu id looked up for the anime:', kitsu);
+    }
+  } else if (imdb) asked.push(subtitlesPath(type, type === 'series' ? `${imdb}:${rel.season ?? 1}:${rel.episode}` : imdb, extra));
   if (kitsu) asked.push(subtitlesPath('series', rel.episode != null ? `kitsu:${kitsu}:${rel.episode}` : `kitsu:${kitsu}`, extra));
   // The file's own hash, too: a wrong title match must not hide the subtitles made for exactly this file
   if (q.hash) asked.push(subtitlesPath('movie', 'tt0', extra));
@@ -216,23 +327,103 @@ export async function findSubtitles(q: { filename: string; size: number; hash: s
   const seen = new Set<string>();
   const perLang = new Map<string, number>();
   const out: SubtitleOption[] = [];
-  for (const path of asked) {
-    const r = await getJson<{ subtitles?: { id?: unknown; url?: unknown; lang?: unknown }[] }>(ADDON + path);
-    console.log('[subtitles] asked', path.slice(0, 120), '->', r ? `${r.subtitles?.length ?? 0} found` : 'no answer');
-    for (const s of r?.subtitles ?? []) {
-      if (typeof s.url !== 'string' || typeof s.lang !== 'string' || !isPublicUrl(s.url) || seen.has(s.url)) continue;
+  const collect = async (paths: string[]) => {
+    for (const path of paths) {
+      const r = await getJson<{ subtitles?: { id?: unknown; url?: unknown; lang?: unknown }[] }>(ADDON + path);
+      console.log('[subtitles] asked', path.slice(0, 120), '->', r ? `${r.subtitles?.length ?? 0} found` : 'no answer');
+      // With the file's hash and name the addon may answer only for that release: the same episode asked by its id alone has the rest
+      if (r?.subtitles?.length && /\/(?:videoHash|videoSize|filename)=/.test(path)) {
+        const plainPath = path.replace(/\/(?:videoHash|videoSize|filename)=[^/]*\.json$/, '.json');
+        const more = await getJson<{ subtitles?: { id?: unknown; url?: unknown; lang?: unknown }[] }>(ADDON + plainPath);
+        console.log('[subtitles] asked', plainPath.slice(0, 120), '->', more ? `${more.subtitles?.length ?? 0} found` : 'no answer');
+        r.subtitles.push(...(more?.subtitles ?? []));
+      }
+      for (const s of r?.subtitles ?? []) {
+        if (typeof s.url !== 'string' || typeof s.lang !== 'string' || !isPublicUrl(s.url) || seen.has(s.url)) continue;
+        const lang = normLang(s.lang);
+        const n = perLang.get(lang) ?? 0;
+        if (n >= PER_LANGUAGE) continue;
+        perLang.set(lang, n + 1);
+        seen.add(s.url);
+        out.push({ id: String(s.id ?? s.url).slice(0, 80), url: s.url, lang, source: 'OpenSubtitles' });
+      }
+    }
+  };
+  await collect(asked);
+  let hit: { season: number; episode: number } | null = out.length && rel.episode != null ? { season: rel.season ?? 1, episode: rel.episode } : null;
+
+  // An anime numbered straight through finds nothing when the list it came from keeps every episode in season 1 and IMDb does
+  // not: ask the addon where IMDb puts the episode
+  if (!out.length && imdb && type === 'series' && (rel.season ?? 1) === 1 && rel.episode != null && rel.episode > 1) {
+    const found = await imdbSplit(imdb, rel.episode);
+    if (found && !(found.season === 1 && found.episode === rel.episode)) {
+      await collect([subtitlesPath('series', `${imdb}:${found.season}:${found.episode}`, extra)]);
+      if (out.length) hit = found;
+    }
+  }
+
+  // OpenSubtitles' public search, no account: every language of the episode, and the subtitles made for exactly this file
+  {
+    const at = type === 'series' && rel.episode != null
+      ? (hit ?? ((rel.season ?? 1) === 1 && rel.episode > 1 && imdb ? await imdbSplit(imdb, rel.episode) : null) ?? { season: rel.season ?? 1, episode: rel.episode })
+      : null;
+    const wanted = [
+      legacySearchPath({ imdb, season: at?.season, episode: at?.episode }),
+      q.hash ? legacySearchPath({ hash: q.hash, size: q.size }) : null
+    ].filter((x): x is string => !!x);
+    for (const path of new Set(wanted)) {
+      const r = await getJson<unknown>(LEGACY + path, { 'User-Agent': LEGACY_UA, 'X-User-Agent': LEGACY_UA }, undefined, 12000);
+      const rows = parseLegacyRows(r, at ?? undefined, why => console.log('[subtitles] public search skipped a row:', why));
+      console.log('[subtitles] public search', path.slice(0, 110), '->', r ? `${Array.isArray(r) ? r.length : '?'} rows, ${rows.length} usable` : 'no answer');
+      for (const o of rows) {
+        if (!isPublicUrl(o.url) || seen.has(o.url)) continue;
+        const n = perLang.get(o.lang) ?? 0;
+        if (n >= PER_LANGUAGE_COM) continue;
+        perLang.set(o.lang, n + 1);
+        seen.add(o.url);
+        out.push(o);
+      }
+    }
+  }
+
+  // Other free sources, asked together: any may be down or know nothing of the show
+  {
+    const at = type === 'series' && rel.episode != null
+      ? (hit ?? ((rel.season ?? 1) === 1 && rel.episode > 1 && imdb ? await imdbSplit(imdb, rel.episode) : null) ?? { season: rel.season ?? 1, episode: rel.episode })
+      : null;
+    const pq = { imdb, title: rel.title, season: at?.season, episode: at?.episode };
+    // Wyzie now answers 401 (it wants a key), so it is left out
+    const more = (await Promise.all([searchPodnapisi(pq).catch(() => [])])).flat();
+    for (const o of more) {
+      if (!isPublicUrl(o.url) || seen.has(o.url)) continue;
+      const n = perLang.get(o.lang) ?? 0;
+      if (n >= PER_LANGUAGE_COM) continue;
+      perLang.set(o.lang, n + 1);
+      seen.add(o.url);
+      out.push(o);
+    }
+  }
+
+  // The whole OpenSubtitles catalogue (when set up): the addon above passes on only a few subtitles per episode
+  if (imdb) {
+    const at = type === 'series' ? (hit ?? ((rel.season ?? 1) === 1 && (rel.episode ?? 0) > 1 ? await imdbSplit(imdb, rel.episode!) : null) ?? { season: rel.season ?? 1, episode: rel.episode ?? 1 }) : null;
+    const com = await searchCom({ imdb, season: at?.season, episode: at?.episode, hash: q.hash });
+    for (const s of com) {
       const lang = normLang(s.lang);
       const n = perLang.get(lang) ?? 0;
-      if (n >= PER_LANGUAGE) continue;
+      if (n >= PER_LANGUAGE_COM) continue;
       perLang.set(lang, n + 1);
-      seen.add(s.url);
-      out.push({ id: String(s.id ?? s.url).slice(0, 80), url: s.url, lang, source: 'OpenSubtitles' });
+      out.push({ id: s.id, url: s.url, lang, source: s.source });
     }
   }
   return out;
 }
 
 export async function fetchSubtitle(url: string, lang: string): Promise<Cue[]> {
-  const bytes = await fetchLimited(url, MAX_SUBTITLE_BYTES, 15000);
-  return parseSubtitles(decodeSubtitle(bytes, lang));
+  const bytes = url.startsWith(COM) ? await downloadCom(url) : await fetchLimited(url, MAX_SUBTITLE_BYTES, 15000);
+  // Packed files: gzip (the public search) and zip (Podnapisi)
+  let plain = bytes;
+  if (isGzip(bytes)) plain = new Uint8Array(gunzipSync(bytes, { maxOutputLength: MAX_SUBTITLE_BYTES }));
+  else if (isZip(bytes)) plain = unzipSubtitle(bytes, MAX_SUBTITLE_BYTES) ?? (() => { throw new Error('No subtitle file in this download'); })();
+  return parseSubtitles(decodeSubtitle(plain, lang));
 }

@@ -1,11 +1,12 @@
-// App updates on Android, the same way electron/updater.ts does them on the desktop: the latest GitHub release is compared with the
+// App updates on Android, the same way electron/updater.ts does them on the desktop: the latest release of the updates provider
+// (Settings > Add-Ons; GitHub by default) is compared with the
 // installed app (version, and the SHA-256 of the file when the same version was published again), the APK of the same build as the
 // installed one is downloaded (universal, arm64-v8a or armeabi-v7a), its size and SHA-256 are checked, and Android's installer opens.
 // The native side is LibertadUpdatePlugin (mobile/android/templates).
 import { loadPlugin } from './capacitor-plugin.ts';
 import { load, save } from './storage.ts';
 
-const REPO = 'DarknessIV4/Libertad';
+import { resolveUpdateSource } from '../core/addons.ts';
 
 interface UpdatePlugin {
   info(): Promise<{ version: string; flavor: string; sha256: string }>;
@@ -43,10 +44,19 @@ function pick(assets: Asset[], flavor: string): Asset | null {
   return apks.find(a => a.name.includes(flavor)) ?? apks.find(a => /universal/i.test(a.name)) ?? null;
 }
 
+// The installed app, without asking the updates provider (Settings > Developer)
+export async function androidAppInfo(): Promise<{ version: string; flavor: string }> {
+  const me = await (await plugin()).info();
+  return { version: me.version, flavor: me.flavor };
+}
+
 export async function checkAndroidUpdate(): Promise<AndroidUpdate> {
   const me = await (await plugin()).info();
-  const res = await fetch(`https://api.github.com/repos/${REPO}/releases/latest`, { headers: { Accept: 'application/vnd.github+json' }, signal: AbortSignal.timeout(15000) });
-  if (!res.ok) throw new Error(res.status === 404 ? 'no release found on GitHub yet' : `GitHub answered ${res.status}`);
+  const source = resolveUpdateSource(load<{ updatesUrl?: string }>('libertad.settings', {}).updatesUrl);
+  if (!source) throw new Error('the updates provider link in Settings > Add-Ons is not a usable link');
+  const host = new URL(source).hostname;
+  const res = await fetch(source, { headers: { Accept: 'application/vnd.github+json, application/json' }, signal: AbortSignal.timeout(15000) });
+  if (!res.ok) throw new Error(res.status === 404 ? `no release found at ${host} yet` : `${host} answered ${res.status}`);
   const rel = await res.json() as { tag_name: string; html_url: string; assets: Asset[] };
   const latest = String(rel.tag_name).replace(/^v/i, '');
   const asset = pick(rel.assets ?? [], me.flavor);

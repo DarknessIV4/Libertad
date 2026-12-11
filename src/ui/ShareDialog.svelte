@@ -27,8 +27,13 @@
   // Everything is chosen here, with a preview, before anything is sent: what to show, which
   // sound goes with it and the quality. In a browser, and on Wayland, the system's own dialog
   // picks the screen or window.
-  let { onclose }: { onclose: () => void } = $props();
-  const target = share.dialog!;
+  // `test`: the Developer tab's test torrent. Only the Torrent together menu shows; Start hands the chosen links to `test`, to be
+  // played on this computer alone: no party, no session and nothing sent to anyone.
+  let { onclose, test }: { onclose: () => void; test?: (queue: TorrentMeta[], title: string) => void } = $props();
+  const target = share.dialog!; // (not used by the test, which needs no session)
+  // Whether this is the test is settled when the dialog opens
+  // svelte-ignore state_referenced_locally
+  const isTest = !!test;
 
   let info = $state<{ portal: boolean; audio: 'pipewire' | 'system' | 'loopback' | 'browser' | 'none'; micLabel: string }>({ portal: true, audio: desktop ? 'none' : 'browser', micLabel: '' });
   // What to show: the screen (or a window), or a camera, or watch together
@@ -36,7 +41,7 @@
   const canScreen = !!navigator.mediaDevices?.getDisplayMedia;
   type DialogKind = ShareKind | 'watch';
   // Each kind has its own menu (the buttons next to the microphone open them); there are no tabs
-  let kind = $state<DialogKind>(share.dialogKind === 'screen' && !canScreen ? 'camera' : share.dialogKind);
+  let kind = $state<DialogKind>(isTest ? 'watch' : share.dialogKind === 'screen' && !canScreen ? 'camera' : share.dialogKind);
   let cameras = $state<MediaDeviceInfo[]>([]);
   let camera = $state('');
   // The system (Windows privacy setting, macOS permission) blocks the camera: offer to open its settings
@@ -46,7 +51,11 @@
   let preview = $state.raw<MediaStream | null>(null);
   let apps = $state<string[]>([]);
   // '' none, 'all' everything, 'app:<name>' one program
-  let audio = $state('');
+  // The Sound choice is kept (Settings) and is the same next time, for groups and servers alike
+  let audio = $state(store.settings.shareSound || '');
+  // The applications to pick from, with the saved one even while it is not playing sound right now
+  const appList = $derived(audio.startsWith('app:') && !apps.includes(audio.slice(4)) ? [...apps, audio.slice(4)] : apps);
+  const saveSound = (v: string) => { store.settings.shareSound = v; store.saveSettings(); };
   let browserAudio = $state(false);
   let busy = $state(false);
   let error = $state('');
@@ -62,7 +71,7 @@
   const q = $derived(shareSettings());
 
   // Watch together state
-  let watchMode = $state<WatchMode>(1);
+  let watchMode = $state<WatchMode>(isTest ? 3 : 1);
   let youtubeUrl = $state('');
   let youtubeVideoId = $state('');
   let watchFile = $state<File | null>(null);
@@ -112,7 +121,7 @@
     slot.searching = true;
     resetOnline(slot);
     try {
-      const r = await api.findEpisodes(f.name, slot.count - 1);
+      const r = await api.findEpisodes(f.name, slot.count - 1, [...store.settings.torrentProviders]);
       slot.online = r.episodes;
       slot.missing = r.missing;
       if (!r.episodes.length) slot.searchNote = `No later episodes of ${r.show || 'this show'} were found online.`;
@@ -127,7 +136,7 @@
   const setCount = (slot: TorrentSlot, n: number) => { slot.count = Math.max(1, Math.min(maxCount(slot), Math.round(n) || 1)); };
   const baseName = (path: string) => path.split('/').pop() ?? path;
 
-  // Search: a title is looked up (films, series, anime), then the torrents of every Torrentio provider for it. Picking one
+  // Search: a title is looked up (films, series, anime), then the torrents of every torrent provider added in Settings > Add-Ons. Picking one
   // fills a link, which is looked up like a pasted one.
   const canSearch = !!torrentApi?.searchTitles;
   let sQuery = $state('');
@@ -191,8 +200,8 @@
     sBusy = true; sError = ''; sFound = null; sProvider = '';
     try {
       // A plain copy: the page's reactive object cannot cross the bridge to the main process
-      const r = await api.searchTorrents({ source: sTitle.source, id: sTitle.id, type: sTitle.type }, Number(sSeason) || 0, Number(sEpisode) || 1);
-      if (run === sRun) { sFound = r; if (!r.length) sError = 'No torrents were found for this one in any provider.'; }
+      const r = await api.searchTorrents({ source: sTitle.source, id: sTitle.id, type: sTitle.type }, Number(sSeason) || 0, Number(sEpisode) || 1, [...store.settings.torrentProviders]);
+      if (run === sRun) { sFound = r; if (!r.length) sError = 'No torrents were found for this one in your providers.'; }
     } catch (e) {
       if (run === sRun) sError = torrentError(e);
     } finally {
@@ -312,9 +321,12 @@
   }
   const loadApps = async () => { if (desktop && info.audio === 'pipewire') apps = await desktop.shareAudioApps(); };
 
-  if (desktop) {
+  // (the test needs no screen sources, and asking for them can bring up a permission prompt)
+  if (desktop && !isTest) {
     desktop.shareInfo().then(async i => {
       info = i;
+      // A saved application only exists with PipeWire; without it there is nothing to pick it from
+      if (audio.startsWith('app:') && i.audio !== 'pipewire') audio = '';
       loadApps();
       if (!i.portal) await loadSources();
     });
@@ -653,6 +665,14 @@
       }
       const torrent = queue?.[0];
 
+      if (test) {
+        if (!queue || !torrent) throw new Error('Look up a torrent first');
+        handedOver = true;
+        test(queue, torrent.fileName.split('/').pop() ?? torrent.name);
+        onclose();
+        return;
+      }
+
       console.log('[ShareDialog] Calling watchTogether.start');
 
       // A screen or camera can go on beside a YouTube or torrent session; a file streamed from here is a picture
@@ -683,15 +703,18 @@
   onDestroy(() => { if (!handedOver) dropPreview(); });
 </script>
 
-<Modal title={kind === 'camera' ? 'Share your camera' : kind === 'watch' ? 'Watch together' : 'Share your screen'} {onclose} width={760}>
-  <p class="help">Libertad users in your channel can watch (and, with Cross-Room Watching on, other rooms too). Nothing is sent until you press Start sharing.</p>
+<Modal title={test ? 'Torrent together (test)' : kind === 'camera' ? 'Share your camera' : kind === 'watch' ? 'Watch together' : 'Share your screen'} {onclose} width={760}>
+  {#if test}<p class="help">A test: choose and look up a torrent exactly as for a party, then press Start. It plays in the preview on the Developer tab, on this computer only. Nobody is told and nothing is shared.</p>
+  {:else}<p class="help">Libertad users in your channel can watch (and, with Cross-Room Watching on, other rooms too). Nothing is sent until you press Start sharing.</p>{/if}
 
+  {#if !test}
   <div class="kinds">
     <label class="cross" title="On: people in other rooms can watch what you share and join your session. Off: only people in your own room can.">
       <input type="checkbox" bind:checked={store.settings.shareCrossRoom} onchange={() => { set(); share.applyCrossRoom(); for (const x of sessions.list) watchTogether.applyCrossRoom(x); }} />
       Enable Cross-Room Watching
     </label>
   </div>
+  {/if}
 
   {#if !canScreen && kind === 'screen'}<p class="help">This browser cannot capture the screen (no browser on Android or iOS can). Watching other people's screens works.</p>{/if}
   {#if kind === 'camera'}
@@ -702,8 +725,10 @@
   {:else if kind === 'watch'}
     <!-- Watch together mode selection -->
     <div class="watch-modes" role="tablist" aria-label="Watch together mode">
-      <button role="tab" aria-selected={watchMode === 1} class:active={watchMode === 1} onclick={() => { watchMode = 1; error = ''; }}>YouTube together</button>
-      <button role="tab" aria-selected={watchMode === 2} class:active={watchMode === 2} onclick={() => { watchMode = 2; error = ''; }}>Stream from host</button>
+      {#if !test}
+        <button role="tab" aria-selected={watchMode === 1} class:active={watchMode === 1} onclick={() => { watchMode = 1; error = ''; }}>YouTube together</button>
+        <button role="tab" aria-selected={watchMode === 2} class:active={watchMode === 2} onclick={() => { watchMode = 2; error = ''; }}>Stream from host</button>
+      {/if}
       {#if torrentApi}
         <button role="tab" aria-selected={watchMode === 3} class:active={watchMode === 3} onclick={() => { watchMode = 3; error = ''; }}>Torrent together</button>
       {/if}
@@ -809,7 +834,7 @@
                   <button class="btn" onclick={findTorrents} disabled={sBusy || busy}>{sBusy ? 'Searching...' : 'Find torrents'}</button>
                 </div>
               {/if}
-              {#if sBusy}<p class="help" aria-live="polite">Searching every provider...</p>{/if}
+              {#if sBusy}<p class="help" aria-live="polite">Searching your providers...</p>{/if}
               {#if sFound?.length}
                 <div class="s-filter">
                   <label for="sh-prov">Provider</label>
@@ -890,7 +915,7 @@
               </div>
             {:else if canSearchOnline(slot)}
               <div class="episodes">
-                <span class="label">This looks like one episode. How many episodes should play? The next ones are looked up online (Torrentio), in the same release if it has them.</span>
+                <span class="label">This looks like one episode. How many episodes should play? The next ones are looked up online (in your torrent providers), in the same release if it has them.</span>
                 <div class="ep-row">
                   <button class="btn" onclick={() => setOnlineCount(slot, slot.count - 1)} disabled={slot.count <= 1 || slot.searching || busy} aria-label="One episode fewer">&minus;</button>
                   <output class="ep-n" aria-live="polite">{slot.count}</output>
@@ -988,18 +1013,18 @@
       <div>
         <label for="sh-audio">Sound</label>
         {#if info.audio === 'pipewire'}
-          <select id="sh-audio" bind:value={audio} onfocus={loadApps}>
+          <select id="sh-audio" bind:value={audio} onfocus={loadApps} onchange={e => saveSound(e.currentTarget.value)}>
             <option value="">No sound</option>
             <option value="all">Everything except Libertad</option>
-            {#each apps as a (a)}<option value={`app:${a}`}>{a}</option>{/each}
+            {#each appList as a (a)}<option value={`app:${a}`}>{a}</option>{/each}
           </select>
         {:else if info.audio === 'system'}
-          <select id="sh-audio" bind:value={audio}>
+          <select id="sh-audio" bind:value={audio} onchange={e => saveSound(e.currentTarget.value)}>
             <option value="">No sound</option>
             <option value="all">Everything except Libertad</option>
           </select>
         {:else if info.audio === 'loopback'}
-          <select id="sh-audio" bind:value={audio}>
+          <select id="sh-audio" bind:value={audio} onchange={e => saveSound(e.currentTarget.value)}>
             <option value="">No sound</option>
             <option value="all">Whole system (viewers also hear the voice chat again)</option>
           </select>
@@ -1007,9 +1032,43 @@
           <select id="sh-audio" disabled><option>Not available on this system</option></select>
         {/if}
       </div>
-      <label class="check dyn" title="When nothing on the screen changes for 2 seconds, only 1 frame per second is sent, which saves processor and bandwidth. The full rate is back the moment something moves.">
+      <div class="toggles">
+      <label class="check" title="When nothing on the screen changes for 2 seconds, only 1 frame per second is sent, which saves processor and bandwidth. The full rate is back the moment something moves.">
         <input type="checkbox" bind:checked={store.settings.shareDynamicFps} onchange={set} /> Dynamic FPS
       </label>
+      <label class="check" title="Viewers pass pieces of your stream to each other, so your upload does not grow with every viewer. Each viewer is asked first, and sees the IP addresses of some other viewers. Viewers who say no, or whose app is older, get the ordinary direct stream. Experimental: not yet tested on a real network.">
+        <input type="checkbox" bind:checked={store.settings.shareSwarm} onchange={set} /> Share between viewers (experimental)
+      </label>
+      {#if store.settings.shareSwarm}
+        <label class="check" for="sh-maxv" title="The most viewers this stream takes. The sharer's upload and the added delay can lower it.">Most viewers
+          <select id="sh-maxv" bind:value={store.settings.shareMaxViewers} onchange={set}>
+            {#each [8, 16, 32, 64, 128, 256] as n (n)}<option value={n}>{n}</option>{/each}
+          </select>
+        </label>
+      {/if}
+      <label class="check" title="Uses the AV1 video codec when this computer's graphics card can encode it. Viewers that cannot decode AV1 get another codec automatically. Not yet measured on real streams.">
+        <input type="checkbox" bind:checked={store.settings.shareAv1} onchange={set} /> Use AV1 when supported
+      </label>
+      </div>
+    </div>
+  {:else if desktop && kind === 'watch' && watchMode === 2}
+    <!-- The same swarm and codec choices as a shared screen: they are one setting each, used by both -->
+    <div class="row">
+      <div class="toggles">
+      <label class="check" title="Viewers pass pieces of the stream to each other, so your upload does not grow with every viewer. Each viewer is asked first, and sees the IP addresses of some other viewers. Viewers who say no, or whose app is older, get the ordinary direct stream. Experimental: not yet tested on a real network.">
+        <input type="checkbox" bind:checked={store.settings.shareSwarm} onchange={set} /> Share between viewers (experimental)
+      </label>
+      {#if store.settings.shareSwarm}
+        <label class="check" for="sh-maxv-w" title="The most viewers this stream takes. The sharer's upload and the added delay can lower it.">Most viewers
+          <select id="sh-maxv-w" bind:value={store.settings.shareMaxViewers} onchange={set}>
+            {#each [8, 16, 32, 64, 128, 256] as n (n)}<option value={n}>{n}</option>{/each}
+          </select>
+        </label>
+      {/if}
+      <label class="check" title="Uses the AV1 video codec when this computer's graphics card can encode it. Viewers that cannot decode AV1 get another codec automatically. Not yet measured on real streams.">
+        <input type="checkbox" bind:checked={store.settings.shareAv1} onchange={set} /> Use AV1 when supported
+      </label>
+      </div>
     </div>
   {:else if !desktop && kind === 'screen'}
     <div class="row">
@@ -1052,7 +1111,7 @@
 
   {#snippet footer()}
     <button class="btn" onclick={onclose}>Cancel</button>
-    <button class="btn primary" disabled={(kind === 'watch' ? !watchReady : !preview) || busy} onclick={start}>{busy ? 'Starting...' : 'Start sharing'}</button>
+    <button class="btn primary" disabled={(kind === 'watch' ? !watchReady : !preview) || busy} onclick={start}>{busy ? 'Starting...' : test ? 'Start test' : 'Start sharing'}</button>
   {/snippet}
 </Modal>
 
@@ -1114,12 +1173,12 @@
   .help { margin: 8px 0 0; font-size: 13px; color: var(--text-dim); }
   .kinds { display: flex; margin-top: 8px; padding-bottom: 8px; border-bottom: 1px solid var(--line); }
   .kinds .cross {  align-self: center; display: flex; align-items: center; gap: 6px; font-size: 0.85em; color: var(--text-dim); white-space: nowrap; cursor: pointer; }
-  .kinds button { padding: 6px 14px; color: var(--text-dim); font-weight: 600; }
-  .kinds button.active { color: var(--text); box-shadow: inset 0 -2px 0 var(--accent); }
   .row { display: flex; align-items: center; gap: 8px; margin-top: 12px; }
   .row.head { justify-content: space-between; margin-top: 0; }
   .row > div { flex: 1; min-width: 0; }
-  .row .dyn { flex: none; align-self: flex-end; padding-bottom: 7px; white-space: nowrap; }
+  .row > .toggles { align-self: flex-end; }
+  .toggles { display: flex; flex-direction: column; align-items: flex-start; gap: 2px; padding-bottom: 7px; }
+  .toggles .check { margin-top: 6px; }
   .quality { border: 0; margin: 12px 0 0; padding: 0; display: flex; flex-direction: column; gap: 10px; min-width: 0; }
   .quality > div { width: 100%; }
   .quality input[type=range] { width: 100%; }

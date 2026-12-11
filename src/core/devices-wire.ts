@@ -8,8 +8,8 @@ export interface DevicesState { self: DeviceInfo | null; devices: DeviceView[]; 
 
 // What a sync takes part in, chosen on each device (Settings > Devices). What is really synced is what both devices have on: each sends only
 // what it has on, and uses only what it has on. enabled: off, and this device neither starts a sync nor answers one.
-export interface SyncOptions { enabled: boolean; profile: boolean; friends: boolean; friendCards: boolean }
-export const defaultSyncOptions = (): SyncOptions => ({ enabled: true, profile: true, friends: true, friendCards: true });
+export interface SyncOptions { enabled: boolean; profile: boolean; friends: boolean; friendCards: boolean; addons: boolean }
+export const defaultSyncOptions = (): SyncOptions => ({ enabled: true, profile: true, friends: true, friendCards: true, addons: true });
 // A saved or received value is only used where it is exactly a true or false
 export function cleanSyncOptions(v: unknown): SyncOptions {
   const d = defaultSyncOptions(), o = (v && typeof v === 'object' ? v : {}) as Record<string, unknown>;

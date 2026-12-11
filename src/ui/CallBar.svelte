@@ -15,11 +15,30 @@
   import { watchTogether } from '../lib/watch-together.svelte.ts';
   import { gifs, type Gif } from '../lib/gifs.svelte.ts';
   import { store, MESSAGE_STYLES, type MessageStyle } from '../lib/settings.svelte.ts';
+  import GroupPanel from './GroupPanel.svelte';
+  import { voice } from '../lib/audio/voice.svelte.ts';
+  import { summary } from '../lib/group-ui.ts';
 
   // Floats over everything: a call coming in, a call going out, a call in progress, and how the last one ended
   const call = $derived(p2p.call);
   const who = $derived(call ? p2p.nameOf(call.key) : '');
-  const note = $derived(p2p.endNote);
+  const note = $derived(p2p.endNote || p2p.groupEndNote);
+
+  // A group call has its own bar: the same drag, dock and pop-out, with the people of the call in a panel in place of the messages
+  const group = $derived(p2p.group);
+  // A call of a saved group has its own place in the group's page (people, mute, deafen, leave), so the floating bar is not drawn for it:
+  // the bar is for a call with a friend and for a group call made from a list of friends. An invitation still rings here, to be answered.
+  const savedGroupCall = $derived(!!group?.groupId);
+  const groupActive = $derived(group?.state === 'active' && !savedGroupCall);
+  const groupRinging = $derived(group?.role === 'member' && group.state === 'ringing');
+  const groupJoining = $derived(!!group && !savedGroupCall && !groupActive && !groupRinging);
+  // Something is on: a call with one friend or a group call
+  const live = $derived(call?.state === 'active' || groupActive);
+  const gTalking = $derived(!!group && group.members.some(m => m.id !== group.me && voice.groupTalking(m.id)));
+  let panelOpen = $state(false);
+  $effect(() => { if (!groupActive) panelOpen = false; });
+  const gWho = $derived(group?.name ?? '');
+  const gInviter = $derived(group?.inviter ? p2p.nameOf(group.inviter) : '');
 
   // Screen share, camera and Watch Together work in the call once it is active, and end with it
   const activeKey = $derived(call?.state === 'active' ? call.key : '');
@@ -46,7 +65,7 @@
   // The two groups of buttons (left: share, messages; right: mute, deafen, end) are as long as this when they come out
   const groupLen = (n: number) => n * 40 + (n - 1) * 8 + 16 + 1;
   const SIDE_R = groupLen(3);
-  const SIDE_L = groupLen(3);
+  const SIDE_L = $derived(groupLen(group ? 1 : 3));
 
   // The bar can be dragged and lets go at the nearest edge of the window: it is kept as an edge and a place along it (0 to 1),
   // so it stays on its edge when the window changes size. Remembered between launches.
@@ -94,6 +113,7 @@
   // When a group has to change sides, it is pulled into the picture, and comes out again on the new side. `shown` is the side it is
   // drawn on; it follows `spread` after the pull-in.
   const TURN_MS = 70; // the pull-in's length in CSS: it comes out the moment it has gone in
+  // svelte-ignore state_referenced_locally
   let shown = $state<{ l: Dir; r: Dir }>({ l: spread.l, r: spread.r });
   let pulling = $state({ l: false, r: false });
   const turns: { l?: number; r?: number } = {};
@@ -144,7 +164,7 @@
     if (!grab || e.pointerId !== grab.id) return;
     const was = grab;
     grab = null;
-    if (!was.moved || !drag) { drag = null; if (was.pfp && !was.moved) cardOpen = !cardOpen; return; }
+    if (!was.moved || !drag) { drag = null; if (was.pfp && !was.moved) { if (groupActive) panelOpen = !panelOpen; else cardOpen = !cardOpen; } return; }
     // Let go where the buttons turned into the corner layout (one group vertical, one sideways): it snaps into that corner
     const sp = spread, vert = (d: Dir) => d === 'up' || d === 'down';
     if (vert(sp.l) !== vert(sp.r)) {
@@ -220,7 +240,7 @@
 
   let seconds = $state(0);
   $effect(() => {
-    if (call?.state !== 'active') { seconds = 0; return; }
+    if (!live) { seconds = 0; return; }
     const t0 = Date.now();
     const id = setInterval(() => { seconds = Math.floor((Date.now() - t0) / 1000); }, 1000);
     return () => clearInterval(id);
@@ -232,10 +252,10 @@
   // it back into the app. It goes with the call.
   type Overlay = { w: Window; app: Record<string, unknown>; timer: ReturnType<typeof setInterval>; stopDrop: () => void; sync: MutationObserver };
   let overlay = $state.raw<Overlay | null>(null);
-  const ovProps = $state({ who: '', callKey: '', clock: '', ondock: () => dockBar() });
-  $effect(() => { ovProps.who = who; ovProps.callKey = call?.key ?? ''; ovProps.clock = clock; });
+  const ovProps = $state({ who: '', callKey: '', clock: '', group: false, ondock: () => dockBar() });
+  $effect(() => { ovProps.who = groupActive ? gWho : who; ovProps.callKey = groupActive ? '' : call?.key ?? ''; ovProps.clock = clock; ovProps.group = groupActive; });
   function popOutBar(at: { x: number; y: number }): boolean {
-    if (overlay || call?.state !== 'active') return false;
+    if (overlay || !live) return false;
     // Just the friend's picture, like the bar in the app (the window grows while the mouse is over it, see CallOverlay)
     const S = 56;
     const w = window.open('', 'libertad-overlay', `popup,width=${S},height=${S},left=${Math.round(at.x - S / 2)},top=${Math.round(at.y - S / 2)}`);
@@ -264,6 +284,7 @@
     sync.observe(document.documentElement, { attributes: true });
     overlay = { w, app, timer, stopDrop: dockOnDrop(w, 'libertad-overlay', () => dockBar()), sync };
     cardOpen = false;
+    panelOpen = false;
     return true;
   }
   function dockBar() {
@@ -276,9 +297,9 @@
     try { void unmount(o.app); } catch { /* already gone */ }
     if (!o.w.closed) o.w.close();
   }
-  $effect(() => { if (call?.state !== 'active') untrack(dockBar); });
+  $effect(() => { if (!live) untrack(dockBar); });
   // While a call is on, the desktop app learns where this window is on the screen, to know when a pop-out is dropped on it
-  $effect(() => (call?.state === 'active' ? trackAppPointer() : undefined));
+  $effect(() => (live ? trackAppPointer() : undefined));
   onDestroy(dockBar);
 
   // The "call ended" note fades after a few seconds
@@ -300,6 +321,7 @@
 {#if call?.state === 'active' && chatOpen && !overlay}
   <div class="callchat" class:dragging={!!drag} role="dialog" aria-label="Messages with {who}" style:left="{chatPos.x}px" style:top="{chatPos.y}px" style:width="{CHAT_W}px" style:height="{CHAT_H}px">
     <!-- Dragging the header moves the whole call overlay, and the messages with it -->
+    <!-- svelte-ignore a11y_no_static_element_interactions -->
     <div class="chathead" onpointerdown={dragStart} onpointermove={dragMove} onpointerup={dragEnd} onpointercancel={dragEnd}>
       <strong>{who}</strong>
       <div class="picker">
@@ -342,7 +364,58 @@
   </div>
 {/if}
 
-{#if call?.state === 'active'}
+{#if groupActive && group && panelOpen && !overlay}
+  <div class="callchat" class:dragging={!!drag} role="dialog" aria-label="People in {gWho}" style:left="{chatPos.x}px" style:top="{chatPos.y}px" style:width="{CHAT_W}px" style:height="{CHAT_H}px">
+    <GroupPanel onclose={() => (panelOpen = false)} />
+  </div>
+{/if}
+
+{#if groupActive && group}
+  {#if !overlay}
+  <div class="bar callbar compact" role="group" aria-label="Group call {gWho}" class:dragging={!!drag}
+    bind:clientWidth={barW} bind:clientHeight={barH} style:left="{place.x}px" style:top="{place.y}px"
+    onpointerdown={dragStart} onpointermove={dragMove} onpointerup={dragEnd} onpointercancel={dragEnd}>
+    <div class="side" data-dir={shown.l} class:pulling={pulling.l}>
+      <button class="round" class:open={panelOpen} aria-pressed={panelOpen} aria-label="People in the call" title="People in the call" onclick={() => (panelOpen = !panelOpen)}><Icon name="users" size={20} /></button>
+    </div>
+    <div class="pfp" role="button" tabindex="0" aria-label="People in {gWho}" title="{gWho} · {summary(group, clock)}"
+      onkeydown={e => { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); panelOpen = !panelOpen; } }}>
+      <Avatar name={gWho} size={48} speaking={gTalking} />
+      <span class="count" aria-hidden="true">{group.members.length}</span>
+      {#if p2p.muted || p2p.deafened}<span class="state" aria-hidden="true"><Icon name={p2p.deafened ? 'headphones-off' : 'mic-off'} size={12} /></span>{/if}
+    </div>
+    <div class="side" data-dir={shown.r} class:pulling={pulling.r}>
+      <button class="round" class:on={p2p.muted} aria-label={p2p.muted ? 'Unmute' : 'Mute'} title={p2p.muted ? 'Unmute' : 'Mute'} onclick={() => p2p.setMuted(!p2p.muted)}>
+        <Icon name={p2p.muted ? 'mic-off' : 'mic'} size={20} />
+      </button>
+      <button class="round" class:on={p2p.deafened} aria-label={p2p.deafened ? 'Undeafen' : 'Deafen'} title={p2p.deafened ? 'Undeafen' : 'Deafen'} onclick={() => p2p.setDeafened(!p2p.deafened)}>
+        <Icon name={p2p.deafened ? 'headphones-off' : 'headphones'} size={20} />
+      </button>
+      <button class="round end" aria-label="Leave the call" title="Leave the call" onclick={() => p2p.leaveGroup()}><Icon name="phone-off" size={20} /></button>
+    </div>
+  </div>
+  {/if}
+{:else if groupRinging && group}
+  <div class="bar callbar ring" role="alertdialog" tabindex="-1" aria-label="Group call {gWho}" class:dragging={!!drag}
+    bind:clientWidth={barW} bind:clientHeight={barH} style:left="{place.x}px" style:top="{place.y}px"
+    onpointerdown={dragStart} onpointermove={dragMove} onpointerup={dragEnd} onpointercancel={dragEnd}>
+    <Avatar name={gWho} size={42} />
+    <div class="text">
+      <strong>{gWho}</strong>
+      <span>{gInviter ? `${gInviter} invites you to a group call` : 'You are invited to a group call'}</span>
+    </div>
+    <button class="round go" aria-label="Join" title="Join" onclick={() => p2p.acceptGroup()}><Icon name="phone" size={20} /></button>
+    <button class="round end" aria-label="Decline" title="Decline" onclick={() => p2p.declineGroup()}><Icon name="phone-off" size={20} /></button>
+  </div>
+{:else if groupJoining && group}
+  <div class="bar callbar" role="status" aria-label="Joining {gWho}" class:dragging={!!drag}
+    bind:clientWidth={barW} bind:clientHeight={barH} style:left="{place.x}px" style:top="{place.y}px"
+    onpointerdown={dragStart} onpointermove={dragMove} onpointerup={dragEnd} onpointercancel={dragEnd}>
+    <Avatar name={gWho} size={42} />
+    <div class="text"><strong>{gWho}</strong><span>Joining…</span></div>
+    <button class="round end" aria-label="Cancel" title="Cancel" onclick={() => p2p.leaveGroup()}><Icon name="phone-off" size={20} /></button>
+  </div>
+{:else if call?.state === 'active'}
   {#if !overlay}
   <div class="bar callbar compact" role="group" aria-label="Call with {who}" class:dragging={!!drag}
     bind:clientWidth={barW} bind:clientHeight={barH} style:left="{place.x}px" style:top="{place.y}px"
@@ -379,7 +452,7 @@
   </div>
   {/if}
 {:else if call}
-  <div class="bar callbar" role="alertdialog" aria-label="Call with {who}" class:ring={call.state === 'ringing'} class:dragging={!!drag}
+  <div class="bar callbar" role="alertdialog" tabindex="-1" aria-label="Call with {who}" class:ring={call.state === 'ringing'} class:dragging={!!drag}
     bind:clientWidth={barW} bind:clientHeight={barH} style:left="{place.x}px" style:top="{place.y}px"
     onpointerdown={dragStart} onpointermove={dragMove} onpointerup={dragEnd} onpointercancel={dragEnd}>
     <Avatar name={who} size={42} src={p2p.avatarOf(call.key)} />
@@ -424,6 +497,7 @@
   .pfp:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
   .state { position: absolute; right: -4px; bottom: -4px; width: 20px; height: 20px; display: flex; align-items: center; justify-content: center; border-radius: 50%; background: var(--danger); color: #fff; }
   .pfp .badge { top: -4px; right: -4px; }
+  .count { position: absolute; top: -4px; right: -4px; min-width: 18px; height: 18px; padding: 0 4px; background: var(--accent); color: #fff; font-size: 11px; line-height: 18px; text-align: center; }
   .side {
     position: absolute; display: flex; align-items: center; gap: 8px; white-space: nowrap;
     background-color: color-mix(in srgb, var(--bg-2) var(--panel-solid, 100%), transparent);
@@ -470,7 +544,7 @@
   .round.end { background: var(--danger); color: #fff; }
   .ring .round.go { animation: pulse 1.1s ease-in-out infinite; }
   .chatbtn { position: relative; }
-  .chatbtn.open { background: var(--bg-hover); }
+  .chatbtn.open, .round.open { background: var(--bg-hover); }
   .badge { position: absolute; top: -3px; right: -3px; min-width: 16px; height: 16px; padding: 0 4px; border-radius: 8px; background: var(--accent); color: #fff; font-size: 11px; line-height: 16px; text-align: center; }
   /* A window: it follows the window transparency and the rounded edges (glass.css, rounded.css) */
   .callchat {

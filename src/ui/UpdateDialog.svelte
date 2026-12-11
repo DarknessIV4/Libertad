@@ -115,7 +115,7 @@
         <button class="btn" onclick={close}>Close</button>
       {:else if step === 'busy'}
         <button class="btn primary" disabled>Downloading...</button>
-      {:else if step === 'done' && info.preview}
+      {:else if step === 'done' && info?.preview}
         <button class="btn primary" onclick={close}>Close</button>
       {/if}
     {/snippet}

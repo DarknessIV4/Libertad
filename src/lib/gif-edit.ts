@@ -47,30 +47,63 @@ export function encodeGif(frames: RawFrame[], width: number, height: number): Ui
   const table = [...palette, [0, 0, 0]];
   const pr = Uint8Array.from(palette, c => c[0]), pg = Uint8Array.from(palette, c => c[1]), pb = Uint8Array.from(palette, c => c[2]);
 
+  // Bits a palette index needs (at least 2, as GIF asks): smaller codes for a small palette
+  const colorDepth = Math.min(8, Math.max(2, Math.ceil(Math.log2(table.length))));
   const gif = GIFEncoder();
   // What each pixel shows right now (a palette index)
   let shown: Uint8Array | null = null;
   frames.forEach((f, i) => {
     const idx = applyPalette(f.data, palette);
     let out = idx;
+    // The box around the pixels that changed (a frame after the first only writes that part of the picture)
+    let x0 = width, y0 = height, x1 = -1, y1 = -1;
     if (shown) {
       out = new Uint8Array(idx.length);
       const d = f.data;
       for (let j = 0; j < idx.length; j++) {
         const s = shown[j];
         const diff = Math.abs(d[j * 4] - pr[s]) + Math.abs(d[j * 4 + 1] - pg[s]) + Math.abs(d[j * 4 + 2] - pb[s]);
-        if (diff <= SAME_WITHIN) out[j] = SAME;
-        else { out[j] = idx[j]; shown[j] = idx[j]; }
+        if (diff <= SAME_WITHIN) { out[j] = SAME; continue; }
+        out[j] = idx[j]; shown[j] = idx[j];
+        const x = j % width, y = (j - x) / width;
+        if (x < x0) x0 = x;
+        if (x > x1) x1 = x;
+        if (y < y0) y0 = y;
+        if (y > y1) y1 = y;
       }
     } else shown = Uint8Array.from(idx);
-    gif.writeFrame(out, width, height, {
+
+    let px = out, fw = width, fh = height, fx = 0, fy = 0;
+    if (i > 0) {
+      if (x1 < 0) {
+        // Nothing moved: one see-through pixel keeps the frame (and how long it lasts)
+        px = Uint8Array.of(SAME); fw = 1; fh = 1;
+      } else {
+        fx = x0; fy = y0; fw = x1 - x0 + 1; fh = y1 - y0 + 1;
+        if (fw !== width) {
+          px = new Uint8Array(fw * fh);
+          for (let y = 0; y < fh; y++) px.set(out.subarray((fy + y) * width + fx, (fy + y) * width + fx + fw), y * fw);
+        } else px = out.subarray(fy * width, (fy + fh) * width);
+      }
+    }
+    const start = gif.bytesView().length;
+    gif.writeFrame(px, fw, fh, {
       ...(i === 0 && { palette: table }),
       delay: Math.max(20, Math.round(f.delay)),
       repeat: 0,
+      colorDepth,
       // Later frames lay over the ones before them (disposal 1: leave in place)
       ...(i > 0 && { transparent: true, transparentIndex: SAME }),
       dispose: 1
     });
+    // The encoder always puts a frame at the top left. After the 8 bytes of the graphic control extension comes the
+    // image descriptor (0x2C, then left, top, width, height as 16-bit numbers): this moves the frame to where it belongs
+    if (i > 0 && (fx || fy)) {
+      const v = gif.bytesView();
+      if (v[start + 8] !== 0x2c) throw new Error('GIF layout not as expected');
+      v[start + 9] = fx & 255; v[start + 10] = fx >> 8;
+      v[start + 11] = fy & 255; v[start + 12] = fy >> 8;
+    }
   });
   gif.finish();
   return gif.bytes();

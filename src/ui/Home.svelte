@@ -12,6 +12,10 @@
   import { homeBackgroundItems } from '../lib/custom-bg-menu.ts';
   import QuickMessage from './QuickMessage.svelte';
   import Friends from './Friends.svelte';
+  import { groups } from '../lib/groups.svelte.ts';
+  import { groupMenu, callOrJoin, callLabel, askCall, callTitle } from '../lib/group-actions.ts';
+  import { groupLine } from '../lib/group-helpers.ts';
+  import { p2p } from '../lib/p2p.svelte.ts';
 
   // The start screen while not connected: your saved servers with who is on them, ready to join.
   let { onadd, onedit, onbrowse }: { onadd: () => void; onedit: (s: SavedServer) => void; onbrowse: () => void } = $props();
@@ -69,6 +73,7 @@
       </div>
       <div class="acts">
         <button class="btn primary" onclick={onadd}><Icon name="plus" size={16} />Add a server</button>
+        {#if desktop}<button class="btn" onclick={() => (ui.newGroup = true)}><Icon name="users" size={16} />New group</button>{/if}
         {#if desktop}<button class="btn" onclick={onbrowse}><Icon name="globe" size={16} />Browse public servers</button>{/if}
         <button class="btn" onclick={() => { ui.settingsTab = 'identities'; ui.settingsOpen = true; }}>Manage identities</button>
       </div>
@@ -94,6 +99,26 @@
       </div>
     {/if}
 
+    {#if desktop && groups.list.length}
+      <h2 class="sub">Groups</h2>
+      <ul class="list">
+        {#each groups.list as g (g.id)}
+          <li class="server" class:live={!!g.call} oncontextmenu={e => groupMenu(e, g)}>
+            <button class="main" onclick={() => groups.open(g.id)} title={g.name}>
+              <span class="pic">{initials(g.name)}</span>
+              <span class="text">
+                <strong>{g.name}</strong>
+                <span class="host">Group, {g.members.length} {g.members.length === 1 ? 'member' : 'members'}</span>
+                <span class="state" class:on={!!g.call}>{#if g.call}<span class="dot"></span>{/if}{groupLine(g)}</span>
+              </span>
+            </button>
+            <button class="btn" class:primary={!!g.call} disabled={!!p2p.call} title={callTitle(g)} onclick={() => { groups.open(g.id); void callOrJoin(g); }} oncontextmenu={e => askCall(e, g)}>{callLabel(g)}</button>
+            <button class="icon-btn" title="Open {g.name}" aria-label="Open {g.name}" onclick={() => groups.open(g.id)}><Icon name="message" size={16} /></button>
+          </li>
+        {/each}
+      </ul>
+      <h2 class="sub">Servers</h2>
+    {/if}
     {#if store.servers.length}
       <ul class="list">
         {#each store.servers as s (s.id)}
@@ -158,6 +183,7 @@
   .state.on { color: var(--text); }
   .dot { width: 7px; height: 7px; flex: none; background: var(--speaking); }
   .server .btn { flex: none; }
+  .sub { margin: 24px 0 -14px; font-size: 13px; font-weight: 650; text-transform: uppercase; letter-spacing: 0.06em; color: var(--text-dim); }
   .none { margin: 24px 0 0; color: var(--text-dim); }
   /* Phones: the buttons under the server instead of beside it */
   @media (max-width: 560px) {

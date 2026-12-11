@@ -1,10 +1,18 @@
 <script lang="ts">
+  import Help from './Help.svelte';
+  import Dropdown from './Dropdown.svelte';
   import { store, THEMES, type ThemeId } from '../lib/settings.svelte.ts';
   import { colorPicker } from '../lib/colorpicker.svelte.ts';
   import { CUSTOM_GROUPS, CUSTOM_KEYS, CUSTOM_DEFAULTS, customStyle, isHex, type CustomKey } from '../lib/theme.ts';
   import { customBg, type Slot } from '../lib/custom-bg.svelte.ts';
   import { applyColor, applyFile, cropBackground, removeBackground, panelColor } from '../lib/custom-bg-actions.ts';
   import { pickFile } from '../lib/pick.ts';
+  import { ui } from '../lib/ui.svelte.ts';
+  import { themePresets, type ThemePreset } from '../lib/theme-presets.svelte.ts';
+  import ThemePresetCard from './ThemePresetCard.svelte';
+
+  // 'themes': color schemes, custom colors, backgrounds and presets. 'interface': the interface, transparency and rounded edges
+  let { part = 'themes' }: { part?: 'themes' | 'interface' } = $props();
 
   const INTERFACES: { id: 'standard' | 'rooms'; name: string; note: string }[] = [
     { id: 'standard', name: 'Standard', note: 'Channel tree, chat and members side by side' },
@@ -113,12 +121,47 @@
     store.saveSettings();
   }
 
+  // ─── Theme presets: the color scheme, colors, backgrounds, transparency and rounded edges under a name ───
+  let presetError = $state('');
+  let presetBusy = $state(false);
+  // The prompt closes itself right after its answer, so a problem is shown here, on the page, once the work is done
+  async function runPreset(work: () => Promise<string>) {
+    if (presetBusy) return;
+    presetBusy = true;
+    presetError = '';
+    try { presetError = await work(); } finally { presetBusy = false; }
+  }
+  function savePreset() {
+    ui.prompt = {
+      title: 'Save theme preset', label: 'Name', confirm: 'Save', input: 'text', initial: themePresets.suggestName(),
+      text: 'Saves the color scheme, its colors, the backgrounds, the transparency and the rounded edges as they are now.',
+      onsubmit: name => void runPreset(() => themePresets.add(name))
+    };
+  }
+  function renamePreset(p: ThemePreset) {
+    ui.prompt = { title: 'Rename theme preset', label: 'Name', confirm: 'Rename', input: 'text', initial: p.name, onsubmit: name => themePresets.rename(p.id, name) };
+  }
+  function replacePreset(p: ThemePreset) {
+    ui.prompt = {
+      title: 'Replace theme preset', label: '', confirm: 'Replace', input: 'none',
+      text: `Replace "${p.name}" with the theme, colors and backgrounds you have now?`,
+      onsubmit: () => void runPreset(() => themePresets.update(p.id))
+    };
+  }
+  function deletePreset(p: ThemePreset) {
+    ui.prompt = {
+      title: 'Delete theme preset', label: '', confirm: 'Delete', danger: true, input: 'none',
+      text: `Delete "${p.name}"? What you have now stays as it is.`,
+      onsubmit: () => { void themePresets.remove(p.id); }
+    };
+  }
   function resetCustom() {
     store.settings.customColors = { ...CUSTOM_DEFAULTS };
     store.saveSettings();
   }
 </script>
 
+{#if part === 'themes'}
 <h3>Color scheme</h3>
 <div class="themes" role="radiogroup" aria-label="Color scheme">
   {#each THEMES as t (t.id)}
@@ -157,13 +200,10 @@
 {#if store.settings.theme === 'custom'}
   <div class="custom">
     <div class="custom-bar">
-      <label class="from">
+      <div class="from">
         <span>Start from</span>
-        <select value={startFrom} onchange={(e) => copyFrom(e.currentTarget.value)} aria-label="Copy the colors of a color scheme">
-          <option value="">Choose a scheme…</option>
-          {#each THEMES as t (t.id)}<option value={t.id}>{t.name}</option>{/each}
-        </select>
-      </label>
+        <Dropdown value={startFrom} label="Copy the colors of a color scheme" options={[{ value: '', label: 'Choose a scheme…' }, ...THEMES.map(x => ({ value: x.id, label: x.name }))]} onchange={copyFrom} />
+      </div>
       <button class="reset" onclick={resetCustom}>Reset to Dark</button>
     </div>
     {#each CUSTOM_GROUPS as g (g.title)}
@@ -180,8 +220,10 @@
       </div>
     {/each}
 
-    <h4>Background</h4>
-    <p class="help">A color, picture, GIF or video behind the app, for the whole space or for each panel on its own. Kept on this computer only. A picture always fills its area, and can be darkened and blurred.</p>
+    <div class="hfield head">
+  <h4>Background</h4>
+  <Help>A color, picture, GIF or video behind the app, for the whole space or for each panel on its own. Kept on this computer only. A picture always fills its area, and can be darkened and blurred.</Help>
+</div>
     <div class="bgbox">
       {#each BG_ROWS as r (r.scope)}
         {@const e = customBg.slots[r.scope]}
@@ -217,7 +259,27 @@
   </div>
 {/if}
 
-<h3 class="gap">Interface</h3>
+<div class="hfield head">
+  <h3 class="gap">Theme presets</h3>
+  <Help>Save how the app looks now (color scheme, colors, backgrounds, transparency and rounded edges) under a name, and bring it back with one click. Kept on this computer only.</Help>
+</div>
+<div class="preset-bar">
+  <button class="save-preset" disabled={presetBusy} onclick={savePreset}>Save current as preset...</button>
+</div>
+{#if themePresets.list.length}
+  <div class="themes presets" aria-label="Theme presets">
+    {#each themePresets.list as p (p.id)}
+      <ThemePresetCard {p} busy={presetBusy} onapply={() => runPreset(() => themePresets.apply(p.id))}
+        onrename={() => renamePreset(p)} onreplace={() => replacePreset(p)} ondelete={() => deletePreset(p)} />
+    {/each}
+  </div>
+{:else}
+  <p class="help">No presets yet.</p>
+{/if}
+{#if presetError}<p class="preset-error">{presetError}</p>{/if}
+
+{:else}
+<h3>Interface</h3>
 <div class="themes" role="radiogroup" aria-label="Interface">
   {#each INTERFACES as f (f.id)}
     {@const on = (store.settings.interface ?? 'standard') === f.id}
@@ -240,13 +302,17 @@
   {/each}
 </div>
 
-<h4 class="gap">Transparency</h4>
-<p class="help">How much the background shows through windows and menus, buttons, and the bars and title panels. At 0% a surface is solid.</p>
-<label class="check">
+<div class="hfield head">
+  <h4 class="gap">Transparency</h4>
+  <Help>How much the background shows through windows and menus, buttons, and the bars and title panels. At 0% a surface is solid.</Help>
+</div>
+<div class="hrow">
+  <label class="check">
   <input type="checkbox" checked={store.settings.glassSync} onchange={e => { store.settings.glassSync = e.currentTarget.checked; store.saveSettings(); }} />
   Sync
 </label>
-<p class="help">Changing one slider changes the same slider in the other two.</p>
+  <Help>Changing one slider changes the same slider in the other two.</Help>
+</div>
 {#each GLASS as g (g.id)}
   <div class="round-row">
     <label for="g-{g.id}-t">{g.label}</label>
@@ -270,11 +336,13 @@
   {/if}
 {/each}
 
-<label class="check rounded">
+<div class="hrow">
+  <label class="check rounded">
   <input type="checkbox" checked={store.settings.rounded} onchange={e => { store.settings.rounded = e.currentTarget.checked; store.saveSettings(); }} />
   Rounded edges
 </label>
-<p class="help">Rounds menus, windows, server icons and user cards. Applies to both interfaces.</p>
+  <Help>Rounds menus, windows, server icons and user cards. Applies to both interfaces.</Help>
+</div>
 {#if store.settings.rounded}
   <div class="round-row">
     <label for="a-round">Roundness</label>
@@ -282,6 +350,7 @@
       oninput={e => { store.settings.roundness = Number(e.currentTarget.value); store.saveSettings(); }} />
     <output for="a-round">{store.settings.roundness}%</output>
   </div>
+{/if}
 {/if}
 
 <style>
@@ -346,5 +415,10 @@
   .bgsliders input { flex: 1; min-width: 0; padding: 0; border: 0; background: transparent; accent-color: var(--accent); }
   .bgsliders output { width: 44px; text-align: right; font-variant-numeric: tabular-nums; }
   .bgerror { margin: 0; padding: 8px 12px; font-size: 13px; color: var(--danger); border-top: 1px solid var(--line); }
+  .preset-bar { margin-top: 10px; }
+  .save-preset { padding: 6px 14px; border: 1px solid var(--line); background: var(--bg-3); color: var(--text); }
+  .save-preset:hover:not(:disabled) { background: var(--accent); color: var(--accent-text); border-color: var(--accent); }
+  .save-preset:disabled { opacity: 0.45; }
+  .preset-error { margin: 8px 0 0; font-size: 13px; color: var(--danger); }
   .m-box { margin-top: auto; height: 10px; background: var(--bg-3); border: 1px solid var(--line); }
 </style>

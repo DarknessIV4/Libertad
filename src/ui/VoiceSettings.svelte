@@ -1,4 +1,6 @@
 <script lang="ts">
+  import Help from './Help.svelte';
+  import Dropdown from './Dropdown.svelte';
   import { onDestroy } from 'svelte';
   import { voice, type TransmitMode, type Detector } from '../lib/audio/voice.svelte.ts';
   import { session, sessions } from '../lib/session.svelte.ts';
@@ -8,6 +10,9 @@
     voice.update({ forceTcp: on });
     for (const s of sessions.list) if (s.client) s.client.forceTcp = on;
   }
+
+  // 'devices': microphone, speakers, volumes and the test (Voice). 'engine': how it is sent and cleaned (Input Engine)
+  let { part = 'devices' }: { part?: 'devices' | 'engine' } = $props();
 
   const s = voice.settings;
   let capturing = $state(false);
@@ -49,76 +54,18 @@
   {#if voice.error}<p class="error">{voice.error}</p>{/if}
   {#if voice.notice}<p class="help">{voice.notice}</p>{/if}
 
+  {#if part === 'devices'}
   <h3>Devices</h3>
   <div class="grid">
     <div>
       <label for="v-in">Microphone</label>
-      <select id="v-in" value={s.inputDevice} onchange={e => voice.update({ inputDevice: e.currentTarget.value })}>
-        {#each voice.inputDevices as d (d.id)}<option value={d.id}>{d.label}</option>{:else}<option value="default">System default</option>{/each}
-      </select>
+      <Dropdown id="v-in" value={s.inputDevice} options={voice.inputDevices.length ? voice.inputDevices.map(d => ({ value: d.id, label: d.label })) : [{ value: 'default', label: 'System default' }]} onchange={v => voice.update({ inputDevice: v })} />
     </div>
     <div>
       <label for="v-out">Speakers / headphones</label>
-      <select id="v-out" value={s.outputDevice} onchange={e => voice.update({ outputDevice: e.currentTarget.value })}>
-        {#each voice.outputDevices as d (d.id)}<option value={d.id}>{d.label}</option>{:else}<option value="default">System default</option>{/each}
-      </select>
+      <Dropdown id="v-out" value={s.outputDevice} options={voice.outputDevices.length ? voice.outputDevices.map(d => ({ value: d.id, label: d.label })) : [{ value: 'default', label: 'System default' }]} onchange={v => voice.update({ outputDevice: v })} />
     </div>
   </div>
-
-  <h3>Transmit</h3>
-  <div class="modes" role="radiogroup" aria-label="Transmit mode">
-    {#each modes as m (m.id)}
-      <button role="radio" aria-checked={s.mode === m.id} class:active={s.mode === m.id} onclick={() => voice.update({ mode: m.id })}>
-        <strong>{m.label}</strong><small>{m.help}</small>
-      </button>
-    {/each}
-  </div>
-
-  {#if s.mode === 'ptt'}
-    <label for="v-ptt">Push-to-talk key</label>
-    <div class="row">
-      <button id="v-ptt" class="btn key" class:capturing onclick={() => (capturing = true)}>
-        {capturing ? 'Press a key... (Esc cancels)' : keyName(s.pttKey)}
-      </button>
-      <span class="hint" class:on={voice.pttDown}>{voice.pttDown ? 'Talking' : 'Hold the key to talk'}</span>
-    </div>
-    <p class="help">Works while Libertad is focused. System-wide push to talk is planned.</p>
-  {/if}
-
-  {#if s.mode === 'vad'}
-    <label for="v-det">Voice detection</label>
-    <select id="v-det" value={s.detector} onchange={e => voice.update({ detector: e.currentTarget.value as Detector })}>
-      <option value="standard">Standard: Normal</option>
-      <option value="gate">Noise gate: Good</option>
-      <option value="rnnoise">RNNoise probability: Good</option>
-      <option value="silero">Silero VAD: Best</option>
-    </select>
-    <p class="help">{s.detector === 'standard' ? 'Sends when the sound is louder than the threshold.'
-      : s.detector === 'gate' ? 'Like Standard, but it closes lower than it opens and fades the sound in and out, so there are fewer cut-offs and clicks.'
-      : s.detector === 'rnnoise' ? 'Sends when RNNoise judges that it is speech, not just loud. Light on the processor.'
-      : 'Sends when Silero judges that it is speech, not just loud. The most accurate; the model loads the first time it is used.'}</p>
-  {/if}
-
-  <label for="v-level">Input level{s.mode === 'vad' ? (byProb ? ' and speech' : ' and threshold') : ''}</label>
-  <div class="meter" class:open={s.mode !== 'vad' || open} aria-hidden="true">
-    <div class="level-bar" style:width="{pct(voice.level)}%"></div>
-    {#if s.mode === 'vad' && !byProb}<div class="mark" style:left="{pct(s.vadThreshold)}%"></div>{/if}
-  </div>
-  {#if voice.level <= -99}<p class="help">{voice.diag || 'Audio engine not running'}</p>{/if}
-  {#if s.mode === 'vad'}
-    {#if byProb}
-      <input id="v-level" type="range" min="5" max="95" step="1" value={s.speechThreshold}
-        oninput={e => voice.update({ speechThreshold: Number(e.currentTarget.value) })} aria-label="Speech threshold" />
-      <p class="help">Speak normally; the bar turns green when it hears speech. Needs {s.speechThreshold}% certainty: lower catches quieter speech, higher lets less noise through.</p>
-    {:else}
-      <input id="v-level" type="range" min={METER_MIN} max="0" step="1" value={s.vadThreshold}
-        oninput={e => voice.update({ vadThreshold: Number(e.currentTarget.value) })} aria-label="Voice activity threshold" />
-      <p class="help">Speak normally and put the marker just below your voice; the bar turns green when you would be sending. Threshold {s.vadThreshold} dB.</p>
-    {/if}
-    <label for="v-hold">Keep sending after speech: {s.vadHoldMs} ms</label>
-    <input id="v-hold" type="range" min="100" max="1500" step="50" value={s.vadHoldMs}
-      oninput={e => voice.update({ vadHoldMs: Number(e.currentTarget.value) })} />
-  {/if}
 
   <div class="grid">
     <div>
@@ -137,12 +84,71 @@
     <button class="btn" class:primary={voice.testing} onclick={() => voice.setTesting(!voice.testing)}>
       {voice.testing ? 'Stop test' : 'Test microphone'}
     </button>
-    <span class="help">{voice.testing ? 'You should hear yourself. Use headphones to avoid feedback.' : 'Plays your microphone back to you'}</span>
+    <Help>{voice.testing ? 'You should hear yourself. Use headphones to avoid feedback.' : 'Plays your microphone back to you'}</Help>
   </div>
 
+  {:else}
+  <h3>Transmit</h3>
+  <div class="modes" role="radiogroup" aria-label="Transmit mode">
+    {#each modes as m (m.id)}
+      <button role="radio" aria-checked={s.mode === m.id} class:active={s.mode === m.id} onclick={() => voice.update({ mode: m.id })}>
+        <strong>{m.label}</strong><small>{m.help}</small>
+      </button>
+    {/each}
+  </div>
+
+  {#if s.mode === 'ptt'}
+    <label for="v-ptt">Push-to-talk key</label>
+    <div class="row">
+      <button id="v-ptt" class="btn key" class:capturing onclick={() => (capturing = true)}>
+        {capturing ? 'Press a key... (Esc cancels)' : keyName(s.pttKey)}
+      </button>
+      <span class="hint" class:on={voice.pttDown}>{voice.pttDown ? 'Talking' : 'Hold the key to talk'}</span>
+      <Help>Works while Libertad is focused. System-wide push to talk is planned.</Help>
+    </div>
+  {/if}
+
+  {#if s.mode === 'vad'}
+    <label for="v-det">Voice detection</label>
+    <div class="hfield">
+      <Dropdown id="v-det" value={s.detector} options={[{ value: 'standard', label: 'Standard: Normal' }, { value: 'gate', label: 'Noise gate: Good' }, { value: 'rnnoise', label: 'RNNoise probability: Good' }, { value: 'silero', label: 'Silero VAD: Best' }]} onchange={v => voice.update({ detector: v as Detector })} />
+      <Help>{s.detector === 'standard' ? 'Sends when the sound is louder than the threshold.'
+      : s.detector === 'gate' ? 'Like Standard, but it closes lower than it opens and fades the sound in and out, so there are fewer cut-offs and clicks.'
+      : s.detector === 'rnnoise' ? 'Sends when RNNoise judges that it is speech, not just loud. Light on the processor.'
+      : 'Sends when Silero judges that it is speech, not just loud. The most accurate; the model loads the first time it is used.'}</Help>
+    </div>
+  {/if}
+
+  <label for="v-level">Input level{s.mode === 'vad' ? (byProb ? ' and speech' : ' and threshold') : ''}</label>
+  <div class="meter" class:open={s.mode !== 'vad' || open} aria-hidden="true">
+    <div class="level-bar" style:width="{pct(voice.level)}%"></div>
+    {#if s.mode === 'vad' && !byProb}<div class="mark" style:left="{pct(s.vadThreshold)}%"></div>{/if}
+  </div>
+  {#if voice.level <= -99}<p class="help">{voice.diag || 'Audio engine not running'}</p>{/if}
+  {#if s.mode === 'vad'}
+    {#if byProb}
+      <div class="hfield">
+        <input id="v-level" type="range" min="5" max="95" step="1" value={s.speechThreshold}
+        oninput={e => voice.update({ speechThreshold: Number(e.currentTarget.value) })} aria-label="Speech threshold" />
+        <Help>Speak normally; the bar turns green when it hears speech. Needs {s.speechThreshold}% certainty: lower catches quieter speech, higher lets less noise through.</Help>
+      </div>
+    {:else}
+      <div class="hfield">
+        <input id="v-level" type="range" min={METER_MIN} max="0" step="1" value={s.vadThreshold}
+        oninput={e => voice.update({ vadThreshold: Number(e.currentTarget.value) })} aria-label="Voice activity threshold" />
+        <Help>Speak normally and put the marker just below your voice; the bar turns green when you would be sending. Threshold {s.vadThreshold} dB.</Help>
+      </div>
+    {/if}
+    <label for="v-hold">Keep sending after speech: {s.vadHoldMs} ms</label>
+    <input id="v-hold" type="range" min="100" max="1500" step="50" value={s.vadHoldMs}
+      oninput={e => voice.update({ vadHoldMs: Number(e.currentTarget.value) })} />
+  {/if}
+
   <h3>Processing</h3>
-  <label class="check"><input type="checkbox" checked={s.releaseMicMuted} onchange={e => voice.update({ releaseMicMuted: e.currentTarget.checked })} /> Give the microphone back while muted</label>
-  <p class="help">For Bluetooth headsets: with the microphone open, a headset switches to its telephone mode and everything sounds like a phone call. Muted, you then hear in full quality. To talk in full quality too, choose the phone's own microphone above instead of the headset's. No reminder when you speak while muted.{#if s.releaseMicMuted && voice.running} <strong>{voice.micOpen ? 'The microphone is open now.' : 'The microphone is given back now.'}</strong>{/if}</p>
+  <div class="hrow">
+    <label class="check"><input type="checkbox" checked={s.releaseMicMuted} onchange={e => voice.update({ releaseMicMuted: e.currentTarget.checked })} /> Give the microphone back while muted</label>
+    <Help>For Bluetooth headsets: with the microphone open, a headset switches to its telephone mode and everything sounds like a phone call. Muted, you then hear in full quality. To talk in full quality too, choose the phone's own microphone above instead of the headset's. No reminder when you speak while muted.{#if s.releaseMicMuted && voice.running} <strong>{voice.micOpen ? 'The microphone is open now.' : 'The microphone is given back now.'}</strong>{/if}</Help>
+  </div>
   <div class="ns-row">
     <label class="check"><input type="checkbox" checked={s.noiseSuppression} onchange={e => voice.update({ noiseSuppression: e.currentTarget.checked })} /> Noise suppression</label>
     <!-- A loaded engine cannot be unloaded, only dropped by loading the page again (settings are saved already) -->
@@ -150,28 +156,35 @@
     <span class="ns-note">(Disconnects from servers, Clears old module)</span>
   </div>
   <label for="v-ns">Noise suppression engine</label>
-  <select id="v-ns" value={s.noiseEngine} disabled={!s.noiseSuppression} onchange={e => voice.update({ noiseEngine: e.currentTarget.value as NoiseEngine })}>
-    <option value="speex">Speex: Lightest</option>
-    <option value="rnnoise">RNNoise: Medium</option>
-    <option value="deepfilter">DeepFilterNet3: Heaviest</option>
-  </select>
+  <Dropdown id="v-ns" value={s.noiseEngine} disabled={!s.noiseSuppression} options={[{ value: 'speex', label: 'Speex: Lightest' }, { value: 'rnnoise', label: 'RNNoise: Medium' }, { value: 'deepfilter', label: 'DeepFilterNet3: Heaviest' }]} onchange={v => voice.update({ noiseEngine: v as NoiseEngine })} />
   {#if s.noiseEngine === 'rnnoise'}
     <label for="v-ns-set">Strength: {s.rnnoiseStrength}%</label>
-    <input id="v-ns-set" type="range" min="0" max="100" step="5" value={s.rnnoiseStrength} disabled={!s.noiseSuppression}
+    <div class="hfield">
+      <input id="v-ns-set" type="range" min="0" max="100" step="5" value={s.rnnoiseStrength} disabled={!s.noiseSuppression}
       oninput={e => voice.update({ rnnoiseStrength: Number(e.currentTarget.value) })} />
-    <p class="help">How much of the cleaned voice is mixed in. 100% removes the most noise; lower keeps more of the original sound.</p>
+      <Help>How much of the cleaned voice is mixed in. 100% removes the most noise; lower keeps more of the original sound.</Help>
+    </div>
   {:else if s.noiseEngine === 'speex'}
     <label for="v-ns-set">Noise reduction: {-s.speexLevel} dB</label>
-    <input id="v-ns-set" type="range" min="-60" max="-5" step="1" value={s.speexLevel} disabled={!s.noiseSuppression}
+    <div class="hfield">
+      <input id="v-ns-set" type="range" min="-60" max="-5" step="1" value={s.speexLevel} disabled={!s.noiseSuppression}
       oninput={e => voice.update({ speexLevel: Number(e.currentTarget.value) })} />
-    <p class="help">Higher removes more noise but can make the voice sound thin or watery.</p>
+      <Help>Higher removes more noise but can make the voice sound thin or watery.</Help>
+    </div>
   {:else}
     <label for="v-ns-set">Noise reduction: up to {s.dfLevel} dB</label>
-    <input id="v-ns-set" type="range" min="6" max="100" step="1" value={s.dfLevel} disabled={!s.noiseSuppression}
+    <div class="hfield">
+      <input id="v-ns-set" type="range" min="6" max="100" step="1" value={s.dfLevel} disabled={!s.noiseSuppression}
       oninput={e => voice.update({ dfLevel: Number(e.currentTarget.value) })} />
-    <p class="help">The most noise the model may remove. Higher is cleaner; around 100 can sound choppy. Needs the most processing.</p>
-    <label class="check"><input type="checkbox" checked={s.enhance} disabled={!s.noiseSuppression} onchange={e => voice.update({ enhance: e.currentTarget.checked })} /> Enhance voice</label>
-    <p class="help">For poor microphones: trims rumble and mud, adds clarity, evens out loud and quiet speech and raises a quiet voice to a steady level. Works best with automatic gain control off.</p>
+      <Help>The most noise the model may remove. Higher is cleaner; around 100 can sound choppy. Needs the most processing.</Help>
+    </div>
+    <div class="hrow">
+      <label class="check"><input type="checkbox" checked={s.enhance} disabled={!s.noiseSuppression} onchange={e => voice.update({ enhance: e.currentTarget.checked })} /> Enhance voice</label>
+      <Help>
+        <p>For poor microphones: trims rumble and mud, adds clarity, evens out loud and quiet speech and raises a quiet voice to a steady level. Works best with automatic gain control off.</p>
+        <p>Low cut and less muddiness remove boom; clarity adds presence. Evening out compresses loud peaks (0% is off). Target level and most it may raise set how loud a quiet voice is brought up to; raise the target if you still sound quiet, lower the maximum if background noise comes up between words.</p>
+      </Help>
+    </div>
     {#if s.enhance}
       <div class="grid">
         <div>
@@ -205,7 +218,6 @@
             oninput={e => voice.update({ enhBoost: Number(e.currentTarget.value) })} />
         </div>
       </div>
-      <p class="help">Low cut and less muddiness remove boom; clarity adds presence. Evening out compresses loud peaks (0% is off). Target level and most it may raise set how loud a quiet voice is brought up to; raise the target if you still sound quiet, lower the maximum if background noise comes up between words.</p>
     {/if}
   {/if}
   <label class="check"><input type="checkbox" checked={s.echoCancellation} onchange={e => voice.update({ echoCancellation: e.currentTarget.checked })} /> Echo cancellation (for speakers instead of headphones)</label>
@@ -223,24 +235,22 @@
     </div>
     <div>
       <label for="v-frame">Audio per packet</label>
-      <select id="v-frame" value={String(s.frameMs)} onchange={e => voice.update({ frameMs: Number(e.currentTarget.value) as 10 | 20 | 40 | 60 })}>
-        <option value="10">10 ms (lowest latency)</option>
-        <option value="20">20 ms (recommended)</option>
-        <option value="40">40 ms</option>
-        <option value="60">60 ms (least bandwidth)</option>
-      </select>
+      <Dropdown id="v-frame" value={String(s.frameMs)} options={[{ value: '10', label: '10 ms (lowest latency)' }, { value: '20', label: '20 ms (recommended)' }, { value: '40', label: '40 ms' }, { value: '60', label: '60 ms (least bandwidth)' }]} onchange={v => voice.update({ frameMs: Number(v) as 10 | 20 | 40 | 60 })} />
     </div>
   </div>
   <label class="check"><input type="checkbox" checked={s.forceTcp} onchange={e => setForceTcp(e.currentTarget.checked)} /> Send voice over TCP only (for networks that block or mangle UDP)</label>
   <label for="v-jit">Jitter buffer: {s.jitterMs} ms</label>
-  <input id="v-jit" type="range" min="20" max="300" step="10" value={s.jitterMs}
+  <div class="hfield">
+    <input id="v-jit" type="range" min="20" max="300" step="10" value={s.jitterMs}
     oninput={e => voice.update({ jitterMs: Number(e.currentTarget.value) })} />
-  <p class="help">Higher values smooth out bad connections at the cost of delay.</p>
+    <Help>Higher values smooth out bad connections at the cost of delay.</Help>
+  </div>
 
   {#if session.status === 'connected'}
     <h3>Statistics</h3>
     {@const t = session.voiceTransport}
     <p class="help stats">Sent {voice.stats.sent} packets, received {voice.stats.received}, decoded {voice.stats.decoded}, gaps {voice.stats.lost}. Transport: {t.udp ? `UDP, ${Math.round(t.rtt)} ms ping` : 'TCP tunnel'}.</p>
+  {/if}
   {/if}
 </div>
 

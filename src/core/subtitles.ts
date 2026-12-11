@@ -111,6 +111,71 @@ export function subtitlesPath(type: 'movie' | 'series', id: string, extra: { has
   return `/subtitles/${type}/${encodeURIComponent(id)}${tail}.json`;
 }
 
+// ─── Absolute episode numbers ─────────────────────────────────────────────────
+// Fansub files count an anime's episodes straight through ("Black Clover - 52"), while IMDb (and so OpenSubtitles) splits
+// the same show into seasons (S02E01). Stremio never has to translate: the id it asks with comes from the show's episode
+// list ("tt7322224:2:1"). This is the same list used the other way round.
+
+export interface EpisodeEntry { season?: number; episode?: number; number?: number }
+export interface SeasonEpisode { season: number; episode: number }
+
+// The episodes of a show in watching order; specials (season 0) and entries with no number are not part of the count
+function ordered(videos: readonly EpisodeEntry[]): SeasonEpisode[] {
+  return videos
+    .map(v => ({ season: Number(v.season ?? 0), episode: Number(v.episode ?? v.number ?? 0) }))
+    .filter(v => Number.isInteger(v.season) && Number.isInteger(v.episode) && v.season > 0 && v.episode > 0)
+    .sort((a, b) => a.season - b.season || a.episode - b.episode);
+}
+
+// 52 -> { season: 2, episode: 1 }
+export function absoluteToSeasonEpisode(videos: readonly EpisodeEntry[], absolute: number): SeasonEpisode | null {
+  if (!Number.isInteger(absolute) || absolute < 1) return null;
+  return ordered(videos)[absolute - 1] ?? null;
+}
+
+// How many episodes each season holds, for the log: { 1: 51, 2: 51, ... }. This is what shows whether the list
+// Cinemeta sent splits the show the way IMDb does.
+export function seasonSizes(videos: readonly EpisodeEntry[]): Record<number, number> {
+  const out: Record<number, number> = {};
+  for (const v of ordered(videos)) out[v.season] = (out[v.season] ?? 0) + 1;
+  return out;
+}
+
+// Finds IMDb's season split by asking, when no episode list has it (Cinemeta files all 170 Black Clover episodes under
+// season 1, IMDb and so OpenSubtitles split them 50 + 51 + ...). `has(season, episode)` says whether that episode exists
+// there. Each season's length is found by bisection, then the straight-through number is walked down through the seasons:
+// 71 -> season 1 holds 50 -> S02E21. Assumes an episode exists wherever a later one does (no gaps).
+export async function splitByProbing(absolute: number, has: (season: number, episode: number) => Promise<boolean>, maxSeasons = 12): Promise<SeasonEpisode | null> {
+  if (!Number.isInteger(absolute) || absolute < 1) return null;
+  let left = absolute;
+  for (let season = 1; season <= maxSeasons; season++) {
+    if (!(await has(season, 1))) return null;
+    if (await has(season, left)) return { season, episode: left };
+    let lo = 1, hi = left; // lo exists, hi does not
+    while (hi - lo > 1) {
+      const mid = (lo + hi) >> 1;
+      if (await has(season, mid)) lo = mid; else hi = mid;
+    }
+    left -= lo;
+  }
+  return null;
+}
+
+// { season: 2, episode: 1 } -> 52
+export function seasonEpisodeToAbsolute(videos: readonly EpisodeEntry[], season: number, episode: number): number | null {
+  const i = ordered(videos).findIndex(v => v.season === season && v.episode === episode);
+  return i < 0 ? null : i + 1;
+}
+
+// What Cinemeta says about a show, as far as telling an anime from a series that merely has seasons
+export interface ShowMeta { genres?: unknown; genre?: unknown; country?: unknown; language?: unknown }
+const words = (x: unknown): string => (Array.isArray(x) ? x.join(',') : typeof x === 'string' ? x : '').toLowerCase();
+export function looksLikeAnime(meta: ShowMeta): boolean {
+  const genres = `${words(meta.genres)},${words(meta.genre)}`;
+  const origin = `${words(meta.country)},${words(meta.language)}`;
+  return /\banim(?:e|ation)\b/.test(genres) && /japan/.test(origin);
+}
+
 // ─── Languages ────────────────────────────────────────────────────────────────
 
 const LANGS: [iso3: string, iso2: string][] = [
@@ -287,3 +352,51 @@ export function parseSubtitles(text: string): Cue[] {
   }
   return cues.sort((a, b) => a.start - b.start);
 }
+
+// ─── OpenSubtitles' public search (no account) ────────────────────────────────
+// https://rest.opensubtitles.org/search/<name>-<value>/...: every language of an episode or file, where the Stremio addon
+// passes on only a few. The names must come in alphabetical order. The answer is a list of rows; each has a download link
+// to a gzip-packed file.
+
+export interface LegacyQuery { imdb?: string | null; season?: number; episode?: number; hash?: string | null; size?: number; query?: string }
+
+export function legacySearchPath(q: LegacyQuery): string | null {
+  const parts: [string, string][] = [];
+  if (q.imdb && q.episode != null) {
+    parts.push(['episode', String(q.episode)], ['imdbid', q.imdb.replace(/^tt0*/, '')], ['season', String(q.season ?? 1)]);
+  } else if (q.imdb) parts.push(['imdbid', q.imdb.replace(/^tt0*/, '')]);
+  if (q.hash && q.size) parts.push(['moviebytesize', String(q.size)], ['moviehash', q.hash]);
+  if (q.query) parts.push(['query', q.query.toLowerCase().replace(/[^a-z0-9 ]+/g, ' ').trim().replace(/\s+/g, '%20')]);
+  if (!parts.length) return null;
+  parts.sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0));
+  return `/search/${parts.map(([k, v]) => `${k}-${v}`).join('/')}/sublanguageid-all`;
+}
+
+export interface LegacyRow {
+  IDSubtitleFile?: unknown; SubLanguageID?: unknown; SubDownloadLink?: unknown; SubDownloadsCnt?: unknown; MatchedBy?: unknown;
+  SubFormat?: unknown; SeriesSeason?: unknown; SeriesEpisode?: unknown
+}
+
+// The usable rows as options, the ones made for exactly this file first, then the most downloaded; `want` keeps an episode
+// search from returning another episode when the service widens it
+export function parseLegacyRows(rows: unknown, want?: { season?: number; episode?: number }, skipped?: (why: string) => void): SubtitleOption[] {
+  if (!Array.isArray(rows)) return [];
+  const ok = (rows as LegacyRow[]).filter(r => {
+    if (typeof r?.SubDownloadLink !== 'string' || typeof r.SubLanguageID !== 'string') { skipped?.('no link or language'); return false; }
+    if (typeof r.SubFormat === 'string' && !/^(srt|vtt)$/i.test(r.SubFormat)) { skipped?.(`format ${r.SubFormat} (${r.SubLanguageID})`); return false; }
+    if (want?.episode != null && Number(r.SeriesEpisode) > 0 && Number(r.SeriesEpisode) !== want.episode) { skipped?.(`episode ${r.SeriesEpisode} is not ${want.episode} (${r.SubLanguageID})`); return false; }
+    if (want?.season != null && Number(r.SeriesSeason) > 0 && Number(r.SeriesSeason) !== want.season) { skipped?.(`season ${r.SeriesSeason} is not ${want.season} (${r.SubLanguageID})`); return false; }
+    return true;
+  });
+  const score = (r: LegacyRow) => (r.MatchedBy === 'moviehash' ? 1e9 : 0) + (Number(r.SubDownloadsCnt) || 0);
+  ok.sort((a, b) => score(b) - score(a));
+  return ok.map(r => ({
+    id: `osl-${String(r.IDSubtitleFile ?? r.SubDownloadLink).slice(0, 40)}`,
+    url: r.SubDownloadLink as string,
+    lang: normLang(r.SubLanguageID as string),
+    source: 'OpenSubtitles'
+  }));
+}
+
+// A subtitle file may arrive gzip-packed (the public search's links are)
+export function isGzip(b: Uint8Array): boolean { return b.length > 2 && b[0] === 0x1f && b[1] === 0x8b; }

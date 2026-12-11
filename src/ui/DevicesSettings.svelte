@@ -1,4 +1,5 @@
 <script lang="ts">
+  import Help from './Help.svelte';
   import { devices } from '../lib/devices.svelte.ts';
   import { identities } from '../lib/identities.svelte.ts';
   import { ui } from '../lib/ui.svelte.ts';
@@ -34,6 +35,7 @@
     c.friends && `${c.friends} new friend${c.friends === 1 ? '' : 's'}`,
     c.removed && `${c.removed} friend${c.removed === 1 ? '' : 's'} removed`,
     c.pictures && `${c.pictures} friend picture${c.pictures === 1 ? '' : 's'}`,
+    c.addons && `${c.addons} add-on change${c.addons === 1 ? '' : 's'}`,
     c.profile && `${c.profile} profile picture${c.profile === 1 ? '' : 's'} or card${c.profile === 1 ? '' : 's'}`
   ].filter(Boolean).join(', ');
 
@@ -62,7 +64,6 @@
   const size = (n: number): string => n < 1024 ? `${n} B` : n < 1024 * 1024 ? `${(n / 1024).toFixed(1)} KB` : `${(n / 1024 / 1024).toFixed(1)} MB`;
 </script>
 
-<p class="help">Devices you linked by scanning your identity's QR code. Linking keeps a permanent encrypted connection between them while Libertad is open on both. When both are connected, <strong>Sync</strong> brings what is new on either one to the other: profile pictures and cards, friends (also the ones you remove), and your friends' pictures.</p>
 
 {#if devices.self}
   <div class="me">
@@ -80,18 +81,27 @@
   </div>
 {/if}
 
-<h3>Sync</h3>
+<div class="hfield head">
+  <h3>Sync</h3>
+  <Help>These are chosen on each device. Only what both devices have turned on is synced.</Help>
+</div>
 <div class="opts">
   <label class="check"><input type="checkbox" checked={devices.options.enabled} onchange={e => devices.setOption('enabled', e.currentTarget.checked)} /> Sync with my linked devices</label>
   <div class="sub" class:off={!devices.options.enabled}>
     <label class="check"><input type="checkbox" disabled={!devices.options.enabled} checked={devices.options.profile} onchange={e => devices.setOption('profile', e.currentTarget.checked)} /> Profile (picture, banner, profile card, user card)</label>
     <label class="check"><input type="checkbox" disabled={!devices.options.enabled} checked={devices.options.friends} onchange={e => devices.setOption('friends', e.currentTarget.checked)} /> Friends (new ones, and the ones you remove)</label>
     <label class="check indent"><input type="checkbox" disabled={!devices.options.enabled || !devices.options.friends} checked={devices.options.friendCards} onchange={e => devices.setOption('friendCards', e.currentTarget.checked)} /> Friends' profiles (their pictures and cards)</label>
+    <label class="check"><input type="checkbox" disabled={!devices.options.enabled} checked={devices.options.addons} onchange={e => devices.setOption('addons', e.currentTarget.checked)} /> Add-Ons (torrent providers and updates provider; the newest change wins, removals too)</label>
   </div>
-  <p class="help">These are chosen on each device. Only what both devices have turned on is synced.</p>
 </div>
 
-<h3>Linked devices</h3>
+<div class="hfield head">
+  <h3>Linked devices</h3>
+  <Help>
+    <p>Devices you linked by scanning your identity's QR code. Linking keeps a permanent encrypted connection between them while Libertad is open on both. When both are connected, <strong>Sync</strong> brings what is new on either one to the other: profile pictures and cards, friends (also the ones you remove), your friends' pictures, and your add-ons (the newest change of each wins, removals too).</p>
+    <p>Removing a friend deletes everything kept about them (their pictures, cards and friend code) and, at the next sync, on your linked devices too, unless you added them again after. A profile picture or card is taken from the device that changed it last.</p>
+  </Help>
+</div>
 <ul class="list">
   {#each devices.list as d (d.key)}
     {@const s = devices.sync[d.key]}
@@ -134,11 +144,9 @@
 {:else if devices.list.length && !devices.state.running && devices.loaded}
   <p class="help">Not connected to the network yet...</p>
 {/if}
-<p class="help">Removing a friend deletes everything kept about them (their pictures, cards and friend code) and, at the next sync, on your linked devices too, unless you added them again after. A profile picture or card is taken from the device that changed it last.</p>
 
 <style>
   .help { margin: 10px 0 0; font-size: 13px; color: var(--text-dim); }
-  .help strong { color: var(--text); }
   .warn { color: var(--danger); overflow-wrap: anywhere; }
   h3 { margin: 24px 0 0; font-size: 15px; font-weight: 650; }
   .label { font-size: 11px; font-weight: 650; text-transform: uppercase; letter-spacing: 0.07em; color: var(--text-faint); }
@@ -153,7 +161,6 @@
   .check { display: flex; align-items: center; gap: 8px; font-size: 14px; color: var(--text); cursor: pointer; }
   .check.indent { margin-left: 24px; }
   .check.once { font-size: 13px; color: var(--text-dim); }
-  .opts .help { margin: 4px 0 0; }
   .link { color: var(--link); font-size: 13px; }
   .link:hover { text-decoration: underline; }
   .list { list-style: none; margin: 8px 0 0; padding: 0; display: flex; flex-direction: column; gap: 6px; }

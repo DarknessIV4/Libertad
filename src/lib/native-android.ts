@@ -1,6 +1,6 @@
 import type { YoutubeResult } from '../core/youtube-search.ts';
 import type { PlatformApi, IdentitySummary, PingResult, PublicServer, PhoneTorrentApi, P2pApi } from './native.ts';
-import type { P2pState, FriendProfileData, ProfileSlot, FriendProfileItem, BundleResult } from '../core/p2p-wire.ts';
+import type { P2pState, P2pGroupMessage, FriendProfileData, ProfileSlot, FriendProfileItem, BundleResult } from '../core/p2p-wire.ts';
 import type { DevicesState, DeviceView } from '../core/devices-wire.ts';
 import type { TorrentInfo, TorrentPlay, TorrentStats } from '../core/torrent-meta.ts';
 import type { Cue, SubtitleOption } from '../core/subtitles.ts';
@@ -8,12 +8,14 @@ import type { FoundEpisodes } from '../core/episodes.ts';
 import type { FoundTorrent, TitleResult } from '../core/search.ts';
 import type { Transport, ServerCertInfo, UdpChannel, CertDetails } from '../core/transport.ts';
 import {
-  CH, type CallMethod, type CastMethod, type CallMsg, type CastMsg, type ReplyMsg, type EventMsg, type EventName, type P12Backup, type P2pEventMsg
+  CH, type CallMethod, type CastMethod, type CallMsg, type CastMsg, type ReplyMsg, type EventMsg, type EventName, type P12Backup, type P2pEventMsg, type GroupAudioIn, type GroupAudioOut
 } from '../../mobile/shared/protocol.ts';
 import { installAndroidDisplayMedia } from './android-capture.ts';
 import { installAndroidCameraKeeper } from './android-camera.ts';
-import { createKeepAlive, capacitorConnectionService, backgroundPref, CALL_PREFIX, RING_PREFIX, ONLINE_LABEL, type ConnectionService } from './android-service.ts';
+import { createKeepAlive, capacitorConnectionService, backgroundPref, CALL_PREFIX, RING_PREFIX, GROUP_CALL_PREFIX, GROUP_RING_PREFIX, ONLINE_LABEL, type ConnectionService } from './android-service.ts';
 import { isAndroid } from './platform.ts';
+import { androidAppInfo } from './android-update.ts';
+import { createDeveloperApi, browserPhone, type PhoneDeveloperApi } from './developer-android.ts';
 
 // The Android app's side of Mumble server support: the same PlatformApi and transport the desktop app gets from
 // Electron's preload script (see native.ts), but backed by the Node.js backend in mobile/nodejs.
@@ -317,6 +319,8 @@ async function decodeProfileIn(key: string, data: { text: string; slots: Record<
 export function createP2pApi(backend: AndroidBackend): P2pApi {
   const call = <T>(method: CallMethod, ...args: unknown[]) => backend.call<T>(method, ...args);
   const on = (name: P2pEventMsg['name'], fn: (...args: any[]) => void) => backend.onP2p(e => { if (e.name === name) fn(...e.args); });
+  let outbox: GroupAudioOut[] = [];
+  let outboxTimer: ReturnType<typeof setTimeout> | null = null;
 
   // What a friend call needs of the phone is what a server connection needs: the app has to keep running in the background.
   // So the service runs while I am online for friends (a call can only arrive then), while one rings, and during a call.
@@ -331,6 +335,11 @@ export function createP2pApi(backend: AndroidBackend): P2pApi {
     mark('p2p-online', (s.running || s.starting) && backgroundPref.keepOnline() ? ONLINE_LABEL : null);
     mark('p2p-ring', s.call?.dir === 'in' && s.call.state === 'ringing' ? `${RING_PREFIX}${name}` : null);
     mark('p2p-call', s.call?.state === 'active' ? `${CALL_PREFIX}${name}` : null);
+    // A group call keeps the service the same way: while an invitation rings, and during the call (and the connection to it)
+    const g = s.group;
+    const gname = g ? (g.name || 'Group call') : '';
+    mark('p2p-gring', g?.state === 'ringing' ? `${GROUP_RING_PREFIX}${gname}` : null);
+    mark('p2p-gcall', g && g.state !== 'ringing' ? `${GROUP_CALL_PREFIX}${gname}` : null);
   };
   // The checkbox was changed: the online label follows it at once
   backgroundPref.subscribe(() => { if (lastState) follow(lastState); });
@@ -355,14 +364,64 @@ export function createP2pApi(backend: AndroidBackend): P2pApi {
     decline: async () => { await call('p2p.decline'); },
     hangUp: async () => { await call('p2p.hangUp'); },
     sendChat: async text => (await call('p2p.sendChat', text)) === true,
+    groupStart: async (friendKeys, name) => (await call('p2p.groupStart', friendKeys, name ?? '')) === true,
+    groupInvite: async friendKeys => Number(await call('p2p.groupInvite', friendKeys)) || 0,
+    groupAccept: async () => (await call('p2p.groupAccept')) === true,
+    groupDecline: async () => { await call('p2p.groupDecline'); },
+    groupLeave: async () => { await call('p2p.groupLeave'); },
+    groupEnd: async () => (await call('p2p.groupEnd')) === true,
+    sgCreate: async (name, friendKeys) => String(await call('p2p.sgCreate', name, friendKeys) ?? ''),
+    sgForget: async id => { await call('p2p.sgForget', id); },
+    sgHistory: async (keep, limit) => { await call('p2p.sgHistory', keep, limit); },
+    sgShare: async (on, messages, images) => { await call('p2p.sgShare', on, messages, images); },
+    sgSendImage: async (id, bytes, text, re) => {
+      let bin = '';
+      for (let i = 0; i < bytes.length; i += 8192) bin += String.fromCharCode(...bytes.subarray(i, i + 8192));
+      return (await call('p2p.sgSendImage', id, btoa(bin), text, re)) === true;
+    },
+    sgImage: async (id, h) => {
+      const r = await call('p2p.sgImage', id, h);
+      return typeof r === 'string' ? Uint8Array.from(atob(r), c => c.charCodeAt(0)) : null;
+    },
+    sgRename: async (id, name) => { await call('p2p.sgRename', id, name); },
+    sgCall: async (id, ring) => (await call('p2p.sgCall', id, ring)) === true,
+    sgJoin: async id => (await call('p2p.sgJoin', id)) === true,
+    sgInvite: async (id, who) => Number(await call('p2p.sgInvite', id, who)) || 0,
+    sgRoles: async (id, act) => String((await call('p2p.sgRoles', id, act)) ?? ''),
+    sgMod: async (id, member, op) => String((await call('p2p.sgMod', id, member, op)) ?? ''),
+    sgFriendRequest: async (id, callKey) => String((await call('p2p.sgFriendRequest', id, callKey)) ?? ''),
+    sgSend: async (id, text, re) => (await call('p2p.sgSend', id, text, re)) === true,
+    sgEdit: async (id, msgId, text) => (await call('p2p.sgEdit', id, msgId, text)) === true,
+    sgDelete: async (id, msgId) => (await call('p2p.sgDelete', id, msgId)) === true,
+    sgClear: async id => (await call('p2p.sgClear', id)) === true,
+    sgMessages: async id => (await call('p2p.sgMessages', id)) as P2pGroupMessage[],
+    sgRead: async id => { await call('p2p.sgRead', id); },
+    sgTyping: async (id, on) => (await call('p2p.sgTyping', id, on)) === true,
+    onSgTyping: fn => on('sgTyping', (id, keys) => fn(String(id), Array.isArray(keys) ? keys.filter((k): k is string => typeof k === 'string') : [])),
+    onSgChat: fn => on('sgChat', (id, m) => fn(String(id), m as P2pGroupMessage)),
+    groupKick: async id => (await call('p2p.groupKick', id)) === true,
+    groupDevice: async facts => { await call('p2p.groupDevice', facts); },
+    groupLoad: async () => Number(await call('p2p.groupLoad')) || 0,
+    setBootstrap: async text => (await call('p2p.setBootstrap', text)) === true,
+    networkChanged: async () => { await call('p2p.networkChanged'); },
     setProfile: async profile => { await call('p2p.setProfile', await encodeProfileOut(profile, call)); },
     setPictureLimit: async bytes => { await call('p2p.setPictureLimit', bytes); },
     profile: async key => decodeProfileIn(key, await call('p2p.profile', key), call),
     onProfile: fn => on('profile', key => fn(String(key))),
     setMute: (muted, deafened) => backend.cast('p2pMute', muted, deafened),
     sendAudio: (frame, last, opus) => backend.cast('p2pAudio', frame, last, toB64(opus)),
+    // The packets made within one 20 ms tick leave together (see GroupAudioOut)
+    groupAudio: (frame, last, level, opus) => {
+      outbox.push({ frame, last, level, b64: toB64(opus) });
+      outboxTimer ??= setTimeout(() => { outboxTimer = null; const batch = outbox; outbox = []; backend.cast('p2pGroupAudio', batch); }, 20);
+    },
+    onGroupAudio: fn => on('groupAudio', (batch: GroupAudioIn[]) => {
+      if (Array.isArray(batch)) for (const p of batch) fn(Number(p.id), Number(p.frame), !!p.last, fromB64(String(p.b64)));
+    }),
     sendSignal: async (channel, packet) => (await call('p2p.sendSignal', channel, toB64(packet))) === true,
     onSignal: fn => on('signal', (key, channel, packet) => fn(String(key), Number(channel), fromB64(String(packet)))),
+    sendGroupSignal: async (to, channel, packet) => (await call('p2p.sendGroupSignal', to, channel, toB64(packet))) === true,
+    onGroupSignal: fn => on('groupSignal', (id, channel, packet) => fn(Number(id), Number(channel), fromB64(String(packet)))),
     onState: fn => on('state', s => fn(s as P2pState)),
     onAudio: fn => on('audio', (key, frame, last, opus) => fn(String(key), Number(frame), !!last, fromB64(String(opus))))
   };
@@ -465,15 +524,22 @@ export function createAndroidApi(bridgeFor: () => Promise<Bridge> = capacitorBri
     subtitles: (infoHash, fileIdx, query) => call<SubtitleOption[]>('torrent.subtitles', infoHash, fileIdx, query ?? null),
     subtitleFile: (url, lang) => call<Cue[]>('torrent.subtitleFile', url, lang),
     subtitleUrl: (url, lang) => call<string>('torrent.subtitleUrl', url, lang),
-    findEpisodes: (filename, count) => call<FoundEpisodes>('torrent.findEpisodes', filename, count),
+    findEpisodes: (filename, count, providers) => call<FoundEpisodes>('torrent.findEpisodes', filename, count, providers),
+    absoluteEpisode: filename => call<number | null>('torrent.absoluteEpisode', filename),
     searchTitles: query => call<TitleResult[]>('torrent.searchTitles', query),
-    searchTorrents: (t, season, episode) => call<FoundTorrent[]>('torrent.searchTorrents', { source: t.source, id: t.id, type: t.type }, season, episode)
+    searchTorrents: (t, season, episode, providers) => call<FoundTorrent[]>('torrent.searchTorrents', { source: t.source, id: t.id, type: t.type }, season, episode, providers)
   };
 
   // Friends and calls: the desktop app's `p2p` calls, answered by the Node backend (mobile/nodejs/src/p2p.ts)
   const p2p = createP2pApi(backend);
 
-  return { backend, platform, torrent, p2p, openTransport: (host: string, port: number, identityId?: string) => new AndroidTransport(backend, host, port, identityId) };
+  // Settings > Developer: the desktop app's `developer` calls, answered by the Node backend and the WebView (developer-android.ts)
+  const developer = createDeveloperApi(call, browserPhone(async () => {
+    const i = await androidAppInfo();
+    return i.flavor ? `${i.version} (${i.flavor})` : i.version;
+  }));
+
+  return { backend, platform, torrent, p2p, developer, openTransport: (host: string, port: number, identityId?: string) => new AndroidTransport(backend, host, port, identityId) };
 }
 
 // Only inside the Capacitor Android app; everywhere else (desktop, a browser) these answer null and nothing is loaded
@@ -493,6 +559,11 @@ export function androidPlatform(): AndroidPlatform | null {
 // Loudspeaker or earpiece / headset while connected (nothing off Android). A headset in use is never overridden.
 export async function setAndroidSpeakerphone(on: boolean): Promise<void> {
   if (isAndroid()) await (await capacitorConnectionService()).setSpeakerphone({ on });
+}
+
+// native.ts: `developerApi` on Android (Settings > Developer; nothing talks to the backend until the tab is opened)
+export function androidDeveloper(): PhoneDeveloperApi | null {
+  return isAndroid() ? api().developer : null;
 }
 
 // native.ts: `torrentApi` on Android (Torrent Together; nothing talks to the backend until a torrent is used)

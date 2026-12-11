@@ -12,6 +12,7 @@
   import { p2p } from '../lib/p2p.svelte.ts';
   import { renderIncoming, textToHtml } from '../lib/html.ts';
   import { setBannerFromFile, useAsProfileBackground } from '../lib/banner-actions.ts';
+  import { profilePresetItems } from '../lib/profile-presets-menu.ts';
   import { colorPicker } from '../lib/colorpicker.svelte.ts';
   import { stripBanner, type BannerView } from '../core/banner.ts';
   import { ownBanner, ownProfile, ownAvatar, OWN } from '../lib/banner.svelte.ts';
@@ -260,6 +261,8 @@
     // A picture, GIF or video: the editor (or a menu for a video) asks where it goes
     background: () => { bannerMenu = false; target = 'choose'; bannerPicker?.click(); },
     color: askColorPlace,
+    // Save the profile as it is under a name, pick a saved one, rename, replace or delete one
+    presets: () => menu.showAt(menu.last.x, menu.last.y, profilePresetItems()),
     removeAvatar: () => sessions.setBanner('avatar', null),
     // Read when the menu opens: only offered while there is a profile card to remove
     // It takes the banner (also its color) and the card picture away, so the card is plain again
@@ -275,6 +278,7 @@
       { label: 'Change avatar...', action: cardChoices.avatar },
       { label: 'Add a background', action: cardChoices.background },
       { label: 'Add a color', action: cardChoices.color },
+      { label: 'Profile presets', action: cardChoices.presets },
       ...(ownAvatar.value ? [{ label: 'Remove avatar', action: cardChoices.removeAvatar }] : []),
       ...(cardChoices.remove ? [{ label: 'Remove profile card', danger: true, action: cardChoices.remove }] : [])
     ];
@@ -461,9 +465,6 @@
     background: var(--bg-1); border: 1px solid var(--line-strong); box-shadow: var(--shadow-pop); }
   .bmenu button { display: block; width: 100%; padding: 6px 10px; line-height: 20px; text-align: left; color: var(--text); }
   .bmenu button:hover, .bmenu button:focus-visible { background: var(--accent); color: var(--accent-text); outline: none; }
-  .bmenu button.danger { color: var(--danger); }
-  .bmenu button.danger:hover { background: var(--danger); color: #fff; }
-  .bmenu .sep { height: 1px; margin: 5px 4px; background: var(--line); }
   .top { position: relative; height: 0; padding: 0 16px; }
   /* The picture sits over the edge of the banner, framed in the card's color */
   .pic { position: absolute; left: 14px; top: -108px; display: flex; border: 4px solid var(--bg-1); background: var(--bg-1); }

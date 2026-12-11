@@ -4,15 +4,60 @@ All notable changes to Libertad.
 
 ## Coming Soon 0.7.0:
 
-### Plans:
+### Delayed:
 
-- New UI for mobile edition (this update or next update).
-- Cloud saving and syncing.
-- Serverless group calls.
+- Mobile new UI.
+- Cloud Saving.
 
-### Non-Realistic plans for far future updates:
+### Added:
 
-- Chat history, recieving messages that was sent to you while you were offline, missed calls notifications when you enter an app, other features that require a server (All might be impossible to make, but i will look deeply for any way possible), if not possible without a server, will find a way to make ppl aple to make lcoal servers for these features
+- **Groups** sit in the left rail beside your Mumble servers, with the same three panels (channels and call on the left, people and chat in the middle, members on the right). Make one with **New group**; a person who accepts a call in it gets the group saved, like a server.
+- When the host of any group call leaves, the call is passed on in place: the same call, roster and keys continue under another member (the standby relay first), who can invite people and later hand over again. Media reconnects for a moment. If the host drops without leaving, a saved group's remaining members start the call again automatically.
+- Saved groups are written to disk the moment they are made (and message writes are flushed on quit); a failed save is logged instead of ignored.
+- Groups settings also has Message history: on keeps each saved group's messages up to a limit you set (0 is no limit); off keeps them for the session only and removes the saved ones.
+- Settings has a new Groups tab under Voice with "Help with cascaded relays" (on by default). Off, this device is never chosen to relay a group call; "Relay for others" in Voice now covers shared screens only.
+- Any member can start a call in the group, join one that is on (late joining), or ring other members, friends or not: the group's secret key is the proof. Messages are signed, kept on each computer and synced between members. No server.
+- has chat history, and replies, and writing indicators.
+- Chat history can be synced between people of all as sync on, to findm missing messages.
+
+- **Group call** in Friends: pick online friends and start. Members ring, join, and can be invited later from inside the call. No server is needed.
+- A star around one relay member, elected by upload speed. Cascaded relays for larger calls, a standby relay, and failover when the relay leaves. If nobody can carry the call, it says so and how many people can still join.
+- Voice is end-to-end encrypted with MLS and per-frame ChaCha20-Poly1305. The relay cannot hear the call. It sees who speaks and when and every member's IP address, and the window says so (relay line, tooltip, and a note shown once before your first group call).
+- The call bar and call screen: people with who speaks, who is muted and who relays, a volume and a mute of your own per person, and for the person who started the call, removing someone, inviting more, and ending it for everyone. The bar drags out into its own window as in a friend call.
+- Settings: "Relay for others" and its upload limit now apply to group calls and the screen share swarm together, group calls first. "DHT bootstrap nodes" (Advanced) replaces the default list.
+- Android: a call screen, a ring for a group invitation, and the foreground service keeps the call alive.
+- Tested in simulation and with local test networks (unit, relay simulation of 100 members, and an end-to-end test of three app instances). Not yet tried with real people over the internet.
+
+- New **Settings > Add-Ons** tab. Nothing in it is fixed in the code any more.
+- **Torrent providers**: the built-in Torrentio provider list is gone. Type a provider link (an addon link such as `https://example.com/manifest.json`) and press + to add it; the trash icon removes it. Torrent Together search and the next-episode lookup ask every provider you added and list the results together. None are added by default.
+- **Updates provider**: the GitHub page of Libertad by default. Change it to another GitHub repository link, or to any other link that answers like a GitHub release.
+
+- **Theme presets** in Settings > Appearance, under the color schemes: "Save current as preset..." asks for a name and keeps the color scheme, its colors, the backgrounds (pictures, GIFs, videos, colors, darkness, blur and crop), the transparency settings and the rounded edges. Click a preset to bring it back; Rename, Replace (with what you have now) and Delete are under each one. Kept on this computer only. A preset's small preview shows its backgrounds; rest the pointer on one for a second for a bigger preview, with the login screen and the server shown apart (and each panel's own background, laid out as in the app) when they differ.
+- **Profile presets**: right-click your profile card > "Profile presets" to save your avatar, banner, profile card background and user card under a name, pick a saved one, or rename, replace or delete it. Also there before you connect to a server.
+
+- **Subtitles**: new subtitles searching algorithm, new providers, and an option to login for OpenSubtitles.com in settings, for better finding too.
+- New Quick Settings and search, in settings.
+
+### Fixed
+
+- Group calls could not start in the desktop app: Electron's Node has no ChaCha20-Poly1305 in `node:crypto`, so the call said there were no keys and never began. The frames now use `@noble/ciphers` there (the same bytes as Node's own, tested against it).
+- Group call picker: ticking friends did not enable "Start group call" (the list of picked friends was rewritten on every presence update).
+- Animated GIFs from the image editor: a frame now writes only the box that changed, so a moving picture is far smaller.
+- Settings, Developer opened with a broken block; the type errors in the update dialog, call screen and developer report are gone.
+- Mobile app not showing people online, out of LAN Network.
+
+### Changed
+
+- Added so far "AV1 and peer streaming" (on by default, but only tested in simulation and in a headless browser; not yet tried with real people over a real network. Both can be switched off in the Share dialog):
+- Share setting "Use AV1 when supported", on by default. When on, AV1 is tried first for screen share and Watch Together, only if the graphics card has an AV1 encoder. Viewers that cannot decode AV1 get another codec. Whether it saves bandwidth at equal quality has not been measured yet.
+- Share setting "Let viewers help each other" (swarm), on by default, up to 16 viewers unless changed. When on, the host encodes once, and viewers pass signed pieces of the stream on to other viewers, so the host's upload no longer grows with every viewer. Viewers see a notice before they join and must press Allow, because their connection to other viewers can reveal their IP address. Swarm links use STUN only, never a relay.
+- "Most viewers" choice in the share dialog. With the swarm off the limit is unchanged (8).
+- The notice a viewer sees before joining a shared stream has a checkbox, on by default: pass the stream on at the host's bitrate setting (up to 1.5 times it). Turning it off uses the viewer's own upload limit, which can make them a receive-only viewer and lower the quality for part of the swarm.
+- Settings: "Relay for others" and a maximum upload for it. They limit what this device forwards for the swarm and for group calls.
+- Seat limits, signed frames, repair, late-join keyframes, strike banning, and link setup pacing, with unit and simulation tests.
+
+- the chosen sound setting in screen share is saved, so you dont need to toggle sound on every time you share.
+- Remade the settings UI.
 
 ## 0.6.0 - 2026-11-30
 

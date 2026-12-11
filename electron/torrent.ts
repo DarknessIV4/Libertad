@@ -3,7 +3,7 @@ import { promises as fs } from 'node:fs';
 import path from 'node:path';
 import { createTorrentEngine, type TorrentEngine } from './torrent-core.ts';
 import { createTranscoder, findAllBinaries, findHardware, type Binaries, type Transcoder } from './transcode.ts';
-import { fetchLimited, fetchSubtitle, findSubtitles } from './subtitles.ts';
+import { absoluteEpisodeOf, fetchLimited, fetchSubtitle, findSubtitles } from './subtitles.ts';
 import { normalizeMagnet, MAX_MAGNET, MAX_QUEUE } from '../src/core/torrent-meta.ts';
 import { findEpisodes } from './episodes.ts';
 import { searchTitles, searchTorrents } from './search.ts';
@@ -101,23 +101,29 @@ export function registerTorrent(hardware = true): TorrentEngine {
   });
 
   // The next episodes of a show, found in the addon, for the file that was chosen
-  ipcMain.handle('torrent:findEpisodes', (_e, filename: unknown, count: unknown) => {
+  ipcMain.handle('torrent:findEpisodes', (_e, filename: unknown, count: unknown, providers: unknown) => {
     if (!okStr(filename, 400) || typeof count !== 'number' || !Number.isInteger(count) || count < 1 || count >= MAX_QUEUE) throw new Error('bad request');
-    return findEpisodes(filename, count);
+    return findEpisodes(filename, count, providers);
   });
 
-  // Search instead of a pasted link: first the title, then the torrents of every Torrentio provider for it
+  // The straight-through number of an episode (Black Clover S02E01 is 52), for the memo
+  ipcMain.handle('torrent:absoluteEpisode', (_e, filename: unknown) => {
+    if (!okStr(filename, 400)) throw new Error('bad request');
+    return absoluteEpisodeOf(filename);
+  });
+
+  // Search instead of a pasted link: first the title, then the torrents of every torrent provider the person added (Settings > Add-Ons)
   ipcMain.handle('torrent:searchTitles', (_e, query: unknown) => {
     if (!okStr(query, 200) || !query.trim()) throw new Error('Type a title to search for');
     return searchTitles(query);
   });
-  ipcMain.handle('torrent:searchTorrents', (_e, t: unknown, season: unknown, episode: unknown) => {
+  ipcMain.handle('torrent:searchTorrents', (_e, t: unknown, season: unknown, episode: unknown, providers: unknown) => {
     const x = t as { source?: unknown; id?: unknown; type?: unknown } | null;
     const source = x?.source, type = x?.type;
     const idOk = typeof x?.id === 'string' && (source === 'imdb' ? /^tt\d{1,10}$/.test(x.id) : source === 'kitsu' && /^\d{1,9}$/.test(x.id));
     const num = (v: unknown) => typeof v === 'number' && Number.isInteger(v) && v >= 0 && v <= 9999;
     if (!idOk || (type !== 'movie' && type !== 'series') || !num(season) || !num(episode)) throw new Error('bad request');
-    return searchTorrents({ source: source as 'imdb' | 'kitsu', id: x!.id as string, type }, season as number, episode as number);
+    return searchTorrents({ source: source as 'imdb' | 'kitsu', id: x!.id as string, type }, season as number, episode as number, providers);
   });
 
   // Subtitles inside the video file: which there are, then a scan of the file that sends their cues as it goes

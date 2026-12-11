@@ -118,6 +118,8 @@
 /* The server bar and your own bar under the channel list */
 :root[data-rounded] .rail { border-radius: var(--r-menu) !important; margin: var(--r-inset) 0 var(--r-inset) var(--r-inset); }
 :root[data-rounded] .sidebar .me { border-radius: var(--r-menu) !important; margin: 0 var(--r-inset) var(--r-inset); }
+/* The buttons under a group's member list (Invite, Rename): the same bar, on the right */
+:root[data-rounded] aside.panel > .foot { border-radius: var(--r-menu) !important; margin: 0 var(--r-inset) var(--r-inset); }
 
 /* Checkboxes: drawn here (the browser's own box cannot be rounded) */
 :root[data-rounded] input[type=checkbox] {
@@ -177,3 +179,10 @@
 
 /* Scroll bars */
 :root[data-rounded] ::-webkit-scrollbar-thumb { border-radius: var(--r-pill); }
+
+/* The sound switch of a screen share: the track follows the roundness, the dot is a circle at full roundness */
+:root[data-rounded] .switch { border-radius: calc(var(--round, 0) * 11px) !important; }
+:root[data-rounded] .switch > span { border-radius: var(--r-tile) !important; }
+
+/* The "?" beside a setting is a round button that follows the roundness; its text box is a .pop (menus, above) */
+:root[data-rounded] .help-btn { border-radius: var(--r-tile) !important; }

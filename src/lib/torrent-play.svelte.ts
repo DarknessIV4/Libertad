@@ -4,6 +4,7 @@
 import { desktop, torrentError } from './native.ts';
 import { store } from './settings.svelte.ts';
 import type { TorrentMeta, TorrentStats } from '../core/torrent-meta.ts';
+import type { SharedSubtitle } from '../core/shared-subs.ts';
 import { decodeSubtitle, langLabel, normLang, parseSubtitles, preferredLangs, type Cue, type SubtitleOption } from '../core/subtitles.ts';
 import { pickAudio, planPlayback, type MediaInfo } from '../core/transcode.ts';
 import type { EmbeddedBatch, EmbeddedTrack } from '../core/mkv.ts';
@@ -39,7 +40,10 @@ export class TorrentPlay {
 
   subs = $state<SubtitleOption[]>([]);
   subsState = $state<'idle' | 'searching' | 'done'>('idle');
-  // 'off', the id of a found subtitle, or 'file' (one from this computer)
+  // Subtitle files people in the party added for this episode (see watch-together.svelte.ts), already read
+  shared = $state<{ id: string; name: string; mine: boolean; cues: Cue[] }[]>([]);
+  private sharedCues = new Map<string, Cue[]>();
+  // 'off', the id of a found subtitle, 'shared:<id>' (one the party added), or 'file' (one from this computer)
   chosen = $state('off');
   subError = $state('');
   delayMs = $state(0);
@@ -446,6 +450,14 @@ export class TorrentPlay {
       if (remember) { store.settings.subtitleLang = t.lang; store.saveSettings(); }
       return;
     }
+    if (id.startsWith('shared:')) {
+      const x = this.shared.find(y => `shared:${y.id}` === id);
+      if (!x) return;
+      this.cues = x.cues;
+      this.chosen = id;
+      this.show();
+      return;
+    }
     const option = this.subs.find(s => s.id === id);
     const api = desktop?.torrent;
     if (!option || !api) return;
@@ -462,8 +474,25 @@ export class TorrentPlay {
     }
   }
 
-  // A subtitle file from this computer
-  async loadFile(file: File): Promise<void> {
+  // The party's list changed: what it holds is read once, and a subtitle that was on and is gone (the episode is over) goes off
+  setShared(list: readonly SharedSubtitle[]): void {
+    const keep = new Set<string>();
+    this.shared = list.map(x => {
+      keep.add(x.key);
+      let cues = this.sharedCues.get(x.key);
+      if (!cues) this.sharedCues.set(x.key, (cues = parseSubtitles(x.text)));
+      return { id: x.key, name: x.name, mine: x.mine, cues };
+    });
+    for (const k of [...this.sharedCues.keys()]) if (!keep.has(k)) this.sharedCues.delete(k);
+    if (this.chosen.startsWith('shared:') && !keep.has(this.chosen.slice(7))) {
+      this.chosen = 'off';
+      this.cues = [];
+      this.clearCues();
+    }
+  }
+
+  // A subtitle file from this computer. Returns its text, so the party can be given it too; null when it could not be read.
+  async loadFile(file: File): Promise<string | null> {
     this.subError = '';
     try {
       if (file.size > MAX_SUBTITLE_FILE) throw new Error('That file is too large for a subtitle');
@@ -473,8 +502,10 @@ export class TorrentPlay {
       this.cues = cues;
       this.chosen = 'file';
       this.show();
+      return text;
     } catch (e) {
       this.subError = torrentError(e);
+      return null;
     }
   }
 

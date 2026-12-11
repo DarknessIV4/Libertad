@@ -2,7 +2,7 @@ import { Emitter } from './emitter.ts';
 import { FrameReader, frame, type Codec, type MessageName } from './proto.ts';
 import type { Transport } from './transport.ts';
 
-export const CLIENT_RELEASE = 'Libertad 0.6.0';
+export const CLIENT_RELEASE = 'Libertad 0.7.0';
 const VERSION = { major: 1, minor: 5, patch: 0 };
 const PING_INTERVAL_MS = 15000;
 
@@ -178,6 +178,11 @@ type ClientEvents = {
   close: (reason: string) => void;
   message: (name: MessageName, msg: any) => void;
 };
+
+// Plugin data (what files, screen sharing and text channels travel on) needs a 1.4 server. The version arrives with the
+// first messages after connecting, and 0 means it has not (yet): until it says otherwise the server is given the benefit
+// of the doubt, instead of a message about old servers that appears and disappears depending on timing.
+export const pluginDataSupported = (versionNum: number): boolean => versionNum === 0 || versionNum >= 0x010400;
 
 export class MumbleClient extends Emitter<ClientEvents> {
   readonly channels = new Map<number, Channel>();

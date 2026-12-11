@@ -10,13 +10,26 @@
   import { callMedia } from '../lib/call-media.svelte.ts';
   import { watchTogether } from '../lib/watch-together.svelte.ts';
   import { gifs, type Gif } from '../lib/gifs.svelte.ts';
+  import GroupPanel from '../ui/GroupPanel.svelte';
+  import { voice } from '../lib/audio/voice.svelte.ts';
+  import { summary } from '../lib/group-ui.ts';
 
   // The friend call on a phone: a screen of its own while a call rings or is on (the floating bar of the desktop app needs a
   // mouse). Screen share, camera, Watch Together and messages work as they do on the desktop, through lib/call-media.svelte.ts.
   // The chevron folds the call into a bar at the top, so the rest of the app can be used during it.
   const call = $derived(p2p.call);
   const who = $derived(call ? p2p.nameOf(call.key) : '');
-  const note = $derived(p2p.endNote);
+  const note = $derived(p2p.endNote || p2p.groupEndNote);
+
+  // A group call has the same screen with the people of the call as its body (no share, watch together or messages: those are
+  // for a call with one friend)
+  const group = $derived(p2p.group);
+  const gActive = $derived(group?.state === 'active');
+  const gRinging = $derived(group?.role === 'member' && group.state === 'ringing');
+  const gJoining = $derived(!!group && !gActive && !gRinging);
+  const gWho = $derived(group?.name ?? '');
+  const gInviter = $derived(group?.inviter ? p2p.nameOf(group.inviter) : '');
+  const gTalking = $derived(!!group && group.members.some(m => m.id !== group.me && voice.groupTalking(m.id)));
   const active = $derived(call?.state === 'active');
   const incoming = $derived(call?.dir === 'in' && call.state === 'ringing');
 
@@ -39,7 +52,7 @@
 
   // Folded into the top bar; a new call, or the end of it, unfolds the screen again
   let folded = $state(false);
-  $effect(() => { if (!active) folded = false; });
+  $effect(() => { if (!active && !gActive) folded = false; });
   let cardOpen = $state(false);
   $effect(() => { if (!active) cardOpen = false; });
 
@@ -77,7 +90,7 @@
 
   let seconds = $state(0);
   $effect(() => {
-    if (!active) { seconds = 0; return; }
+    if (!active && !gActive) { seconds = 0; return; }
     const t0 = Date.now();
     const id = setInterval(() => { seconds = Math.floor((Date.now() - t0) / 1000); }, 1000);
     return () => clearInterval(id);
@@ -101,7 +114,52 @@
 
 {#if cardOpen && call}<FriendCard friendKey={call.key} onclose={() => (cardOpen = false)} />{/if}
 
-{#if call && !active}
+{#if group && gRinging}
+  <div class="screen ringing ring" role="alertdialog" aria-label="Group call {gWho}">
+    <div class="center">
+      <div class="pulse"><Avatar name={gWho} size={128} /></div>
+      <h1>{gWho}</h1>
+      <p>{gInviter ? `${gInviter} invites you to a group call` : 'You are invited to a group call'}</p>
+      <p class="small">Joining leaves the servers you are on: the call uses the microphone and speakers.</p>
+    </div>
+    <div class="actions">
+      <button class="big go" aria-label="Join" onclick={() => p2p.acceptGroup()}><Icon name="phone" size={30} /><span>Join</span></button>
+      <button class="big end" aria-label="Decline" onclick={() => p2p.declineGroup()}><Icon name="phone-off" size={30} /><span>Decline</span></button>
+    </div>
+  </div>
+{:else if group && gJoining}
+  <div class="screen ringing" role="status" aria-label="Joining {gWho}">
+    <div class="center"><div class="pulse"><Avatar name={gWho} size={128} /></div><h1>{gWho}</h1><p>Joining…</p></div>
+    <div class="actions"><button class="big end" aria-label="Cancel" onclick={() => p2p.leaveGroup()}><Icon name="phone-off" size={30} /><span>Cancel</span></button></div>
+  </div>
+{:else if group && gActive && folded}
+  <div class="fold" role="group" aria-label="Group call {gWho}">
+    <button class="unfold" aria-label="Open the group call {gWho}" onclick={() => (folded = false)}>
+      <Avatar name={gWho} size={36} speaking={gTalking} />
+      <span class="text"><strong>{gWho}</strong><span>{summary(group, clock)}{p2p.muted ? ' · muted' : ''}</span></span>
+    </button>
+    <button class="round" class:on={p2p.muted} aria-label={p2p.muted ? 'Unmute' : 'Mute'} onclick={() => p2p.setMuted(!p2p.muted)}><Icon name={p2p.muted ? 'mic-off' : 'mic'} size={20} /></button>
+    <button class="round end" aria-label="Leave the call" onclick={() => p2p.leaveGroup()}><Icon name="phone-off" size={20} /></button>
+  </div>
+{:else if group && gActive}
+  <div class="screen live" role="group" aria-label="Group call {gWho}">
+    <header>
+      <button class="icon-btn" aria-label="Fold the call" title="Back to the app" onclick={() => (folded = true)}><Icon name="back" size={22} /></button>
+      <div class="title"><strong>{gWho}</strong><span>{summary(group, clock)}</span></div>
+      <span class="icon-btn" aria-hidden="true"></span>
+    </header>
+    <div class="gbody"><GroupPanel screen /></div>
+    <div class="controls">
+      <button class="round" class:on={p2p.muted} aria-pressed={p2p.muted} aria-label={p2p.muted ? 'Unmute' : 'Mute'} onclick={() => p2p.setMuted(!p2p.muted)}>
+        <Icon name={p2p.muted ? 'mic-off' : 'mic'} size={24} /><span>{p2p.muted ? 'Unmute' : 'Mute'}</span>
+      </button>
+      <button class="round" class:on={p2p.deafened} aria-pressed={p2p.deafened} aria-label={p2p.deafened ? 'Undeafen' : 'Deafen'} onclick={() => p2p.setDeafened(!p2p.deafened)}>
+        <Icon name={p2p.deafened ? 'headphones-off' : 'headphones'} size={24} /><span>{p2p.deafened ? 'Undeafen' : 'Deafen'}</span>
+      </button>
+      <button class="round end" aria-label="Leave the call" onclick={() => p2p.leaveGroup()}><Icon name="phone-off" size={24} /><span>Leave</span></button>
+    </div>
+  </div>
+{:else if call && !active}
   <!-- Ringing: someone calls, or I do -->
   <div class="screen ringing" role="alertdialog" aria-label="Call with {who}" class:ring={incoming}>
     <div class="center">
@@ -215,6 +273,7 @@
   header .title span { font-size: 13px; color: var(--text-dim); font-variant-numeric: tabular-nums; }
   .icon-btn { flex: none; width: 44px; height: 44px; display: inline-flex; align-items: center; justify-content: center; }
 
+  .gbody { flex: 1; min-height: 0; display: flex; flex-direction: column; overflow-y: auto; padding: 0 12px; }
   .center { flex: 1; min-height: 0; display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 8px; padding: 16px 24px; text-align: center; }
   .center h1 { margin: 8px 0 0; font-size: 26px; overflow-wrap: anywhere; }
   .center p { margin: 0; color: var(--text-dim); }
