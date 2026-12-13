@@ -15,7 +15,7 @@ All notable changes to Libertad.
 - AV1 encoding not getting enforced correctly.
 - Messages having no sound at all in groups.
 - User cards not loading in groups.
-- Avatars and profiles, not laoding for offline people in groups (Member list, and chat).
+- Avatars and profiles, not loading for offline people in groups (Member list, and chat).
 - Group call sound suddenly freezing for 30 seconds, relay getting banned then unbanned in that moment.
 - File sharing suddenly dropping to texts by the mumble server instead of quick p2p transfer.
 - UI issues.
@@ -24,7 +24,7 @@ All notable changes to Libertad.
 
 - Roles now appear better in member list, and appear in profile cards inside groups.
 - Better showcase of roles.
-- The ability for group owner to have roles (wasnt implemented before)
+- The ability for group owner to have roles (wasn't implemented before)
 - Better naming for custom app theme, in visual preview in settings.
 - Max upload and download of files can be changed in settings now, with a maximum of 5PB, speed depends on your Hardware hash speed,and network upload speed.
 
@@ -33,10 +33,10 @@ All notable changes to Libertad.
 - Profile customization option in settings, for ease of access.
 - Syncing for servers and groups between devices.
 - Ability to mention people and roles in groups, With better coloring for the recievers.
-- Ability to add channels inside groups, and rearrange them freely (no specefic channel permissions, Yet)
+- Ability to add channels inside groups, and rearrange them freely (no specific channel permissions, Yet)
 - Notification icon on the left panel, shows mentions, and latest updates changelog.
 - Ability to see the update changelog before updating (in the update available menu).
-- An option for the app to choose the best STUN server fo you (in STUN servers option in settings).
+- An option for the app to choose the best STUN server for you (in STUN servers option in settings).
 
 ### Planned to be added in 0.7.X update:
 
