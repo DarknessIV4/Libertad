@@ -39,6 +39,13 @@ export function stunList(chosen: string, backup: boolean): string[] {
   return out;
 }
 
+// The fastest server among those that answered (undefined when none did). Used to pick a replacement for a STUN server that does not answer.
+export function fastestAnswer<T extends { ok: boolean; ms?: number }>(rows: T[]): T | undefined {
+  let best: T | undefined;
+  for (const r of rows) if (r.ok && (!best || (r.ms ?? Infinity) < (best.ms ?? Infinity))) best = r;
+  return best;
+}
+
 // ─── Candidates ──────────────────────────────────────────────────────────────
 
 export interface Cand { type: string; ip: string; port: number; proto: string; raddr?: string; rport?: number }
@@ -86,7 +93,12 @@ export function judge(probes: Probe[], failures: Failure[], answeredSilently: nu
   }
   const byBase = new Map<string, Probe[]>();
   for (const p of probes) byBase.set(p.base, [...(byBase.get(p.base) ?? []), p]);
-  const ips = new Set(probes.map(p => ipOf(p.mapped)));
+  // An IPv4 and an IPv6 address are not two routers: a phone on a dual-stack network has both. Only two addresses of the SAME family
+  // (a VPN, a load-balanced connection) are a problem, so the families are told apart before they are counted.
+  const family = (a: string) => ipOf(a).includes(':') ? 6 : 4;
+  const ips = new Set(probes.filter(p => family(p.mapped) === 4).map(p => ipOf(p.mapped)));
+  const ips6 = new Set(probes.filter(p => family(p.mapped) === 6).map(p => ipOf(p.mapped)));
+  if (!ips.size) for (const a of ips6) ips.add(a);
   let symmetric = false, compared = false, multiIp = false;
   for (const list of byBase.values()) {
     const mapped = new Set(list.map(p => p.mapped));
@@ -97,7 +109,7 @@ export function judge(probes: Probe[], failures: Failure[], answeredSilently: nu
   }
   if (symmetric) return { kind: 'symmetric', text: 'Symmetric NAT: the router gives a different public port to every destination.',
     advice: 'Two computers that both have this cannot connect directly, and neither can one with a strict mobile or carrier-grade NAT. A TURN relay is the only fix; the swarm can also route around it through a third viewer who can reach both.' };
-  if (multiIp || ips.size > 1) return { kind: 'multi-ip', text: 'Several public addresses (a VPN, or a connection that is load-balanced).',
+  if (multiIp || ips.size > 1 || ips6.size > 1) return { kind: 'multi-ip', text: 'Several public addresses (a VPN, or a connection that is load-balanced).',
     advice: 'Direct connections may be unreliable. Turn the VPN off for screen sharing, or use a relay.' };
   if (!compared) return { kind: 'unknown', text: `Public address ${[...ips][0]}, but only one STUN server answered, so the NAT type cannot be told.`,
     advice: failures.length ? `The other server did not answer (${failures.map(f => f.server).join(', ')}): UDP to it may be blocked, which is why backup STUN servers are asked too.` : 'Run the test again.' };

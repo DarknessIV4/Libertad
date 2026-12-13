@@ -25,6 +25,7 @@
   let shareFriends = $state(true);
   let shareCards = $state(true);
   let shareAddons = $state(true);
+  let shareServers = $state(true);
   // The friends' avatars and cards belong to the friend list
   const cards = $derived(shareFriends && shareCards);
 
@@ -51,9 +52,10 @@
       // The identity's own codes, and as the last one the WebRTC code (the phone only reads it once the identity is complete)
       const codes = splitParts(text);
       if (extra) {
-        // The choice here is also this device's own Sync choice for add-ons from now on (Settings > Devices)
+        // The choice here is also this device's own Sync choice for add-ons, and for servers and groups, from now on (Settings > Devices)
         devices.setOption('addons', shareAddons);
-        const link = await hostExtra(identity.id, { profile: shareProfile, friends: shareFriends, cards, addons: shareAddons }, s => { status = s; transferring = s === 'Connecting...' || s === 'Sending...' || s.startsWith('The phone reached'); }, p => {
+        devices.setOption('servers', shareServers);
+        const link = await hostExtra(identity.id, { profile: shareProfile, friends: shareFriends, cards, addons: shareAddons, servers: shareServers }, s => { status = s; transferring = s === 'Connecting...' || s === 'Sending...' || s.startsWith('The phone reached'); }, p => {
           if (gone) return;
           // The private key is off the screen from here on
           if (!transfer) { stopTimers(); canvas?.getContext('2d')?.clearRect(0, 0, canvas.width, canvas.height); }
@@ -120,6 +122,7 @@
         <label class="check"><input type="checkbox" bind:checked={shareFriends} /> <span>Share friend list <span class="opt">(the friends of this identity)</span></span></label>
         <label class="check" class:off={!shareFriends}><input type="checkbox" checked={cards} disabled={!shareFriends} onchange={e => (shareCards = e.currentTarget.checked)} /> <span>Share friend avatars and cards <span class="opt">(avatars and profile cards only, not the user cards shown in servers)</span></span></label>
         <label class="check"><input type="checkbox" bind:checked={shareAddons} /> <span>Sync add-ons <span class="opt">(torrent providers and updates provider; later syncs keep them the same, the newest change wins, removals too)</span></span></label>
+        <label class="check"><input type="checkbox" bind:checked={shareServers} /> <span>Sync servers and groups <span class="opt">(your saved servers with their passwords, and your saved groups; later syncs keep them the same, the newest change wins, removals too)</span></span></label>
       </div>
       <p class="dim">Adds a fifth code. On the phone, turn on the same option under the camera.</p>
     {/if}

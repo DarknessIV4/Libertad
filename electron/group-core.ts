@@ -91,7 +91,10 @@ export interface GroupHost {
   joined?(groupId: string, key: string, name: string): void;
   // The host of a call of a saved group is gone (it left, or dropped out): the people still in it, who pass the call on among themselves.
   // staying: I am still in the old call (it limps on without its host).
-  handover?(h: { groupId: string; callId: string; name: string; successors: string[]; staying: boolean }): void;
+  handover?(h: { groupId: string; callId: string; name: string; successors: string[]; staying: boolean; channel?: string }): void;
+  // One line for libertad.log: what the relay machinery did (a relay link found silent, a failover, a new assignment) and, every 5 s, how
+  // the call's audio is going. Without it nothing is written.
+  log?(line: string): void;
 }
 
 // The secret of one call of a saved group: anyone who holds the group's secret can make it, so any member can work out the token of any other
@@ -136,7 +139,7 @@ export const defaultDevice = (): DeviceFacts => ({ relayForOthers: false, relayM
 export interface GroupTune {
   capsMs: number;          // how often a member reports its caps and looks at its links (10 s)
   beatMs: number;          // ping interval on relay links (250 ms)
-  deadMs: number;          // silence on a relay link after which the relay counts as dead (750 ms: three missed beats)
+  deadMs: number;          // silence on a relay link after which the relay counts as dead (1500 ms: six missed beats; was 750, which a loss burst or a busy moment of this process was enough to pass)
   planMs: number;          // how often the admin looks at the election (1 s)
   migrateMs: number;       // how long a better relay has to stay 30% better before the call moves (10 s)
   probeEveryMs: number;    // at most one upload probe in this time (5 min)
@@ -144,7 +147,7 @@ export interface GroupTune {
   attachMs: number;        // how long a try at attaching to a relay may take (1.5 s)
   testEveryMs: number;     // how long a reach test of a candidate holds (30 s)
 }
-const defaultTune = (): GroupTune => ({ capsMs: 10000, beatMs: 250, deadMs: 750, planMs: 1000, migrateMs: 10000, probeEveryMs: 300000, probeMs: 1000, attachMs: 1500, testEveryMs: 30000 });
+const defaultTune = (): GroupTune => ({ capsMs: 10000, beatMs: 250, deadMs: 1500, planMs: 1000, migrateMs: 10000, probeEveryMs: 300000, probeMs: 1000, attachMs: 1500, testEveryMs: 30000 });
 
 // A listener whose stream holds more than this is skipped (about 150 ms at three speakers); the member's own upload is allowed a little more
 const LISTENER_QUEUE = 2048;
@@ -254,7 +257,8 @@ interface Session {
   syncLink?: Link;
   fallback?: ReturnType<typeof setTimeout>;
   // The saved group this call belongs to
-  group?: { id: string };
+  // channel: the voice channel of the group this call is in (absent: the group's own Call)
+  group?: { id: string; channel?: string };
   // Member: what the leaving admin handed me before it named me its successor
   takeover?: { secret: Uint8Array; nextId: number; v: number; logSeq: number; members: { key: string; id: number; name: string }[] };
   // Member only. reply: how my answer goes back when the ring did not come over a friend link (a door of the group)
@@ -289,6 +293,7 @@ interface Session {
   standby?: Link;
   standbyDialing?: string;
   attaching: boolean;
+  topo?: string;                           // the last topology the page was told about
   claims: Map<string, number>;
   started: number;
   upKbps: number;                          // the measured upload (0 = not measured)
@@ -300,6 +305,11 @@ interface Session {
   rtt: Map<string, number>;
   adminGone: boolean;
   pingSeq: number;
+  beatAt?: number;                         // when the last beat ran (a beat that runs late means this process was held up)
+  noMediaSince?: number;                   // since when nothing carries my audio (I am not a relay myself)
+  summaryAt?: number;
+  lagMax?: number;                         // the latest a beat has run since the last summary (ms past its time): this process was held up that long
+  summaryPrev?: Record<string, number>;
   audioAt: number;                         // when audio last moved through me (the probe waits for quiet)
   beatTimer?: ReturnType<typeof setInterval>;
   capsTimer?: ReturnType<typeof setInterval>;
@@ -323,6 +333,15 @@ const MAX_HELD = 64;
 const PREV_EPOCH_MS = 2000;
 const MAX_LOG = 2048;
 const CATCH_UP_MS = 10000;
+// How long a relay that did not answer is left alone by the election and by the places a member looks first. It used to be 30 s, and
+// every member that had lost the relay for a moment (a loss burst, a busy moment of the relay's computer) then refused to go back to
+// it for 30 s, which is what the room heard as 20 to 30 s of silence for everyone. Short, and never the only way: a relay that is the
+// only one left is still tried (see attachBest and recover), and a relay that answers is forgiven at once.
+const DEAD_MS = 8000;
+// A member with no relay at all for this long forgets who it gave up on and tries them all again
+const NO_RELAY_MS = 2000;
+// How often the call's audio is summed up in libertad.log
+const SUMMARY_MS = 5000;
 const unref = (t: ReturnType<typeof setTimeout>) => { t.unref?.(); return t; };
 const sleep = (ms: number) => new Promise<void>(r => unref(setTimeout(r, ms)));
 
@@ -378,7 +397,7 @@ export class GroupCalls {
 
   // Starts a call and invites friends. The call server is up before the first invite goes out, so the relay is reachable by the
   // time anyone rings. False when there is nobody to invite (a friend who is offline, or has not greeted yet, cannot be).
-  async create(friendKeys: string[], label = '', group?: { id: string; secret: Uint8Array; name: string }): Promise<boolean> {
+  async create(friendKeys: string[], label = '', group?: { id: string; secret: Uint8Array; name: string; channel?: string }): Promise<boolean> {
     if (this.busy() || this.host.inCall()) return false;
     const targets = this.targets(friendKeys, new Set(), INITIAL_CAP - 1);
     // A call of a saved group needs nobody on the friend list: the group's own people are rung through its doors
@@ -388,7 +407,7 @@ export class GroupCalls {
     const s: Session = {
       callId, name: cleanMemberName(label) || group?.name || `${this.host.selfName()}'s call`, role: 'admin', state: 'active',
       admin: this.callKey, relay: this.callKey, roster: null, muted: new Map(), secret: group ? groupCallSecret(group.secret, callId) : new Uint8Array(randomBytes(32)),
-      ...(group && { group: { id: group.id } }),
+      ...(group && { group: { id: group.id, ...(group.channel && { channel: group.channel }) } }),
       admitted: new Set(), members: new Map([[this.callKey, { id: 0, name: this.host.selfName() }]]), nextId: 1, v: 0, links: new Map(), invitees: new Map(), seq: 0, active: new ActiveSet(), buckets: new Map(),
       ...this.keyState(), ...this.relayState(), known: new Set([this.callKey])
     };
@@ -617,6 +636,7 @@ export class GroupCalls {
 
   private onLinkClose(s: Session, link: Link): void {
     clearTimeout(link.timer);
+    if (link.hello && !link.left) this.note(s, `link from ${this.short(link.key)} closed (${link.kind}${link.role ? '/' + link.role : ''})`);
     if (s.links.get(link.key) !== link || link.left || this.s !== s) return;
     // Lost: a quick return with the same proof is allowed; after the grace the person has left
     link.grace = unref(setTimeout(() => { if (s.links.get(link.key) === link) this.removeMember(s, link.key, false); }, this.graceMs));
@@ -849,13 +869,13 @@ export class GroupCalls {
 
   // A ring that came through a door of a saved group (electron/group-hub.ts): the same as an invite, with the token made from the group's secret and the
   // answer sent back through the door. 'busy' when I am in a call or in one already ringing.
-  ringIn(group: { id: string; secret: Uint8Array }, ring: { callId: string; name: string; relayKey: string }, reply: (accept: boolean, busy: boolean) => void): 'ringing' | 'busy' {
+  ringIn(group: { id: string; secret: Uint8Array }, ring: { callId: string; name: string; relayKey: string; ch?: string }, reply: (accept: boolean, busy: boolean) => void): 'ringing' | 'busy' {
     if (this.busy() || this.host.inCall()) return 'busy';
     const token = hex(mac(groupCallSecret(group.secret, ring.callId), unhex(ring.callId), unhex(this.callKey)));
     const m: Session = {
       callId: ring.callId, name: ring.name || 'Group call', role: 'member', state: 'ringing', admin: ring.relayKey, relay: ring.relayKey, roster: null,
       muted: new Map(), admitted: new Set(), members: new Map(), nextId: 0, v: 0, links: new Map(), invitees: new Map(), seq: 0, active: new ActiveSet(), buckets: new Map(), token,
-      group: { id: group.id }, reply,
+      group: { id: group.id, ...(ring.ch && { channel: ring.ch }) }, reply,
       ...this.keyState(), ...this.relayState(), known: new Set([ring.relayKey, this.callKey])
     };
     m.catchUp = true;
@@ -875,10 +895,10 @@ export class GroupCalls {
   }
 
   // The call of a saved group that I am in (or joining), for the group's people to be told that it is on
-  groupCall(): { groupId: string; callId: string; name: string; admin: string; size: number } | null {
+  groupCall(): { groupId: string; callId: string; name: string; admin: string; size: number; ch?: string } | null {
     const s = this.s;
     if (!s?.group || s.state === 'ringing') return null;
-    return { groupId: s.group.id, callId: s.callId, name: s.name, admin: s.admin, size: Math.max(1, s.roster?.members.length ?? s.members.size) };
+    return { groupId: s.group.id, callId: s.callId, name: s.name, admin: s.admin, size: Math.max(1, s.roster?.members.length ?? s.members.size), ...(s.group.channel && { ch: s.group.channel }) };
   }
   // The call of a saved group that is ringing me
   ringingGroup(): string | null { return this.s?.group && this.s.state === 'ringing' ? this.s.group.id : null; }
@@ -945,6 +965,7 @@ export class GroupCalls {
       s.link = undefined;
       if (this.s !== s || s.closing) return;
       const carried = s.viaControl;
+      this.note(s, `control link to the admin closed${carried ? ' (it carried my audio)' : ''}`);
       // The room's audio was coming over this link: move to another relay at once (the standby is already linked)
       if (carried && s.state === 'active') { s.viaControl = false; this.failover(s, s.relay); }
       // A joined call gets the grace to mend the link, unless a relay other than the admin still carries it; a call not joined yet is
@@ -1341,7 +1362,14 @@ export class GroupCalls {
   private job(s: Session, fn: () => Promise<void>): void {
     s.work = s.work.then(async () => {
       if (this.s !== s || s.closing) return;
-      try { await fn(); } catch { this.stats.refused++; }
+      const t0 = this.now();
+      try { await fn(); } catch (e) {
+        this.stats.refused++;
+        // Not silent any more: a member that cannot apply a commit cannot open anyone's audio from then on
+        this.note(s, `MLS work refused (epoch ${this.epochOf(s)}): ${e instanceof Error ? e.constructor.name + ': ' + e.message : String(e)}`.slice(0, 300));
+      }
+      const took = this.now() - t0;
+      if (took > 400) this.note(s, `MLS work took ${Math.round(took)} ms`);
     });
   }
 
@@ -1358,6 +1386,7 @@ export class GroupCalls {
     s.keys.cur = keys;
     s.seq = 0;
     this.stats.epochs++;
+    this.note(s, `epoch ${epoch}: new keys (${s.members.size} members, ${s.held.length} frames were waiting)`);
     this.release(s);
     this.host.changed();
   }
@@ -1623,7 +1652,7 @@ export class GroupCalls {
 
   private canServe(): boolean { return this.dev.relayForOthers && this.dev.relayMaxUploadKbps > 0; }
   private dead(s: Session, key: string): boolean { const u = s.deadRelays.get(key); return u !== undefined && u > this.now(); }
-  private markDead(s: Session, key: string, ms = 30000): void { if (key && key !== this.callKey) s.deadRelays.set(key, this.now() + ms); }
+  private markDead(s: Session, key: string, ms = DEAD_MS): void { if (key && key !== this.callKey) s.deadRelays.set(key, this.now() + ms); }
 
   // The admin of a call is number 0 until the call is passed on: then the number it had as a member stays its own
   private myId(s: Session): number | undefined { return s.role === 'admin' ? s.members.get(this.callKey)?.id : s.roster?.members.find(m => m.key === this.callKey)?.id; }
@@ -1683,6 +1712,9 @@ export class GroupCalls {
   private adoptAssign(s: Session, a: GroupAssign): void {
     const old = s.assign;
     s.assign = a;
+    if (!old || old.primary !== a.primary || old.standby !== a.standby || old.cascade.join() !== a.cascade.join()) {
+      this.note(s, `assignment ${a.epoch}: relay ${this.short(a.primary)}, standby ${this.short(a.standby)}, ${a.cascade.length} more, signed by ${this.short(a.signer)}`);
+    }
     s.cap = Math.max(s.cap, 0) && a.cap ? a.cap : s.cap;
     if (old && a.signer !== s.admin) {
       // A relay that was replaced by the standby is not asked again for a while
@@ -1759,6 +1791,7 @@ export class GroupCalls {
 
   private startTimers(s: Session): void {
     if (s.beatTimer) return;
+    s.beatAt = this.now();
     s.beatTimer = unref(setInterval(() => this.beat(s), this.tune.beatMs));
     s.capsTimer = unref(setInterval(() => this.slow(s), this.tune.capsMs));
     if (s.role === 'admin') s.planTimer = unref(setInterval(() => this.runPlan(s), this.tune.planMs));
@@ -1769,14 +1802,81 @@ export class GroupCalls {
   private beat(s: Session): void {
     if (this.s !== s || s.closing) return;
     const now = this.now();
+    // Who is attached to whom changes in many places; the page is told when it does, so the relay window stays true
+    const topo = JSON.stringify(this.topology(s));
+    if (topo !== s.topo) { const first = s.topo === undefined; s.topo = topo; if (!first) this.host.changed(); }
     const seq = ++s.pingSeq;
+    // This timer ran late: the process was held up (a commit being worked out, a garbage collection, a slow disk). Whatever the relays
+    // sent in that time is still waiting in the sockets to be read, and the timers run before the sockets are read, so "nothing heard"
+    // measured over a stall says nothing about the relay. Every link gets a fresh window instead of being cut.
+    const late = s.beatAt !== undefined && now - s.beatAt > this.tune.beatMs * 4;
+    if (late) this.note(s, `this process was held up for ${now - (s.beatAt as number)} ms: the links are given a fresh window`);
+    if (s.beatAt !== undefined) s.lagMax = Math.max(s.lagMax ?? 0, now - s.beatAt - this.tune.beatMs);
+    s.beatAt = now;
     const links = [s.media, s.standby, s.viaControl ? s.link : undefined, ...[...s.peers.values()].filter(p => p.kind === 'out')];
     for (const l of links) {
       if (!l || l.socket.destroyed || l.dead) continue;
+      if (late) l.heard = now;
       l.pingAt = now; l.pingSeq = seq;
       l.socket.write(encodePing(GROUP.ping, seq));
       if (now - l.heard > this.tune.deadMs) this.linkDead(s, l);
     }
+    this.watchMedia(s, now);
+    this.summarise(s, now);
+  }
+
+  // A member that is not a relay itself and has none carrying its audio hears nothing and says nothing. Whatever it gave up on, after a
+  // moment it looks at all of them again (the admin's own election keeps its list: it is not a member looking for a relay).
+  private watchMedia(s: Session, now: number): void {
+    if (s.state !== 'active' || !s.assign || this.relaying(s) || this.mediaKey(s)) { s.noMediaSince = undefined; return; }
+    s.noMediaSince ??= now;
+    if (now - s.noMediaSince < NO_RELAY_MS || s.attaching) return;
+    s.noMediaSince = now;
+    if (s.role !== 'admin') s.deadRelays.clear();
+    this.note(s, 'no relay carries my audio: all of them are tried again');
+    this.reconcileLinks(s);
+  }
+
+  // The epoch for the log only: the getter throws once the group is gone
+  private epochOf(s: Session): number { try { return s.mls ? Number(s.mls.epoch) : 0; } catch { return 0; } }
+
+  private short(key: string): string { return key ? key.slice(0, 6) : '-'; }
+
+  // One line to libertad.log about the relay machinery (events), see GroupHost.log
+  private note(s: Session, text: string): void {
+    try { this.o.host.log?.(`${s.role} ${this.short(s.assign?.primary ?? '')}: ${text}`); } catch { /* a logger that throws is not a reason to lose a call */ }
+  }
+
+  // Every SUMMARY_MS: how the audio went in that time, so that the next silence can be told where it began: my links (age of the last
+  // thing heard, queue waiting to be written), this process (loop lag), the keys (epoch, frames waiting, refusals) or the relay itself.
+  // Zeros are left out to keep the file small.
+  private summarise(s: Session, now: number): void {
+    if (!this.o.host.log || s.state !== 'active') return;
+    if (s.summaryAt !== undefined && now - s.summaryAt < SUMMARY_MS) return;
+    const cur = this.stats as unknown as Record<string, number>;
+    const prev = s.summaryPrev ?? {};
+    const d = (k: string): number => (cur[k] ?? 0) - (prev[k] ?? 0);
+    s.summaryAt = now;
+    s.summaryPrev = { ...cur };
+    const a = s.assign;
+    const media = this.relaying(s) ? 'me' : s.viaControl ? 'control' : s.media ? this.short(s.media.key) : 'NONE';
+    const quiet = this.now() - s.audioAt;
+    const lag = Math.round(s.lagMax ?? 0);
+    s.lagMax = 0;
+    const link = (name: string, l?: Link): string | undefined =>
+      l && !l.socket.destroyed ? `${name}:${this.short(l.key)} heard ${Math.round(now - l.heard)}ms rtt ${Math.round(l.rtt ?? -1)} q ${l.socket.writableLength ?? 0}${l.dead ? ' DEAD' : ''}` : undefined;
+    const links = [link('media', s.media), link('standby', s.standby), link('control', s.link), ...[...s.peers.values()].map(p => link('peer', p)),
+      ...(this.relaying(s) ? [...s.rlinks.values()].map(l => link(l.role ?? 'listener', l)) : [])].filter(Boolean);
+    const fields: Record<string, unknown> = {
+      role: s.role, relay: this.short(a?.primary ?? ''), standby: this.short(a?.standby ?? ''), assign: a?.epoch ?? 0, media,
+      epoch: this.epochOf(s), members: s.members.size, waiting: s.held.length, quiet: quiet > 1000 ? Math.round(quiet) : 0,
+      heldUpMs: lag >= 100 ? lag : 0,
+      sent: d('sent'), got: d('received'), opened: d('opened'), fwd: d('forwarded'), held: d('held'), stale: d('stale'),
+      replay: d('replayed'), tamper: d('tampered'), qskip: d('queueSkipped'), idle: d('notActive'), unkeyed: d('unkeyed'), rate: d('rateLimited'),
+      refused: d('refused'), failovers: d('failovers'), promotions: d('promotions'), migrations: d('migrations'), epochs: d('epochs')
+    };
+    for (const k of Object.keys(fields)) if (fields[k] === 0 || fields[k] === '' || fields[k] === '-') delete fields[k];
+    this.note(s, `audio ${JSON.stringify(fields)} links ${JSON.stringify(links)}`);
   }
 
   private onPong(link: Link, payload: Uint8Array): void {
@@ -1788,6 +1888,7 @@ export class GroupCalls {
 
   private linkDead(s: Session, l: Link): void {
     if (l.dead) return;
+    this.note(s, `link to ${this.short(l.key)} (${l.role}) silent for ${this.now() - l.heard} ms: treated as dead`);
     l.dead = true;
     l.socket.destroy();
     this.onOutClose(s, l);
@@ -1935,6 +2036,7 @@ export class GroupCalls {
 
   private onAttachClose(s: Session, link: Link): void {
     clearTimeout(link.timer);
+    if (!link.left) this.note(s, `attached link from ${this.short(link.key)} closed (${link.role ?? '?'})`);
     for (const [k, l] of s.rlinks) if (l === link) s.rlinks.delete(k);
     if (link.role === 'peer' && s.peers.get(link.key) === link) s.peers.delete(link.key);
   }
@@ -2005,6 +2107,7 @@ export class GroupCalls {
     const standby = a.cands.find(k => !taken.has(k) && k !== dead && roster.has(k) && !this.dead(s, k)) ?? '';
     const cands = [...new Set([primary, ...cascade, standby, ...a.cands.filter(k => k !== dead)].filter(Boolean))].slice(0, 5);
     this.stats.promotions++;
+    this.note(s, `taking over from ${this.short(dead)}`);
     s.claims.clear();
     this.adoptAssign(s, this.signAssign(s, { epoch: a.epoch + 1, primary, standby, cascade, cands, rung: a.rung, cap: a.cap }));
   }
@@ -2023,7 +2126,7 @@ export class GroupCalls {
         if (done) return;
         done = true;
         clearTimeout(timer);
-        if (l) register?.(l); else if (!socket.destroyed) socket.destroy();
+        if (l) { s.deadRelays.delete(key); register?.(l); } else if (!socket.destroyed) socket.destroy();
         resolve(l);
       };
       const timer = unref(setTimeout(() => settle(null), this.tune.attachMs));
@@ -2054,6 +2157,7 @@ export class GroupCalls {
   private onOutClose(s: Session, l: Link): void {
     if (this.s !== s || s.closing || l.left) return;
     l.dead = true;
+    this.note(s, `link to ${this.short(l.key)} closed (${l.role ?? l.kind}${s.media === l ? ', carried my audio' : ''})`);
     if (s.media === l) { s.media = undefined; this.failover(s, l.key); }
     else if (s.standby === l) { s.standby = undefined; this.markDead(s, l.key, 5000); unref(setTimeout(() => this.reconcileLinks(s), 300)); }
     else if (l.role === 'peer' && s.peers.get(l.key) === l) { s.peers.delete(l.key); unref(setTimeout(() => this.reconcileLinks(s), 500)); }
@@ -2124,7 +2228,9 @@ export class GroupCalls {
   private async attachBest(s: Session, set: string[]): Promise<void> {
     s.attaching = true;
     try {
-      const order = set.filter(k => k !== this.callKey && !this.dead(s, k)).sort((a, b) => (s.rtt.get(a) ?? 1e9) - (s.rtt.get(b) ?? 1e9) || set.indexOf(a) - set.indexOf(b));
+      // The ones not given up on first (the fastest first), then, as a last resort, the ones that were: a relay that is the only one
+      // there is must never be left alone because of one bad moment
+      const order = set.filter(k => k !== this.callKey).sort((a, b) => Number(this.dead(s, a)) - Number(this.dead(s, b)) || (s.rtt.get(a) ?? 1e9) - (s.rtt.get(b) ?? 1e9) || set.indexOf(a) - set.indexOf(b));
       for (const key of order) {
         if (this.s !== s || s.closing || s.state !== 'active') return;
         if (key === s.admin && s.role === 'member') {
@@ -2166,6 +2272,7 @@ export class GroupCalls {
     if (s.assign?.standby === this.callKey && s.serving && s.state === 'active') { this.stats.failovers++; this.promote(s, dead); return; }
     s.recovering = true;
     this.stats.failovers++;
+    this.note(s, `the relay ${this.short(dead)} stopped answering: looking for another`);
     this.markDead(s, dead);
     void this.recover(s, dead).catch(() => {}).finally(() => { s.recovering = false; this.reconcileLinks(s); });
   }
@@ -2181,16 +2288,23 @@ export class GroupCalls {
       sb.socket.write(encodeGroupJson(GROUP.attach, { callId: s.callId, role: 'member', epoch: s.assign?.epoch ?? 0, dead, muted: this.mine.muted, deafened: this.mine.deafened }));
       return;
     }
-    for (const key of s.assign?.cands ?? []) {
-      if (this.s !== s || s.closing) return;
-      if (key === this.callKey || key === dead || this.dead(s, key)) continue;
-      if (key === s.admin && s.role === 'member') {
-        if (s.link && !s.link.socket.destroyed) { s.viaControl = true; s.link.socket.write(encodeGroupJson(GROUP.attach, { callId: s.callId, role: 'member', epoch: s.assign?.epoch ?? 0, dead, muted: this.mine.muted, deafened: this.mine.deafened })); return; }
-        continue;
+    // The ones not given up on first; then, as a last resort, the ones that were (the one that just failed included): a call with a
+    // single possible relay has nowhere else to go, and that relay is usually back within a second
+    const tried = new Set<string>();
+    for (const pass of [0, 1]) {
+      for (const key of s.assign?.cands ?? []) {
+        if (this.s !== s || s.closing) return;
+        if (key === this.callKey || tried.has(key)) continue;
+        if ((key === dead || this.dead(s, key)) !== (pass === 1)) continue;
+        tried.add(key);
+        if (key === s.admin && s.role === 'member') {
+          if (s.link && !s.link.socket.destroyed) { s.viaControl = true; s.link.socket.write(encodeGroupJson(GROUP.attach, { callId: s.callId, role: 'member', epoch: s.assign?.epoch ?? 0, dead, muted: this.mine.muted, deafened: this.mine.deafened })); return; }
+          continue;
+        }
+        const l = await this.dialRelay(s, key, 'member', key === dead ? '' : dead, nl => { s.media = nl; s.viaControl = false; });
+        if (l) return;
+        this.markDead(s, key, 5000);
       }
-      const l = await this.dialRelay(s, key, 'member', dead, nl => { s.media = nl; s.viaControl = false; });
-      if (l) return;
-      this.markDead(s, key, 5000);
     }
   }
 
@@ -2285,7 +2399,7 @@ export class GroupCalls {
   private handOver(s: Session, staying: boolean): void {
     if (!s.group || s.role !== 'member' || !s.roster) return;
     const successors = s.roster.members.map(m => m.key).filter(k => k !== s.admin);
-    this.host.handover?.({ groupId: s.group.id, callId: s.callId, name: s.name, successors, staying });
+    this.host.handover?.({ groupId: s.group.id, callId: s.callId, name: s.name, successors, staying, ...(s.group.channel && { channel: s.group.channel }) });
   }
 
   // The call of a saved group that I am in without its host
@@ -2297,6 +2411,16 @@ export class GroupCalls {
   }
 
   // ─── State for the page ─────────────────────────────────────────────────────
+
+  // Who carries my audio, who is attached to me, and which other relays I am linked to
+  private topology(s: Session): { via: string; attached: string[]; peerRelays: string[] } {
+    const alive = (l?: Link): l is Link => !!l && !l.socket.destroyed;
+    const relaying = this.relaying(s);
+    const via = relaying ? this.callKey : s.viaControl ? s.admin : alive(s.media) ? s.media.key : '';
+    const attached = relaying ? [...new Set([...this.mediaLinks(s)].filter(l => !l.socket.destroyed).map(l => l.key))] : [];
+    const peerRelays = relaying ? [...s.peers.values()].filter(alive).map(l => l.key) : [];
+    return { via, attached, peerRelays };
+  }
 
   snapshot(): P2pGroupCall | null {
     const s = this.s;
@@ -2312,7 +2436,7 @@ export class GroupCalls {
       relays: s.assign ? relaySet(s.assign) : [s.relay], standby: s.assign?.standby ?? '', iRelay: this.relaying(s),
       rung: s.assign?.rung ?? 3, cap: s.cap, capKnown: s.role === 'admin' ? (s.plan?.measured ?? false) : (s.assign?.rung ?? 3) !== 3 || s.cap !== INITIAL_CAP, adminGone: s.adminGone,
       ...(s.inviter && { inviter: s.inviter }),
-      ...(s.group && { groupId: s.group.id }), admin: s.admin,
+      ...(s.group && { groupId: s.group.id }), ...(s.group?.channel && { channel: s.group.channel }), admin: s.admin,
       ...((this.forced.muted || this.forced.deafened) && { forced: { ...this.forced } }),
       me: roster?.members.find(m => m.key === this.callKey)?.id ?? -1,
       v: roster?.v ?? 0,
@@ -2320,7 +2444,8 @@ export class GroupCalls {
       epoch: s.keys.cur ? Number(s.keys.cur.epoch) : -1,
       warnings: [...s.warnings],
       members,
-      invites: [...s.invitees.values()].map(i => ({ key: i.friend, name: i.name, state: i.state }))
+      invites: [...s.invitees.values()].map(i => ({ key: i.friend, name: i.name, state: i.state })),
+      ...this.topology(s)
     };
   }
 }

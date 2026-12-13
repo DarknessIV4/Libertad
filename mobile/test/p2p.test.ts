@@ -208,6 +208,41 @@ test('friends, a call, its audio, messages and shared-screen setup go through th
   }
 });
 
+test('several starts at once make one node, and none is torn down under another', needDht, async () => {
+  const net = await createTestnet!(3);
+  let made = 0, destroyed = 0;
+  const dir = await mkdtemp(path.join(os.tmpdir(), 'libertad-p2p-race-'));
+  dirs.push(dir);
+  const store = new AndroidIdentityStore(dir);
+  await store.create('Racer', '');
+  const mp = createMobileP2p({
+    dataDir: () => dir,
+    identities: async () => store,
+    emit: () => {},
+    // A slow load, as on a phone the first time: every caller is waiting inside ensure() together
+    loadDht: async () => { await new Promise(r => setTimeout(r, 150)); return DHT!; },
+    dhtOptions: () => ({ bootstrap: net.bootstrap })
+  });
+  const orig = (DHT as any).prototype.destroy;
+  (DHT as any).prototype.destroy = function (...a: unknown[]) { destroyed++; return orig.apply(this, a); };
+  const ctor = (DHT as any);
+  try {
+    // The page asks from the launch code, from a linked device that sent friends and from the background service
+    const states = await Promise.all([mp.calls['p2p.start'](), mp.calls['p2p.start'](), mp.calls['p2p.start'](), mp.calls['p2p.state']()]);
+    assert.ok(states.every(Boolean));
+    assert.equal(destroyed, 0, 'no DHT was destroyed by a second start');
+    assert.equal(mp.dhtInfo().running, true);
+    // A stop in the middle of starts leaves nothing running
+    await Promise.all([mp.calls['p2p.start'](), mp.calls['p2p.stop']()]);
+    assert.equal(mp.dhtInfo().running, false);
+    void made; void ctor;
+  } finally {
+    (DHT as any).prototype.destroy = orig;
+    await mp.shutdown();
+    await net.destroy();
+  }
+});
+
 test('a friend call that is declined is over for both', { ...needDht, timeout: 90000 }, async () => {
   const net = await createTestnet!(4);
   const ann = await phone('Ann', net.bootstrap);

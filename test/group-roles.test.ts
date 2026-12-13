@@ -94,6 +94,7 @@ test('assigning roles follows the order: only people and roles below the author'
   assert.equal(wc(list, mk(MOD, { k: 'assign', who: NEW, roles: [R_HELPER] })), true);
   assert.equal(wc(list, mk(MOD, { k: 'assign', who: NEW, roles: [R_ADMIN] })), false, 'a role as high as the author\'s');
   assert.equal(wc(list, mk(MOD, { k: 'assign', who: OWN, roles: [R_HELPER] })), false, 'the owner can not be touched');
+  assert.equal(wc(list, mk(OWN, { k: 'assign', who: OWN, roles: [R_HELPER] })), true, 'the owner may give roles to themselves');
   assert.equal(wc(list, mk(HELP, { k: 'assign', who: NEW, roles: [R_HELPER] })), false, 'no editRoles');
   assert.equal(wc(list, mk(MOD, { k: 'assign', who: MOD, roles: [] })), false, 'nobody changes their own roles');
   assert.equal(wc(list, mk(MOD, { k: 'assign', who: NEW, roles: ['0000ffff'] })), false, 'a role that does not exist');

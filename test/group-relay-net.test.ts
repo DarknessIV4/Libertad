@@ -39,7 +39,7 @@ async function peer(bootstrap: unknown, name: string, dir: string, device: Parti
   p.node = new P2p({
     dht, keyPair, callKeyPair: callPair, store, name, retryMs: [200, 400], ringMs: 20000, groupGraceMs: grace, groupJoinMs: 8000,
     groupDevice: device, groupTune: { ...TUNE, ...tune },
-    onState: s => p.states.push(s), onAudio: () => {},
+    onState: s => p.states.push(s), onAudio: () => {}, onLog: l => { if (process.env.GLOG) console.log(name, l); },
     onGroupAudio: (id, frame, last, opus) => p.heard.push({ id, frame, last, opus })
   });
   return p;
@@ -288,5 +288,51 @@ test('a device that does not know its upload measures it with a short burst to t
     assert.ok(g(ann).audioStats().probes >= 1);
     // and the admin's election uses it: with a measurement the room cap is known
     await until('the cap is known', () => ann.group()!.capKnown, 10000);
+  } finally { await w.close(); }
+});
+
+// The silence that hit a whole room for 20 to 30 s: a member lost its link to a relay that was fine, gave that relay up for 30 s, and had
+// nothing else to go to. A blip of the link has to cost a moment, and a stall of this process has to cost nothing.
+async function relayWorld() {
+  const w = await world([
+    { name: 'Ann', device: { metered: true, relayForOthers: false, upKbps: 2000 }, grace: 6000 },
+    { name: 'Bob', device: { ...RELAY_OK, upKbps: 6000 }, grace: 6000 },
+    { name: 'Cy', device: { ...RELAY_OK, upKbps: 1000 }, grace: 6000 },
+    { name: 'Di', device: { relayForOthers: false, upKbps: 100 }, grace: 6000 }
+  ]);
+  const [ann, bob, cy, di] = w.peers;
+  await startCall(w);
+  await until('everyone holds the assignment naming Bob', () => w.peers.every(p => p.group()!.relay === bob.callKey && p.group()!.standby === cy.callKey));
+  await until('attached', () => [ann, di].every(p => g(p).s.media?.key === bob.callKey) && [ann, di].every(p => g(p).s.standby?.key === cy.callKey));
+  return { w, ann, bob, cy, di };
+}
+
+test('a link to a relay that is alive breaks for a moment: the members hear again in a few seconds, not after the relay was given up for 30 s', { ...needDht, timeout: 150000 }, async () => {
+  const { w, ann, bob, di } = await relayWorld();
+  try {
+    await speakUntilHeard(di, ann);
+    // Both members lose their link to Bob at once (a loss burst on the network); Bob himself never stopped
+    g(ann).s.media.socket.destroy();
+    g(di).s.media.socket.destroy();
+    const gap = await speakUntilHeard(di, ann, 12000).catch(() => -1);
+    assert.ok(gap >= 0 && gap < 8000, `Ann heard Di again after ${gap} ms`);
+    const back = await speakUntilHeard(ann, di, 12000).catch(() => -1);
+    assert.ok(back >= 0 && back < 8000, `Di heard Ann again after ${back} ms`);
+    assert.ok(g(ann).s.media || g(ann).s.viaControl, 'Ann has a relay again');
+    assert.ok(g(di).s.media || g(di).s.viaControl, 'Di has a relay again');
+  } finally { await w.close(); }
+});
+
+test('a stall of this process longer than the dead time does not make anyone give up on a relay that is fine', { ...needDht, timeout: 150000 }, async () => {
+  const { w, bob, cy, ann, di } = await relayWorld();
+  try {
+    const before = [ann, di, cy].map(p => g(p).audioStats().failovers);
+    // Everything in this process stops for longer than deadMs: timers run first when it wakes up, before any socket is read
+    const stop = Date.now() + 2500;
+    while (Date.now() < stop) { /* busy */ }
+    await pause(1500);
+    assert.deepEqual([ann, di, cy].map(p => g(p).audioStats().failovers), before, 'nobody failed over because of a stall');
+    assert.equal(ann.group()!.relay, bob.callKey, 'the relay is still Bob');
+    await speakUntilHeard(di, ann);
   } finally { await w.close(); }
 });

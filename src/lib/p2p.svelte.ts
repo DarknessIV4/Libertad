@@ -1,5 +1,6 @@
 // Friends and calls over HyperDHT, from the page's side. The network lives in the main process (electron/p2p.ts);
 // this keeps what the windows show, and connects a call to the voice engine.
+import { groupFiles } from './group-files.svelte.ts';
 import { p2pApi } from './native.ts';
 import { voice, type CallLink } from './audio/voice.svelte.ts';
 import { sounds } from './audio/sounds.svelte.ts';
@@ -27,6 +28,7 @@ const writeStartup = (on: boolean): void => { try { localStorage.setItem(STARTUP
 const DESC = 'libertad.description';
 const DESC_SET = 'libertad.descriptionSet';
 const readDescription = (): string => { try { return localStorage.getItem(DESC) ?? ''; } catch { return ''; } };
+const readDescriptionSet = (): boolean => { try { return localStorage.getItem(DESC_SET) === '1'; } catch { return false; } };
 
 // What a friend shows of themselves, as the page draws it (pictures are object URLs)
 export interface FriendProfile {
@@ -57,6 +59,8 @@ class P2pStore {
   // Friends' profiles (by friend code), read from what the main process kept; they change when a friend's does
   profiles = $state<Record<string, FriendProfile>>({});
   description = $state(readDescription());
+  // Whether I have ever written it myself (or taken it over from a server); only then does it overwrite what a server has
+  descriptionSet = $state(readDescriptionSet());
 
   private urls = new Map<string, string[]>();
   private asked = new Set<string>();
@@ -88,6 +92,7 @@ class P2pStore {
     p2pApi.onProfile(key => { void this.loadProfile(key); });
     groups.source = () => this.state.groups;
     p2pApi.onSgChat((id, m) => groups.receive(id, m));
+    groupFiles.boot();
     p2pApi.onSgTyping?.((id, keys) => groups.typing(id, keys));
     p2pApi.state().then(s => this.apply(s)).catch(() => {});
     this.watchNetwork();
@@ -260,15 +265,16 @@ class P2pStore {
   profileOf = (key: string): FriendProfile | null => this.profiles[key] ?? null;
   avatarOf = (key: string): string | null => this.profiles[key]?.avatar ?? null;
 
+  // The description lives here, on this device, whether or not a server is connected. Servers (session.pushDescription)
+  // and friends (pushProfile) are given it from here; nothing a server holds is ever read back over it.
   setDescription(html: string): void {
     this.description = html;
+    this.descriptionSet = true;
     try { localStorage.setItem(DESC, html); localStorage.setItem(DESC_SET, '1'); } catch { /* storage unavailable */ }
   }
   // A description that is already on a server is taken over once, for people who set it before friends could see it
   adoptDescription(html: string): void {
-    let set = false;
-    try { set = localStorage.getItem(DESC_SET) === '1'; } catch { /* storage unavailable */ }
-    if (!set && html.trim()) this.setDescription(html);
+    if (!this.descriptionSet && html.trim()) this.setDescription(html);
   }
 
   // Hands my profile to the main process, which tells friends when it differs from what they were told last
@@ -278,7 +284,12 @@ class P2pStore {
   private async pushProfile(): Promise<void> {
     if (!p2pApi) return;
     // Megabytes of pictures through the page and the main process are not sent while a call is on
-    if (this.joined || this.groupJoined) { this.pushAfterCall = true; return; }
+    if (this.joined || this.groupJoined) {
+      // The description is only text, so friends in the call get it now; the pictures wait for the call to end
+      void p2pApi.setProfileText(this.description).catch(() => {});
+      this.pushAfterCall = true;
+      return;
+    }
     const run = ++this.pushRun;
     try {
       await Promise.all(SLOTS.map(s => OWN[s].loaded));
@@ -398,19 +409,22 @@ class P2pStore {
   async forgetGroup(id: string): Promise<void> { groups.forget(id); await p2pApi?.sgForget(id); }
   async renameGroup(id: string, name: string): Promise<void> { await p2pApi?.sgRename(id, name); }
   // Starts a call in the group (rings those who are online, or nobody with ring false) or joins the one that is on
-  async callGroup(id: string, ring = true): Promise<boolean> {
+  // ch: the voice channel to start the call in ('' or nothing: the group's own Call)
+  async callGroup(id: string, ring = true, ch = ''): Promise<boolean> {
     if (!p2pApi || this.call || this.state.group) return false;
     if (!(await groupNotice())) return false;
     this.leaveServers();
     // Mute and deafen chosen before the call (in the group's bar) stay: the call starts the way they are set
     this.pushMute();
+    await this.useChannel(id, 'voice', ch);
     return p2pApi.sgCall(id, ring);
   }
-  async joinGroupCall(id: string): Promise<boolean> {
+  async joinGroupCall(id: string, ch = ''): Promise<boolean> {
     if (!p2pApi || this.call || this.state.group) return false;
     if (!(await groupNotice())) return false;
     this.leaveServers();
     this.pushMute();
+    await this.useChannel(id, 'voice', ch);
     return p2pApi.sgJoin(id);
   }
   // Rings members (call keys) and friends (friend codes) into the group's call; how many were rung
@@ -439,8 +453,18 @@ class P2pStore {
   isGroupRequested = (callKey: string): boolean => (this.state.sentCallKeys ?? []).includes(callKey);
   // A request that came from this member (their call key), waiting for me
   requestFromMember = (callKey: string) => this.state.requests.find(r => r.callKey === callKey);
-  sendGroupMessage = async (id: string, text: string, re?: string): Promise<boolean> => { try { return (await p2pApi?.sgSend(id, text, re)) === true; } catch { return false; } };
-  sendGroupImage = async (id: string, bytes: Uint8Array, text = '', re?: string): Promise<boolean> => { try { return (await p2pApi?.sgSendImage(id, bytes, text, re)) === true; } catch { return false; } };
+  // Tells the main process which channel of the group I am in (chat: where messages go; voice: where the call is). It is said again before each
+  // message and call, so it is right after the network was left and joined again too.
+  useChannel = async (id: string, kind: 'text' | 'voice', ch: string): Promise<void> => { try { await p2pApi?.sgChannel?.(id, kind, ch); } catch { /* the group's own channel */ } };
+  sendGroupMessage = async (id: string, text: string, re?: string): Promise<boolean> => {
+    try {
+      await this.useChannel(id, 'text', groups.textChannel(id));
+      const sent = (await p2pApi?.sgSend(id, text, re)) === true;
+      if (sent) void sounds.play('groupMessageSent');
+      return sent;
+    } catch { return false; }
+  };
+  sendGroupImage = async (id: string, bytes: Uint8Array, text = '', re?: string): Promise<boolean> => { try { await this.useChannel(id, 'text', groups.textChannel(id)); return (await p2pApi?.sgSendImage(id, bytes, text, re)) === true; } catch { return false; } };
   groupImage = async (id: string, h: string): Promise<Uint8Array | null> => { try { return (await p2pApi?.sgImage(id, h)) ?? null; } catch { return null; } };
   editGroupMessage = async (id: string, msgId: string, text: string): Promise<boolean> => { try { return (await p2pApi?.sgEdit(id, msgId, text)) === true; } catch { return false; } };
   clearGroupMessages = async (id: string): Promise<boolean> => { try { return (await p2pApi?.sgClear(id)) === true; } catch { return false; } };
@@ -535,8 +559,18 @@ class P2pStore {
     else if (went) sounds.play('groupDisconnected');
   }
 
+  // The group call I am in and its voice channel, as last seen (what the chat in the middle follows, see groups.followCall)
+  private lastGroupCall = '';
   private apply(s: P2pState): void {
     this.state = s;
+    const gc = s.group && s.group.groupId && s.group.state !== 'ringing' ? s.group : null;
+    const gkey = gc ? `${gc.groupId}/${gc.channel ?? ''}` : '';
+    if (gkey !== this.lastGroupCall) {
+      const [was] = this.lastGroupCall.split('/');
+      this.lastGroupCall = gkey;
+      if (gc) groups.followCall(gc.groupId!, gc.channel ?? '');
+      else if (was) groups.followCall(was, null);
+    }
     // What was kept of each friend, once for each, and again whenever the main process says it changed
     for (const f of s.friends) if (f.status === 'friend' && !this.asked.has(f.key)) { this.asked.add(f.key); void this.loadProfile(f.key); }
     const c = s.call;

@@ -10,32 +10,35 @@ export const CUSTOM_KEYS = [
 export type CustomKey = typeof CUSTOM_KEYS[number];
 export type CustomColors = Record<CustomKey, string>;
 
-export const CUSTOM_GROUPS: { title: string; items: { key: CustomKey; label: string }[] }[] = [
+// label: the name shown in Settings. hint: a plain sentence on where the color is used. The "?" beside each color
+// shows the hint and a miniature of the app with that spot highlighted (ColorPreview.svelte).
+export type ColorItem = { key: CustomKey; label: string; hint: string };
+export const CUSTOM_GROUPS: { title: string; items: ColorItem[] }[] = [
   { title: 'Backgrounds', items: [
-    { key: 'rail', label: 'Server bar' },
-    { key: 'bg-0', label: 'Window edges' },
-    { key: 'bg-1', label: 'Side panels and bars' },
-    { key: 'bg-2', label: 'Chat area' },
-    { key: 'bg-3', label: 'Inputs and cards' },
-    { key: 'bg-hover', label: 'Hovered items' },
-    { key: 'bg-active', label: 'Pressed items' },
-    { key: 'line', label: 'Borders and dividers' }
+    { key: 'rail', label: 'Server bar', hint: 'The narrow strip on the far left that holds your server and friend icons.' },
+    { key: 'bg-0', label: 'Darkest layer', hint: 'Text boxes and search fields, your own user panel at the bottom left, code blocks, and the footer of dialogs.' },
+    { key: 'bg-1', label: 'Side panels', hint: 'The title bar at the top, the channel list on the left, the members panel, and the background of menus and dialogs.' },
+    { key: 'bg-2', label: 'Chat background', hint: 'The big middle area where messages and calls are shown. It is also what you see behind everything else.' },
+    { key: 'bg-3', label: 'Buttons and cards', hint: 'Normal buttons, the message box, avatars without a picture, server icons that are not selected, and cards.' },
+    { key: 'bg-hover', label: 'Mouse over', hint: 'The color an item turns while the mouse is over it, such as a channel, a member or a button.' },
+    { key: 'bg-active', label: 'Selected or pressed', hint: 'The color of the channel you are in, the item you are pressing, and the highlighted entry in a menu.' },
+    { key: 'line', label: 'Borders and dividers', hint: 'The thin lines between panels and around boxes, buttons and cards.' }
   ] },
   { title: 'Text', items: [
-    { key: 'text', label: 'Text' },
-    { key: 'text-dim', label: 'Secondary text' },
-    { key: 'text-faint', label: 'Faint text' },
-    { key: 'link', label: 'Links' }
+    { key: 'text', label: 'Main text', hint: 'Messages, names, titles and everything you read most.' },
+    { key: 'text-dim', label: 'Softer text', hint: 'Less important text: channel names you are not in, descriptions, and the small print under settings.' },
+    { key: 'text-faint', label: 'Faintest text', hint: 'Times next to messages, hints inside empty text boxes, and small arrows and icons that stay in the background.' },
+    { key: 'link', label: 'Links', hint: 'Web addresses and other clickable links in messages and dialogs.' }
   ] },
-  { title: 'Accent', items: [
-    { key: 'accent', label: 'Accent' },
-    { key: 'accent-hover', label: 'Accent, hovered' },
-    { key: 'accent-text', label: 'Text on accent' }
+  { title: 'Highlight color', items: [
+    { key: 'accent', label: 'Highlight', hint: 'The main color of the app: the server you are on, the main buttons (like Send or Connect), selected options, and your own message marks.' },
+    { key: 'accent-hover', label: 'Highlight, mouse over', hint: 'What the highlight color turns into while the mouse is over a main button.' },
+    { key: 'accent-text', label: 'Text on highlight', hint: 'The text or icon drawn on top of the highlight color, for example the letters on a main button. It must be easy to read on the highlight.' }
   ] },
-  { title: 'Status', items: [
-    { key: 'speaking', label: 'Speaking' },
-    { key: 'danger', label: 'Danger and muted' },
-    { key: 'warn', label: 'Warnings' }
+  { title: 'Status colors', items: [
+    { key: 'speaking', label: 'Speaking / online', hint: 'The ring around someone who is talking, the dot beside people in a voice channel, and sharing or watching indicators.' },
+    { key: 'danger', label: 'Muted, errors, delete', hint: 'Muted or deafened icons, unread-count badges, error messages and Delete or Leave buttons.' },
+    { key: 'warn', label: 'Warnings', hint: 'Notices that need attention, such as a channel with a description to read or a setting that may cause problems.' }
   ] }
 ];
 

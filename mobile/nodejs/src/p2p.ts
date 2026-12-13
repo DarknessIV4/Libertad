@@ -10,6 +10,7 @@ import { emptyP2pState, parseFriendCode, type P2pState, type FriendProfileData }
 import { parseBootstrap } from '../../../src/core/bootstrap.ts';
 import { dhtOptions, setNamedBootstrap, warmUp } from '../../../src/core/dht-net.ts';
 import { createPairing, importBundleText, exportBundleText } from '../../../electron/pair-core.ts';
+import { exportGroupsText, importGroupsText } from '../../../electron/group-sync.ts';
 import { toB64, fromB64 } from './connections.ts';
 import { GroupStore, setGroupHistory, setGroupShare } from '../../../electron/group-store.ts';
 import { idleGroups, idleMessages, idleDelete, idleClear } from '../../../electron/group-hub.ts';
@@ -191,7 +192,18 @@ export function createMobileP2p(opts: MobileP2pOptions) {
     try { opts.onCallChange?.(on); } catch { /* not ready */ }
   }
 
-  async function shutdown(): Promise<void> {
+  // Starting, stopping and switching identity change the one node everything hangs on, and each takes many awaits (loading hyperdht,
+  // the friend book, the groups, stopping the old node). The page asks for a start from several places at launch (going online, a
+  // linked device that sent friends, the background service), and two of them overlapping each made a node: the second tore the first
+  // one's DHT down underneath it, and the first kept going on a dead socket. One at a time, so a second start finds the first's node.
+  let gate: Promise<unknown> = Promise.resolve();
+  const exclusive = <T>(run: () => Promise<T>): Promise<T> => {
+    const next = gate.then(run, run);
+    gate = next.catch(() => {});
+    return next;
+  };
+
+  async function shutdownNow(): Promise<void> {
     const n = node, d = dht;
     node = null; dht = null; identityId = '';
     setCall(false);
@@ -200,11 +212,14 @@ export function createMobileP2p(opts: MobileP2pOptions) {
     await d?.destroy().catch(() => {});
   }
 
+  const shutdown = (): Promise<void> => exclusive(shutdownNow);
+
   // The node for the identity that is the default now; a different default replaces it
-  async function ensure(): Promise<P2p> {
+  const ensure = (): Promise<P2p> => exclusive(ensureNow);
+  async function ensureNow(): Promise<P2p> {
     const id = await (await opts.identities()).get();
     if (node && identityId === id.id) return node;
-    await shutdown();
+    await shutdownNow();
     const DHT = await load();
     const keyPair = DHT.keyPair(keySeed(id.keyPem));
     const store = await book(id.id);
@@ -215,9 +230,9 @@ export function createMobileP2p(opts: MobileP2pOptions) {
     // What the phone's network allows, once joining has been tried: no bootstrap here means DNS or UDP does not work inside
     // the backend (nothing can be found); bootstrapped but firewalled/randomized means the routers will not let a friend in
     const started = Date.now(), joined = dht;
-    const report = (when: string) => console.log(`[p2p] DHT ${when} (${Math.round((Date.now() - started) / 1000)}s): bootstrapped ${joined.bootstrapped} | firewalled ${joined.firewalled} | randomized ${joined.randomized} | public ${joined.host ?? '-'}:${joined.port ?? '-'}`);
+    const report = (when: string) => console.log(`[p2p] DHT ${when} (${Math.round((Date.now() - started) / 1000)}s): bootstrapped ${joined.bootstrapped} | firewalled ${joined.firewalled} | randomized ${joined.randomized} | nodes ${joined.nodes?.length ?? '-'} | public ${joined.host ?? '-'}:${joined.port ?? '-'}`);
     void (joined as unknown as { ready?: () => Promise<void> }).ready?.().then(() => report('ready'), e => console.log('[p2p] DHT could not start:', (e as Error)?.message));
-    setTimeout(() => { if (dht === joined) report('status'); }, 30_000).unref?.();
+    for (const t of [30_000, 120_000]) setTimeout(() => { if (dht === joined) report('status'); }, t).unref?.();
     identityId = id.id;
     node = new P2p({
       dht, keyPair, store, name: id.name, hash: id.fingerprint,
@@ -229,6 +244,7 @@ export function createMobileP2p(opts: MobileP2pOptions) {
       groupStore: await groupsOf(id.id),
       onGroupChat: (gid, m) => emit('sgChat', gid, m),
       onGroupTyping: (gid, keys) => emit('sgTyping', gid, keys),
+      onGroupFile: e => emit('sgFile', e),
       retryMs: opts.retryMs,
       ringMs: opts.ringMs,
       groupGraceMs: opts.groupGraceMs,
@@ -265,7 +281,15 @@ export function createMobileP2p(opts: MobileP2pOptions) {
     // Saved groups know me by my call key (see group-hub.ts), not my friend key
     const groupKey = Buffer.from(DHT.keyPair(callKeySeed(id.keyPem)).publicKey).toString('hex');
     const d = (await book(id.id)).data;
-    return { ...emptyP2pState(), self: { key, name: id.name }, friendHashes: friendHashes(d), sentHashes: sentHashes(d), sentCallKeys: sentCallKeys(d), groups: idleGroups(await groupsOf(id.id), groupKey) };
+    // The saved friends are listed too (nobody online): their names, pictures and cards are kept here, and a saved group knows which of its members are friends
+    const owners = new Map(d.friends.flatMap(f => (f.callKey ? [[f.callKey, f.key] as const] : [])));
+    const named = (k: string) => d.friends.find(f => f.key === k)?.name || `${k.slice(0, 8)}…`;
+    return {
+      ...emptyP2pState(), self: { key, name: id.name },
+      friends: d.friends.map(f => ({ key: f.key, name: f.name, status: f.status, online: false, ...(f.hash && { hash: f.hash }) })),
+      friendHashes: friendHashes(d), sentHashes: sentHashes(d), sentCallKeys: sentCallKeys(d),
+      groups: idleGroups(await groupsOf(id.id), groupKey, k => owners.get(k), named, d.friends)
+    };
   }
 
   // A friend request, or the answer to one, that came through a Mumble server. It only changes the saved list: the network
@@ -313,6 +337,24 @@ export function createMobileP2p(opts: MobileP2pOptions) {
       const piece = out!.slice(at, at + len);
       if (at + len >= size) out = null;
       return { size, piece };
+    },
+    // The saved groups for another of the person's devices: small (no messages), so one call each way
+    'identities.groupsOut': async (id: unknown, withRemoved?: unknown) => {
+      const store = await opts.identities();
+      if (!(await store.list()).identities.some(i => i.id === id)) throw new Error('Identity not found.');
+      const i = await store.get(String(id));
+      return exportGroupsText(await groupsOf(i.id), !!withRemoved);
+    },
+    'identities.groupsIn': async (id: unknown, text: unknown) => {
+      const store = await opts.identities();
+      if (!(await store.list()).identities.some(i => i.id === id)) throw new Error('Identity not found.');
+      const i = await store.get(String(id));
+      const groups = await groupsOf(i.id);
+      const live = node && identityId === i.id ? node : null;
+      const r = await importGroupsText(groups, String(text ?? ''), live ? gid => live.forgetSavedGroup(gid) : undefined);
+      if (live) await live.adoptSavedGroups();
+      else emit('state', await idle());
+      return { added: r.added, removed: r.removed };
     },
     'identities.importBundle': async (id: unknown) => {
       const text = bundle.join('');
@@ -363,6 +405,10 @@ export function createMobileP2p(opts: MobileP2pOptions) {
       if (uploads.size > 8) uploads.delete(uploads.keys().next().value!);
     },
     'p2p.setProfile': (input: unknown) => { ownProfile = decodeProfile(input); node?.setProfile(ownProfile); },
+    'p2p.setProfileText': (text: unknown) => {
+      ownProfile = { ...((ownProfile as object | null) ?? { slots: {} }), text: typeof text === 'string' ? text : '' };
+      node?.setProfileText(text);
+    },
     // A friend's profile as kept on this phone (nothing needs the network for this). Pictures are named by their size; the page reads
     // them with p2p.profileBytes.
     'p2p.profile': async (key: unknown): Promise<WireProfile | null> => {
@@ -403,6 +449,13 @@ export function createMobileP2p(opts: MobileP2pOptions) {
     'p2p.sgShare': (on: unknown, messages: unknown, images: unknown) => { setGroupShare(on, messages, images); node?.savedGroupShareChanged(); },
     'p2p.sgSendImage': (id: unknown, b64: unknown, text: unknown, re: unknown) => (typeof b64 === 'string' ? node?.sendSavedGroupImage(id, new Uint8Array(Buffer.from(b64, 'base64')), text, re) : false) ?? false,
     'p2p.sgImage': (id: unknown, h: unknown) => { const b = node?.savedGroupImage(id, h); return b ? Buffer.from(b).toString('base64') : null; },
+    'p2p.sgFileBegin': (id: unknown, name: unknown, size: unknown, mime: unknown) => node?.beginGroupFile(id, name, size, mime) ?? null,
+    'p2p.sgFilePiece': (up: unknown, offset: unknown, b64: unknown) => (typeof b64 === 'string' ? node?.groupFilePiece(up, offset, new Uint8Array(Buffer.from(b64, 'base64'))) : false) ?? false,
+    'p2p.sgFileEnd': (up: unknown, text: unknown, re: unknown) => node?.endGroupFile(up, text, re) ?? false,
+    'p2p.sgFileAbort': (up: unknown) => { node?.abortGroupFile(up); },
+    'p2p.sgFileGet': (id: unknown, h: unknown) => node?.getGroupFile(id, h) ?? false,
+    'p2p.sgFileCancel': (id: unknown, h: unknown) => node?.cancelGroupFile(id, h) ?? false,
+    'p2p.sgFileRead': async (id: unknown, h: unknown, off: unknown, len: unknown) => { const b = await node?.readGroupFile(id, h, off, len); return b ? Buffer.from(b).toString('base64') : null; },
     'p2p.sgForget': async (id: unknown) => {
       if (node) return node.forgetSavedGroup(id);
       if (typeof id !== 'string' || !/^[0-9a-f]{32}$/.test(id)) return false;
@@ -418,6 +471,7 @@ export function createMobileP2p(opts: MobileP2pOptions) {
     // Add friend from a member of a group (their call key): my friend code goes over the group's own link; answers what to tell the person, '' when sent
     'p2p.sgFriendRequest': (id: unknown, callKey: unknown) => node?.requestGroupFriend(id, callKey) ?? 'You are offline. Go online in Friends.',
     // Roles of a group, and commands for a person in its call (electron/group-hub.ts, shared with the desktop app)
+    'p2p.sgChannel': (id: unknown, kind: unknown, ch: unknown) => node?.useGroupChannel(id, kind, ch) ?? false,
     'p2p.sgRoles': (id: unknown, act: unknown) => node?.groupRoles(id, act) ?? 'You are offline. Go online in Friends.',
     'p2p.sgMod': (id: unknown, member: unknown, op: unknown) => node?.groupMod(id, member, op) ?? 'You are offline. Go online in Friends.',
     'p2p.sgSend': (id: unknown, text: unknown, re: unknown) => node?.sendSavedGroup(id, text, re) ?? false,
@@ -485,10 +539,10 @@ export function createMobileP2p(opts: MobileP2pOptions) {
 
   // Settings > Developer: is the DHT up, and can other phones and computers reach this one directly (hole punching)
   const dhtInfo = () => {
-    const d = dht as unknown as { bootstrapped?: boolean; host?: string | null; port?: number; firewalled?: boolean; randomized?: boolean } | null;
+    const d = dht as unknown as { bootstrapped?: boolean; host?: string | null; port?: number; firewalled?: boolean; randomized?: boolean; nodes?: { length: number } } | null;
     if (!d) return { running: false, bootstrapped: false, host: '', port: 0, firewalled: true, randomized: false, online: 0, friends: 0 };
     const s = node?.snapshot();
-    return { running: true, bootstrapped: !!d.bootstrapped, host: d.host ?? '', port: d.port ?? 0, firewalled: d.firewalled !== false, randomized: !!d.randomized,
+    return { running: true, bootstrapped: !!d.bootstrapped, host: d.host ?? '', port: d.port ?? 0, firewalled: d.firewalled !== false, randomized: !!d.randomized, nodes: d.nodes?.length,
       online: s?.friends.filter(f => f.online).length ?? 0, friends: s?.friends.length ?? 0 };
   };
 

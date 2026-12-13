@@ -27,6 +27,7 @@
   import WatchPlayer from './WatchPlayer.svelte';
   import StreamVolume from './StreamVolume.svelte';
   import StreamHud from './StreamHud.svelte';
+  import StunNote from './StunNote.svelte';
   import { watchFileStream } from '../core/watch-stream.ts';
   import { watchFileStreamState } from '../lib/watch-file-stream.svelte.ts';
   import type { ViewerCap } from '../lib/stream-quality.ts';
@@ -430,7 +431,16 @@ const self = $derived(session.self);
 
   // Sound comes from hidden players, one per stream that has any, so it plays once however
   // many pictures are shown. They all follow the stream volume.
-  const withSound = $derived(watches.filter(w => w.stream?.getAudioTracks().length));
+  // A MediaStream is not reactive. The swarm adds the sound track to the stream when its first sound is decoded, which can be
+  // after the picture made the stream live, so the streams are watched for tracks coming and going.
+  let soundTick = $state(0);
+  $effect(() => {
+    const streams = watches.map(w => w.stream).filter((s): s is MediaStream => !!s);
+    const bump = () => { soundTick++; };
+    for (const s of streams) { s.addEventListener('addtrack', bump); s.addEventListener('removetrack', bump); }
+    return () => { for (const s of streams) { s.removeEventListener('addtrack', bump); s.removeEventListener('removetrack', bump); } };
+  });
+  const withSound = $derived((void soundTick, watches.filter(w => w.stream?.getAudioTracks().length)));
   const hasSound = (id: number) => withSound.some(w => w.session === id);
   function loud(node: HTMLMediaElement) {
     $effect(() => {
@@ -1014,9 +1024,9 @@ const self = $derived(session.self);
           <!-- Large, your own camera is shown as the others see it; only the small tile is a mirror -->
           <video bind:this={videos[id]} use:media={streamOf(id)} autoplay playsinline muted ondblclick={() => { if (!menuJustClosed()) fullscreen(id); }}></video>
           {#if !isMine && w && w.state !== 'live'}
-            <p class="pending" class:bad={w.state === 'failed'}>{w.state === 'failed'
+            <p class="pending" class:bad={w.state === 'failed'}><span>{w.state === 'failed'
               ? 'Could not connect to the stream. Across the internet both of you need a STUN server; networks that block direct connections need a relay. Both are in Settings, Voice.'
-              : 'Connecting to the stream...'}</p>
+              : 'Connecting to the stream...'}<StunNote session={w.session} /></span></p>
           {/if}
           {#if statsFor === id}<ShareStats own={isMine} session={id} from={group?.session ?? null} onclose={() => (statsFor = null)} />{/if}
         {/if}
@@ -1180,7 +1190,7 @@ const self = $derived(session.self);
         {@render tiles()}
       {/if}
       {#if watches.some(w => w.state === 'failed')}
-        <p class="failed">Could not connect to the stream. Across the internet both of you need a STUN server, chosen in Settings, Voice (the person sharing has to restart the stream afterwards).</p>
+        <p class="failed">Could not connect to the stream. Across the internet both of you need a STUN server, chosen in Settings, Voice (the person sharing has to restart the stream afterwards).{#each watches.filter(x => x.state === 'failed') as x (x.session)}<StunNote session={x.session} />{/each}</p>
       {/if}
     {/if}
   </section>

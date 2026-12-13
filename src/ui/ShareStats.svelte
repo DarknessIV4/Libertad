@@ -90,12 +90,13 @@
   async function read() {
     const reports = await share.reports(own, watched ?? undefined);
     const raws = share.rawRows(own, watched ?? undefined);
-    blocks = reports.map(r => {
+    const extra = raws.filter(x => x.rows.length && !reports.some(r => r.viewer === x.viewer));
+    blocks = [...reports.map(r => {
       const user = r.viewer != null ? session.user(r.viewer) : undefined;
       // The picture of a raw stream is not in the connection's video statistics
       const picture = raws.find(x => x.viewer === r.viewer)?.rows ?? [];
       return { title: r.viewer == null ? '' : `To ${user ? store.displayName(user) : `#${r.viewer}`}`, rows: [...picture, ...describe(r.report, String(r.viewer))] };
-    });
+    }), ...extra.map((x, i) => ({ title: own ? (i ? `Swarm ${i + 1}` : 'Shared between viewers (swarm)') : (i ? `Swarm ${i + 1}` : 'Swarm'), rows: x.rows }))];
   }
   read();
   const timer = setInterval(read, 1000);

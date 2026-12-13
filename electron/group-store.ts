@@ -1,6 +1,6 @@
 // What is kept of the saved groups of one identity: for each group its name, its secret, the people who hold it, and when its messages were last
 // read; and its messages, one file per group. Without a folder everything stays in memory (tests). See "Saved groups" in src/core/group-wire.ts.
-import { promises as fs, mkdirSync, writeFileSync, renameSync, rmSync, readFileSync, existsSync, readdirSync } from 'node:fs';
+import { promises as fs, mkdirSync, writeFileSync, renameSync, rmSync, readFileSync, existsSync, readdirSync, statSync } from 'node:fs';
 import path from 'node:path';
 import { createHash, createHmac, randomBytes } from 'node:crypto';
 import { parseEntry, MAX_ROLE_ENTRIES, type RoleEntry } from '../src/core/group-roles.ts';
@@ -75,7 +75,7 @@ export interface GroupRecord {
   owner?: string;
 }
 
-const clean = (v: unknown): GroupRecord | null => {
+export const cleanGroupRecord = (v: unknown): GroupRecord | null => {
   const o = v as Record<string, unknown> | null;
   const secret = cleanGroupSecret(o?.secret), id = cleanGroupId(o?.id), name = cleanGroupName(o?.name);
   if (!o || !secret || !id || !name || groupIdOf(unhex(secret)) !== id) return null;
@@ -93,6 +93,7 @@ export const groupHistory = { keep: true, limit: MAX_GROUP_KEPT };
 // (a message deleted here while offline, which nobody was told) stays on this device only.
 interface Dead { at: number; author: string; sig: string }
 const MAX_DEAD = 5000;
+const MAX_GONE = 500;
 const stores = new Set<GroupStore>();
 const capOf = (): number => groupHistory.keep ? (groupHistory.limit > 0 ? groupHistory.limit : Infinity) : MAX_GROUP_KEPT;
 export const flushGroupStores = (): void => { for (const s of stores) s.flushSync(); };
@@ -113,10 +114,14 @@ export function setGroupShare(on: unknown, messages: unknown, images: unknown): 
   groupShare.images = images !== false;
 }
 // Whether a message may be compared, sent and taken as history now: a picture message by the pictures switch, any other by the messages switch
-export const sharesMsg = (m: { img?: unknown }): boolean => groupShare.on && (m.img ? groupShare.images : groupShare.messages);
+// Pictures and files are what the "images" setting is about
+export const sharesMsg = (m: { img?: unknown; file?: unknown }): boolean => groupShare.on && (m.img || m.file ? groupShare.images : groupShare.messages);
 
 export class GroupStore {
   groups = new Map<string, GroupRecord>();
+  // Groups that were left or forgotten here, and when: a sync between the person's own devices passes the removal on, and does not bring back a
+  // group that was removed later than it was joined (the newest MAX_GONE are kept)
+  gone = new Map<string, number>();
   private msgs = new Map<string, GroupMsg[]>();
   // Deletion tags by group, by message id
   private dead = new Map<string, Map<string, Dead>>();
@@ -143,8 +148,15 @@ export class GroupStore {
     if (!this.dir) return;
     try {
       const list = JSON.parse(await fs.readFile(path.join(this.dir, 'groups.json'), 'utf8')) as unknown;
-      for (const v of Array.isArray(list) ? list : []) { const g = clean(v); if (g) this.groups.set(g.id, g); }
+      for (const v of Array.isArray(list) ? list : []) { const g = cleanGroupRecord(v); if (g) this.groups.set(g.id, g); }
     } catch (e) { if ((e as NodeJS.ErrnoException).code !== 'ENOENT') console.error('[groups] could not read groups.json:', (e as Error).message); }
+    try {
+      const list = JSON.parse(await fs.readFile(path.join(this.dir, 'groups-gone.json'), 'utf8')) as unknown;
+      for (const e of Array.isArray(list) ? list : []) {
+        const id = cleanGroupId((e as { id?: unknown })?.id), at = Number((e as { at?: unknown })?.at);
+        if (id && at > 0 && !this.groups.has(id)) this.gone.set(id, Math.floor(at));
+      }
+    } catch { /* none yet */ }
     for (const id of this.groups.keys()) {
       try {
         const list = JSON.parse(await fs.readFile(path.join(this.dir, `${id}.json`), 'utf8')) as unknown[];
@@ -226,6 +238,7 @@ export class GroupStore {
     // A message older than all that are kept is not kept (it would be cut at once): say so
     if (!kept.includes(m)) return false;
     this.pruneImgs(id);
+    this.pruneFiles(id);
     this.saveMsgs(id);
     return true;
   }
@@ -237,7 +250,7 @@ export class GroupStore {
     const i = list ? list.findIndex(x => x.id === m.id) : -1;
     if (!list || i < 0 || this.isDead(id, m.id, m.author)) return false;
     const held = list[i];
-    if (!m.edited || m.edited <= (held.edited ?? 0) || held.author !== m.author || held.at !== m.at || held.img?.h !== m.img?.h || held.re !== m.re) return false;
+    if (!m.edited || m.edited <= (held.edited ?? 0) || held.author !== m.author || held.at !== m.at || held.img?.h !== m.img?.h || held.file?.h !== m.file?.h || held.re !== m.re || held.ch !== m.ch) return false;
     list[i] = m;
     this.saveMsgs(id);
     return true;
@@ -262,6 +275,7 @@ export class GroupStore {
     const n = list.length;
     this.msgs.set(id, []);
     this.pruneImgs(id);
+    this.pruneFiles(id);
     this.saveMsgs(id);
     this.saveDead(id);
     return n;
@@ -283,7 +297,7 @@ export class GroupStore {
     // Over the limit of tags: the oldest are let go (a map keeps the order they were added in)
     for (const k of tags.keys()) { if (tags.size <= MAX_DEAD) break; tags.delete(k); }
     this.dead.set(id, tags);
-    if (held) { this.pruneImgs(id); this.saveMsgs(id); }
+    if (held) { this.pruneImgs(id); this.pruneFiles(id); this.saveMsgs(id); }
     this.saveDead(id);
     return true;
   }
@@ -314,6 +328,41 @@ export class GroupStore {
       renameSync(tmp, path.join(dir, h));
     } catch (e) { console.error('[groups] could not save a picture:', (e as Error).message); }
   }
+  // ─── Files of any kind ──────────────────────────────────────────────────────
+  // They stay on disk, one file per hash in <group>.files (not in memory: they can be big), and only while the group has a folder to keep them in.
+  // A file that is coming is <hash>.part until it is whole and checked. One being handed over by the page is up-<id>.tmp until it is complete.
+  private filesDir(id: string): string | null { return this.dir ? path.join(this.dir, `${id}.files`) : null; }
+  filePath(id: string, h: string): string | null { const d = this.filesDir(id); return d && cleanImgHash(h) ? path.join(d, h) : null; }
+  hasFile(id: string, h: string): boolean { const p = this.filePath(id, h); return !!p && existsSync(p); }
+  partPath(id: string, h: string): string | null { const p = this.filePath(id, h); return p ? `${p}.part` : null; }
+  partSize(id: string, h: string): number { const p = this.partPath(id, h); try { return p ? statSync(p).size : 0; } catch { return 0; } }
+  uploadPath(id: string, up: string): string | null { const d = this.filesDir(id); return d && /^[0-9a-f]{16}$/.test(up) ? path.join(d, `up-${up}.tmp`) : null; }
+  ensureFilesDir(id: string): string | null {
+    const d = this.filesDir(id);
+    if (!d) return null;
+    try { mkdirSync(d, { recursive: true, mode: 0o700 }); return d; } catch { return null; }
+  }
+  // The message that carries this file, if one is held
+  fileOwner(id: string, h: string): GroupMsg | undefined { return this.messages(id).find(m => m.file?.h === h); }
+  // A file that is whole and checked takes its place (the hash is its name)
+  finishFile(id: string, from: string, h: string): boolean {
+    const to = this.filePath(id, h);
+    if (!to) return false;
+    try { renameSync(from, to); return true; } catch { return false; }
+  }
+  // Files of messages that are no longer kept go with them (and parts and unfinished uploads of what is not wanted any more)
+  private pruneFiles(id: string): void {
+    const d = this.filesDir(id);
+    if (!d) return;
+    const used = new Set(this.messages(id).flatMap(m => (m.file ? [m.file.h] : [])));
+    try {
+      for (const f of readdirSync(d)) {
+        const h = cleanImgHash(f.replace(/\.part$/, ''));
+        if (h && !used.has(h)) rmSync(path.join(d, f), { force: true });
+      }
+    } catch { /* none */ }
+  }
+
   // Pictures of messages that are no longer kept go with them
   private pruneImgs(id: string): void {
     const held = this.imgs.get(id);
@@ -325,7 +374,24 @@ export class GroupStore {
     }
   }
 
-  put(g: GroupRecord): void { this.groups.set(g.id, g); void this.save(); }
+  // A group that is put (made, joined, or brought by a sync) is no longer a removed one
+  put(g: GroupRecord): void {
+    this.groups.set(g.id, g);
+    if (this.gone.delete(g.id)) void this.saveGone();
+    void this.save();
+  }
+  private saveGone(): Promise<void> {
+    const newest = [...this.gone.entries()].sort((a, b) => b[1] - a[1]).slice(0, MAX_GONE);
+    this.gone = new Map(newest);
+    return this.write('groups-gone.json', JSON.stringify(newest.map(([id, at]) => ({ id, at }))));
+  }
+  // Remembers that the group was removed at that time (a removal that came from another device keeps the time it was made there)
+  // exact: the time replaces the one kept (a removal that was just made here is given the time it was made there); otherwise the later one stays
+  markGone(id: string, at = Date.now(), exact = false): Promise<void> {
+    if (this.groups.has(id) || !(at > 0)) return Promise.resolve();
+    this.gone.set(id, exact ? Math.floor(at) : Math.max(this.gone.get(id) ?? 0, Math.floor(at)));
+    return this.saveGone();
+  }
   mergePeople(g: GroupRecord, other: GroupPeople): boolean {
     const merged = mergePeople(g.people, other);
     if (JSON.stringify(merged) === JSON.stringify(g.people)) return false;
@@ -334,17 +400,19 @@ export class GroupStore {
     return true;
   }
 
-  async remove(id: string): Promise<void> {
-    this.groups.delete(id);
+  async remove(id: string, at = Date.now()): Promise<void> {
+    const had = this.groups.delete(id);
     this.msgs.delete(id);
     this.dead.delete(id);
     this.imgs.delete(id);
     clearTimeout(this.timers.get(id)); this.timers.delete(id);
+    if (had) { this.gone.set(id, Math.floor(at)); await this.saveGone(); }
     await this.save();
     if (this.dir) {
       await fs.rm(path.join(this.dir, `${id}.json`), { force: true }).catch(() => {});
       await fs.rm(path.join(this.dir, `${id}.dead.json`), { force: true }).catch(() => {});
       await fs.rm(path.join(this.dir, `${id}.img`), { recursive: true, force: true }).catch(() => {});
+      await fs.rm(path.join(this.dir, `${id}.files`), { recursive: true, force: true }).catch(() => {});
     }
   }
 }

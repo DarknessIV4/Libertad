@@ -6,7 +6,7 @@ import type { FoundTorrent, TitleResult } from '../core/search.ts';
 import type { YoutubeResult } from '../core/youtube-search.ts';
 import type { EmbeddedBatch, EmbeddedTrack } from '../core/mkv.ts';
 import type { Cue, SubtitleOption } from '../core/subtitles.ts';
-import type { P2pState, FriendProfileData, BundleResult, P2pGroupMessage } from '../core/p2p-wire.ts';
+import type { P2pState, FriendProfileData, BundleResult, GroupsResult, P2pGroupMessage, P2pGroupFileEvent } from '../core/p2p-wire.ts';
 import type { DevicesState, DeviceView, DeviceInfo } from '../core/devices-wire.ts';
 import { androidPlatform, androidTorrent, androidTransport, androidP2p, androidDeveloper } from './native-android.ts';
 
@@ -72,6 +72,10 @@ export interface PlatformApi {
     // withRemoved: also say which friends were removed (a sync between the person's own devices passes removals on)
     exportBundle(id: string, withCards: boolean, withRemoved?: boolean): Promise<string>;
     importBundle(id: string, bundle: string): Promise<BundleResult>;
+    // The saved groups of the identity (name, secret, people, roles; no messages) for another of the person's devices, and what came from one.
+    // withRemoved: also say which groups were removed (a sync passes removals on)
+    exportGroups(id: string, withRemoved?: boolean): Promise<string>;
+    importGroups(id: string, text: string): Promise<GroupsResult>;
   };
 }
 
@@ -132,6 +136,20 @@ export interface P2pApi {
   // A picture with a few words (a message of its own); and the bytes of a picture of a message, null when they are not here yet
   sgSendImage(id: string, bytes: Uint8Array, text: string, re?: string): Promise<boolean>;
   sgImage(id: string, h: string): Promise<Uint8Array | null>;
+  // Files of any kind in a group (electron/group-hub.ts). A file is handed over in pieces: sgFileBegin, sgFilePiece (in order), sgFileEnd sends it as a
+  // message (with a few words and a reply, as a picture is). sgFileGet asks the others for a file a message names (it goes on from what is here);
+  // onSgFile tells how it is coming. sgFileSave asks where to put it and copies it there (desktop; null when not saved), sgFileRead gives a piece
+  // of it (what the phone saves from, and what a small picture is shown from).
+  sgFileBegin(id: string, name: string, size: number, mime: string): Promise<string | null>;
+  sgFilePiece(up: string, offset: number, bytes: Uint8Array): Promise<boolean>;
+  sgFileEnd(up: string, text: string, re?: string): Promise<boolean>;
+  sgFileAbort(up: string): Promise<void>;
+  sgFileGet(id: string, h: string): Promise<boolean>;
+  sgFileCancel(id: string, h: string): Promise<boolean>;
+  sgFileRead(id: string, h: string, off: number, len: number): Promise<Uint8Array | null>;
+  sgFileSave(id: string, h: string): Promise<string | null>;
+  sgFileReveal(id: string, h: string): Promise<boolean>;
+  onSgFile(fn: (e: P2pGroupFileEvent) => void): () => void;
   sgRename(id: string, name: string): Promise<void>;
   // ring: false starts the call with only me in it and rings nobody (default true)
   sgCall(id: string, ring?: boolean): Promise<boolean>;
@@ -142,6 +160,8 @@ export interface P2pApi {
   sgFriendRequest(id: string, callKey: string): Promise<string>;
   // Roles of a group (src/core/group-roles.ts): sgRoles makes a change to them ({ t: 'owner' | 'role' | 'delRole' | 'assign' | 'kick' | 'ban' | 'unban', ... }, see
   // GroupHub.rolesAct); sgMod sends a command to a person in the call ('mute' | 'unmute' | 'deafen' | 'undeafen' | 'kickCall'). Both answer what to tell the person, '' when done.
+  // The channel the page is in: a chat channel ('text': where my messages go) or a voice channel ('voice': where the call I start or join is); '' is the group's own Chat or Call
+  sgChannel(id: string, kind: 'text' | 'voice', ch: string): Promise<boolean>;
   sgRoles(id: string, act: Record<string, unknown>): Promise<string>;
   sgMod(id: string, member: string, op: string): Promise<string>;
   // re: the id of the message this one answers (a reply)
@@ -170,6 +190,8 @@ export interface P2pApi {
   // My profile for friends (text, colors, and pictures as bytes with their type); a friend's profile as kept here;
   // and a ping that one of them changed (the key of the friend)
   setProfile(profile: { text: string; slots: Record<string, unknown> }): Promise<void>;
+  // Only my description, sent to friends at once even during a call
+  setProfileText(text: string): Promise<void>;
   // The largest picture of a friend that is fetched and shown, in bytes (the limit in Settings); 0: none
   setPictureLimit(bytes: number): Promise<void>;
   profile(key: string): Promise<FriendProfileData | null>;
@@ -329,17 +351,19 @@ interface NativeApi extends PlatformApi {
     setVerbose(on: boolean): Promise<boolean>;
     saveText(name: string, text: string): Promise<string | null>;
     test(kind: 'notification' | 'errorDialog' | 'gpuFailure' | 'gc'): Promise<string>;
-    dhtInfo(): Promise<{ running: boolean; bootstrapped: boolean; host: string; port: number; firewalled: boolean; randomized: boolean; online: number; friends: number }>;
+    dhtInfo(): Promise<{ running: boolean; bootstrapped: boolean; host: string; port: number; firewalled: boolean; randomized: boolean; online: number; friends: number; nodes?: number }>;
   };
   // Updates from the latest release of the updates provider (Settings > Add-Ons; GitHub by default): AppImage replaces itself, the Windows installer is opened
   update: {
     // The updates provider link; the main process keeps it for the check at start-up, which runs before the page is there
     setSource(link: string): Promise<void>;
-    check(): Promise<{ available: boolean; current: string; latest: string; kind: 'appimage' | 'windows' | 'manual'; page: string; size: number }>;
+    check(): Promise<{ available: boolean; current: string; latest: string; kind: 'appimage' | 'windows' | 'manual'; page: string; size: number; name?: string; body?: string }>;
+    // The title and description of the release of the version in use (null: not found or not reachable)
+    notes(): Promise<{ version: string; name: string; body: string; page: string } | null>;
     install(): Promise<void>;
     onProgress(fn: (done: number, total: number) => void): () => void;
     // The start-up check found an update (the same info as check)
-    onAvailable(fn: (info: { available: boolean; current: string; latest: string; kind: 'appimage' | 'windows' | 'manual'; page: string; size: number }) => void): () => void;
+    onAvailable(fn: (info: { available: boolean; current: string; latest: string; kind: 'appimage' | 'windows' | 'manual'; page: string; size: number; name?: string; body?: string }) => void): () => void;
   };
   // The title bar the page draws itself where `custom` is true (Linux and Windows); the buttons act on the window
   titleBar: {

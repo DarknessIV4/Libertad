@@ -2,9 +2,10 @@
   import Icon from './Icon.svelte';
   import GroupStage from './GroupStage.svelte';
   import GroupLog from './GroupLog.svelte';
+  import { dropFiles } from '../lib/drop-files.ts';
   import GroupComposer from './GroupComposer.svelte';
   import { groups } from '../lib/groups.svelte.ts';
-  import { groupLine } from '../lib/group-helpers.ts';
+  import { groupLine, chatTitle } from '../lib/group-helpers.ts';
   import { chatDock, isChatEmpty } from '../lib/chat-dock.svelte.ts';
   import { menu } from '../lib/menu.svelte.ts';
   import { customBackgroundItems } from '../lib/custom-bg-menu.ts';
@@ -21,17 +22,20 @@
     document.addEventListener('visibilitychange', on);
     return () => { document.removeEventListener('visibilitychange', on); groups.setVisible(false); };
   });
+  let composer = $state<ReturnType<typeof GroupComposer>>();
+  // The chat channel on screen ('' : the group's own Chat)
+  const chName = $derived(chatTitle(group, groups.textChannel(group.id)));
 </script>
 
 <!-- Right-click on the empty places of the chat (not on a message, a button or the message box): the custom background, for this computer -->
-<section class="chat" aria-label="Group chat" onpointerdown={e => { if (!docked) chatDock.pointerDown(e); }}
+<section class="chat" aria-label="Group chat" use:dropFiles={(f: File[]) => { if (!docked) composer?.dropped(f); }} onpointerdown={e => { if (!docked) chatDock.pointerDown(e); }}
   oncontextmenu={e => { if (!e.defaultPrevented && (isChatEmpty(e.target) || (e.target instanceof Element && e.target.matches('.stage, .stage > header, .stage .liner, .stage .tiles, .stage .row, .stage .keys, .composer')))) menu.show(e, customBackgroundItems('middle')); }}>
   {#if !docked}
   <header class="cheader">
     {#if showMenu}<button class="icon-btn" onclick={onmenu} aria-label="Open group"><Icon name="menu" /></button>{/if}
     <Icon name="hash" size={20} />
-    <h1>{group.name}</h1>
-    <span class="topic">{groupLine(group)}</span>
+    <h1>{chName || group.name}</h1>
+    <span class="topic">{chName ? group.name : groupLine(group)}</span>
     <span class="grow"></span>
     <button class="icon-btn" onclick={onpanel} title="Members" aria-label="Members"><Icon name="users" /></button>
   </header>
@@ -50,7 +54,7 @@
       {/snippet}
     </GroupLog>
   </div>
-  <GroupComposer id={group.id} placeholder={`Message ${group.name}`} />
+  <GroupComposer bind:this={composer} id={group.id} placeholder={chName ? `Message #${chName}` : `Message ${group.name}`} />
   {/if}
 </section>
 

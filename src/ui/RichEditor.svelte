@@ -8,8 +8,8 @@
   // Rich text in the subset Mumble clients render (Qt rich text): bold, italic, underline,
   // strikethrough, colors, lists, links and inline data: images. `limit` is the server's
   // size limit for the whole HTML, pictures included.
-  let { value = '', limit, placeholder = '', onchange }:
-    { value?: string; limit: number; placeholder?: string; onchange: (html: string) => void } = $props();
+  let { value = '', limit, placeholder = '', onchange, align = false }:
+    { value?: string; limit: number; placeholder?: string; onchange: (html: string) => void; align?: boolean } = $props();
 
   let editor: HTMLDivElement;
   let picker: HTMLInputElement;
@@ -98,7 +98,7 @@
 </script>
 
 <div class="rich" class:over>
-  <FormatToolbar {exec} onlink={link} onimage={() => picker.click()} {source} ontogglesource={toggleSource} />
+  <FormatToolbar {align} {exec} onlink={link} onimage={() => picker.click()} {source} ontogglesource={toggleSource} />
   <input bind:this={picker} type="file" accept="image/*" hidden onchange={() => { const f = picker.files?.[0]; picker.value = ''; if (f) insertImage(f); }} />
 
   <div class="area" class:hidden={source} class:blank={!html} bind:this={editor} contenteditable="true" role="textbox" aria-multiline="true"

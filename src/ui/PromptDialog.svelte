@@ -37,7 +37,7 @@
 </Modal>
 
 <style>
-  p { color: var(--text-dim); }
+  p { color: var(--text-dim); white-space: pre-line; overflow-wrap: anywhere; }
   textarea { width: 100%; resize: vertical; min-height: 80px; max-height: 40vh; line-height: 1.4; font: inherit; }
   .opt { display: flex; align-items: center; gap: 8px; text-transform: none; font-weight: 400; letter-spacing: 0; color: var(--text); margin-top: 12px; }
   .note { margin-top: 6px; font-size: 13px; }

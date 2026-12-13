@@ -162,7 +162,7 @@ const errorWords = (code: number, text: string): string =>
 
 // One STUN server asked on its own. In the combined run a server that reports the same public address as another is not shown (the browser lists one
 // candidate for both), and when others stay silent the test ends before it is known whether it answered. On its own it is certain.
-async function askAlone(url: string, ms: number): Promise<{ mapped: string; ms: number } | { code: number; text: string }> {
+export async function askAlone(url: string, ms: number): Promise<{ mapped: string; ms: number } | { code: number; text: string }> {
   const t0 = performance.now();
   const pc = new Native({ iceServers: [{ urls: url }] });
   pc.createDataChannel('x');

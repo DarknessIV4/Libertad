@@ -1,6 +1,8 @@
+import { DEFAULT_MAX_FILE } from '../core/file-size.ts';
 import { load, loadList, save } from './storage.ts';
 import { cleanColors, CUSTOM_DEFAULTS, isHex, type CustomColors } from './theme.ts';
 import { isAndroid } from './platform.ts';
+import { cleanGone, mergeServers, type ServersChange, type ServersWire } from '../core/servers-sync.ts';
 import { cleanProviderList, cleanUpdateUrl, cleanAddonTimes, mergeAddons, DEFAULT_UPDATE_URL, type AddonsState, type AddonsChange } from '../core/addons.ts';
 
 function cleanPanelColors(raw: unknown): Settings['panelColors'] {
@@ -30,6 +32,7 @@ export interface SavedServer {
   password: string;
   identityId?: string; // certificate to connect with; the default identity when unset
   icon?: string;       // custom rail icon, a small square data: image
+  at?: number;         // when it was last saved (Settings > Devices syncs the newest change of each server)
 }
 
 export interface Settings {
@@ -37,6 +40,7 @@ export interface Settings {
   sendThumbnails: boolean; // a preview picture with sent pictures and videos (all that other clients see)
   uploadLimit: number;     // fastest we send files, Mbit/s; 0: unlimited
   autoDownload: number;    // fetch announced files up to this many MB by themselves; 0: never
+  maxFileSize: number;     // the largest file this computer sends, to servers and groups, in bytes (src/core/file-size.ts)
   bannerMaxMbit: number;   // fetch other people's banners shared over WebRTC up to this many Mbit; 0: never
   compact: boolean;
   messageStyle: MessageStyle; // how messages look in the friend-call chat
@@ -140,6 +144,7 @@ const defaults: Settings = {
   sendThumbnails: true,
   uploadLimit: 0,
   autoDownload: 20,
+  maxFileSize: DEFAULT_MAX_FILE,
   bannerMaxMbit: 64,
   compact: false,
   messageStyle: 'bubbles',
@@ -237,6 +242,8 @@ class SettingsStore {
     return { ...s, messageStyle: MESSAGE_STYLES.some(m => m.id === s.messageStyle) ? s.messageStyle : 'bubbles', theme: normalizeTheme(s.theme), customColors: cleanColors(s.customColors), torrentProviders: cleanProviderList(s.torrentProviders), updatesUrl: cleanUpdateUrl(s.updatesUrl) || DEFAULT_UPDATE_URL, addonTimes: { providers: cleanAddonTimes(s.addonTimes?.providers), updatesAt: Math.max(0, Math.floor(Number(s.addonTimes?.updatesAt)) || 0) }, panelColors: cleanPanelColors(s.panelColors), bannerMaxMbit: Math.min(1000, Math.max(0, Number(s.bannerMaxMbit) || 0)), shareMaxViewers: Math.min(256, Math.max(8, Math.round(Number(s.shareMaxViewers)) || 16)), relayMaxUploadKbps: Math.min(1_000_000, Math.max(0, Math.round(Number(s.relayMaxUploadKbps)) || 0)), relaySync: s.relaySync !== false, groupRelayMaxUploadKbps: Math.min(1_000_000, Math.max(0, Math.round(Number(s.groupRelayMaxUploadKbps ?? s.relayMaxUploadKbps)) || 0)), groupHistoryLimit: Math.min(10_000_000, Math.max(0, Math.round(Number(s.groupHistoryLimit)) || 0)), shareSound: typeof s.shareSound === 'string' && (s.shareSound === 'all' || (s.shareSound.startsWith('app:') && s.shareSound.length < 200)) ? s.shareSound : '', groupShowLimit: s.groupShowLimit !== false, groupShowCount: Math.min(10_000, Math.max(1, Math.round(Number(s.groupShowCount)) || 30)), roundness: Math.min(200, Math.max(0, Math.round(Number(s.roundness)) || 0)), ...glassFix(s) };
   }
   servers = $state<SavedServer[]>(loadList('libertad.servers'));
+  // Servers that were removed here, and when: a sync passes the removal on, and does not bring back one that was removed later than it was saved
+  serversGone = $state<Record<string, number>>(cleanGone(load('libertad.serversGone', {})));
   // Pinned sha256 fingerprints of server certificates, keyed by host:port (trust on first use)
   pins = $state<Record<string, string>>(load('libertad.pins', {}));
   // Username to suggest when connecting with an identity, keyed by identity id
@@ -298,9 +305,16 @@ class SettingsStore {
 
   upsertServer(s: SavedServer) {
     const i = this.servers.findIndex(x => x.id === s.id);
-    if (i === -1) this.servers.push(s);
-    else this.servers[i] = s;
+    const saved = { ...s, at: Date.now() };
+    if (i === -1) this.servers.push(saved);
+    else this.servers[i] = saved;
+    this.forgetGone(s.id);
     save('libertad.servers', $state.snapshot(this.servers));
+  }
+  private forgetGone(id: string) {
+    if (!(id in this.serversGone)) return;
+    delete this.serversGone[id];
+    save('libertad.serversGone', $state.snapshot(this.serversGone));
   }
 
   // Reorder the server list (drag and drop in the rail)
@@ -319,12 +333,26 @@ class SettingsStore {
     if (!s) return;
     if (icon) s.icon = icon;
     else delete s.icon;
+    s.at = Date.now();
     save('libertad.servers', $state.snapshot(this.servers));
   }
 
   removeServer(id: string) {
+    if (!this.servers.some(s => s.id === id)) return;
     this.servers = this.servers.filter(s => s.id !== id);
+    this.serversGone[id] = Date.now();
+    save('libertad.serversGone', $state.snapshot(this.serversGone));
     save('libertad.servers', $state.snapshot(this.servers));
+  }
+
+  // What came from a linked device (src/core/servers-sync.ts): the newest change of each server wins. resolve: a fingerprint to the identity here.
+  mergeServers(theirs: ServersWire, resolve: (fingerprint: string) => string | undefined): ServersChange {
+    const r = mergeServers($state.snapshot(this.servers), $state.snapshot(this.serversGone), theirs, resolve);
+    this.servers = r.servers;
+    this.serversGone = r.gone;
+    save('libertad.servers', $state.snapshot(this.servers));
+    save('libertad.serversGone', $state.snapshot(this.serversGone));
+    return r.change;
   }
 
   setNickname(key: string, nick: string) {

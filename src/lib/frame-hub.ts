@@ -40,19 +40,73 @@ export function hubConfig(enc: Encoding, s: HubShape, layers: boolean): Cfg {
 
 export interface Probe { enc: Encoding; config: Cfg; layers: boolean }
 
+// Why the last probeHub found nothing (shown in the stats overlay, so "direct, VP8" is not a silent answer)
+let probeWhy = '';
+export const probeReason = (): string => probeWhy;
+
+// Codec strings tried for each encoding, best first. A browser that refuses the first may take the next.
+function codecVariants(enc: Encoding, s: HubShape): string[] {
+  const first = codecString(enc, s);
+  return enc === 'av1' ? [...new Set([first, 'av01.0.08M.08', 'av01.0.05M.08'])] : [...new Set([first, 'avc1.4d0028', 'avc1.42e01f'])];
+}
+
+// isConfigSupported is a promise the browser sometimes keeps and then fails at the first frame (AV1 in software, a graphics
+// card encoder that does not take the size). One real frame is encoded before the codec is chosen. '' = it works.
+function trialEncode(config: Cfg): Promise<string> {
+  return new Promise(resolve => {
+    let done = false;
+    let enc: VideoEncoder | null = null;
+    let timer: ReturnType<typeof setTimeout> | null = null;
+    const finish = (why: string) => {
+      if (done) return;
+      done = true;
+      if (timer) clearTimeout(timer);
+      try { if (enc && enc.state !== 'closed') enc.close(); } catch { /* closed */ }
+      resolve(why);
+    };
+    timer = setTimeout(() => finish('the encoder made no picture within 5 s'), 5000);
+    try {
+      enc = new VideoEncoder({ output: () => finish(''), error: e => finish(e.message || 'encoder error') });
+      enc.configure(config);
+      const canvas = new OffscreenCanvas(config.width, config.height);
+      const ctx = canvas.getContext('2d');
+      if (ctx) {
+        const g = ctx.createLinearGradient(0, 0, config.width, config.height);
+        g.addColorStop(0, '#223'); g.addColorStop(1, '#8a6');
+        ctx.fillStyle = g;
+        ctx.fillRect(0, 0, config.width, config.height);
+      }
+      const frame = new VideoFrame(canvas, { timestamp: 0 });
+      try { enc.encode(frame, { keyFrame: true }); } finally { frame.close(); }
+      enc.flush().catch(e => finish((e as Error).message || 'encoder error'));
+    } catch (e) { finish((e as Error).message || 'encoder error'); }
+  });
+}
+
 // The first codec of the list that the encoder supports, with temporal layers when they are supported (otherwise one layer)
 export async function probeHub(order: Encoding[], s: HubShape): Promise<Probe | null> {
-  const g = globalThis as unknown as { VideoEncoder?: typeof VideoEncoder; MediaStreamTrackProcessor?: unknown };
-  if (!g.VideoEncoder || !g.MediaStreamTrackProcessor) return null;
+  const g = globalThis as unknown as { VideoEncoder?: typeof VideoEncoder; MediaStreamTrackProcessor?: unknown; OffscreenCanvas?: unknown };
+  probeWhy = '';
+  if (!g.VideoEncoder) { probeWhy = 'this browser has no WebCodecs video encoder'; return null; }
+  if (!g.MediaStreamTrackProcessor) { probeWhy = 'this browser cannot read frames from the capture (MediaStreamTrackProcessor)'; return null; }
+  const failed: string[] = [];
   for (const enc of order) {
-    for (const layers of [true, false]) {
-      try {
-        const config = hubConfig(enc, s, layers);
-        const r = await VideoEncoder.isConfigSupported(config);
-        if (r.supported) return { enc, config: { ...config, ...(r.config as Cfg) }, layers };
-      } catch { /* not supported */ }
+    for (const codec of codecVariants(enc, s)) {
+      for (const layers of [true, false]) {
+        try {
+          const config = { ...hubConfig(enc, s, layers), codec };
+          const r = await VideoEncoder.isConfigSupported(config);
+          if (!r.supported) continue;
+          const merged = { ...config, ...(r.config as Cfg), codec };
+          const bad = g.OffscreenCanvas ? await trialEncode(merged) : '';
+          if (!bad) return { enc, config: merged, layers };
+          failed.push(`${enc.toUpperCase()} ${codec}: ${bad}`);
+          console.warn(`[share] ${enc} ${codec}${layers ? ' with layers' : ''} is listed as supported but did not encode:`, bad);
+        } catch (e) { failed.push(`${enc.toUpperCase()} ${codec}: ${(e as Error).message}`); }
+      }
     }
   }
+  probeWhy = failed.length ? `no encoder worked (${failed.slice(0, 3).join('; ')})` : `this computer cannot encode ${order.map(e => e.toUpperCase()).join(' or ')} in the browser`;
   return null;
 }
 
@@ -88,8 +142,8 @@ export class FrameHub {
   private bytes = 0;
   private frames = 0;
   rate = { kbit: 0, fps: 0 };
-  // The encoder cannot keep up even at the lowest frame rate: the swarm should end and viewers go to the direct path
-  onOverload: (() => void) | null = null;
+  // The encoder cannot keep up even at the lowest frame rate, or broke: the swarm should end and viewers go to the direct path
+  onOverload: ((why?: string) => void) | null = null;
 
   constructor(probe: Probe, shape: HubShape, track: MediaStreamTrack, onFrame: (f: Frame) => void, keyEveryMs = 4000) {
     this.enc = probe.enc;
@@ -109,7 +163,7 @@ export class FrameHub {
   private open(): void {
     this.encoder = new VideoEncoder({
       output: (chunk, meta) => this.out(chunk, meta),
-      error: () => { if (!this.closed) this.onOverload?.(); }
+      error: e => { if (!this.closed) this.onOverload?.(e?.message || 'the encoder failed'); }
     });
     this.encoder.configure(this.config);
   }
@@ -199,7 +253,7 @@ export class FrameHub {
     this.queueSkips = 0;
     const next = this.steps.sample(q);
     if (next) this.maxFps = next.fps;
-    else if (q > 12) this.onOverload?.();
+    else if (q > 12) this.onOverload?.('the encoder cannot keep up');
   }
 
   stats() { return { codec: this.decoderCodec || this.config.codec, layers: this.layers, ...this.rate, step: this.steps.lastStep }; }

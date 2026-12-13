@@ -10,6 +10,8 @@
   import CertViewer from './ui/CertViewer.svelte';
   import GroupRoles from './ui/GroupRoles.svelte';
   import PromptDialog from './ui/PromptDialog.svelte';
+  import NotificationsDialog from './ui/NotificationsDialog.svelte';
+  import { notifications } from './lib/notifications.svelte.ts';
   import CallChoice from './ui/CallChoice.svelte';
   import UpdateDialog from './ui/UpdateDialog.svelte';
   import RoomPicker from './ui/RoomPicker.svelte';
@@ -65,6 +67,8 @@
   // (not when the page was only woken up after sleeping in the tray: that is not a launch)
   // Linked devices (Settings > Devices) are reached again as soon as the app opens, so Sync is ready when both are on
   onMount(() => { devices.init(); });
+  // After an update: what that version brought goes to the bell's Announcements
+  onMount(() => { void notifications.checkUpdated(); });
   // Android: the background service choices, and the app closing itself while only friend discovery needs to run
   onMount(() => { startAndroidBackground(); });
   onMount(() => { if (store.settings.connectOnStart && location.hash !== '#woke') sessions.restoreLast(); });
@@ -147,6 +151,7 @@
     set('button', bt, n(s.buttonDarkness, 95), n(s.buttonBlurPx, 40));
     set('window', wt, n(s.windowDarkness, 95), n(s.windowBlurPx, 40));
     st.setProperty('--glass-0', `color-mix(in srgb, var(--bg-0) ${100 - pt}%, transparent)`);
+    st.setProperty('--glass-rail', `color-mix(in srgb, var(--rail, var(--bg-0)) ${100 - pt}%, transparent)`);
     st.setProperty('--glass-1', `color-mix(in srgb, var(--bg-1) ${100 - pt}%, transparent)`);
     st.setProperty('--panel-divider', pt > 0 ? `rgb(0 0 0 / ${n(s.panelDarkness, 95) / 100})` : 'var(--line)');
     root.toggleAttribute('data-btn-glass', bt > 0);
@@ -294,6 +299,7 @@
 <ProfileCard />
 <ChatDragOverlay />
 {#if p2p.open}<Friends />{/if}
+{#if notifications.open}<NotificationsDialog />{/if}
 <!-- After the windows it can be opened from (Friends, ...), so it is drawn over them -->
 {#if ui.callChoice}<CallChoice id={ui.callChoice} onclose={() => (ui.callChoice = null)} />{/if}
 {#if ui.groupRoles}<GroupRoles id={ui.groupRoles} onclose={() => (ui.groupRoles = null)} />{/if}

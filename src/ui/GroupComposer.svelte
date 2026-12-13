@@ -1,13 +1,16 @@
 <script lang="ts">
   import Icon from './Icon.svelte';
   import { p2p } from '../lib/p2p.svelte.ts';
-  import { MAX_GROUP_IMG } from '../core/group-wire.ts';
-  import GifPicker from './GifPicker.svelte';
+    import GifPicker from './GifPicker.svelte';
   import { gifs, type Gif } from '../lib/gifs.svelte.ts';
   import { groups } from '../lib/groups.svelte.ts';
+  import { sounds } from '../lib/audio/sounds.svelte.ts';
+  import { groupFiles } from '../lib/group-files.svelte.ts';
+  import { formatBytes } from '../lib/html.ts';
   import GroupTyping from './GroupTyping.svelte';
   import { TypingSender } from '../core/typing.ts';
   import { TYPING_REFRESH_MS } from '../core/group-wire.ts';
+  import { mentionOptions, deniedMentions, type MentionContext, type MentionOption } from '../lib/group-mentions.ts';
 
   let { id, placeholder }: { id: string; placeholder: string } = $props();
 
@@ -19,6 +22,44 @@
   const replying = $derived(groups.replying[id]);
   const cancel = () => groups.cancelReply(id);
   $effect(() => { if (replying) box?.focus(); });
+
+  // Mentions: while the word before the cursor starts with "@", a list of what it can become, for me (everyone, the roles I may call, the members)
+  const group = $derived(groups.byId(id));
+  const selfKey = $derived(group?.members.find(m => m.self)?.key ?? '');
+  const mctx = $derived<MentionContext>({
+    people: (group?.members ?? []).map(m => ({ key: m.key, names: [m.name, (m.friend ? p2p.nameOf(m.friend) : '') || m.name] })),
+    roles: group?.roles
+  });
+  let mentionQ = $state<string | null>(null);
+  let picked = $state(0);
+  let dismissed = $state(false);
+  const options = $derived<MentionOption[]>(mentionQ === null ? [] : mentionOptions(mentionQ, selfKey, mctx));
+  const mentionOpen = $derived(running && !dismissed && mentionQ !== null && options.length > 0);
+  // Roles written in the box that I am not allowed to call: they will be plain text, and nobody is called
+  const denied = $derived(deniedMentions(draft, selfKey, mctx));
+  // The "@word" that ends at the cursor
+  function atCursor(): { query: string; start: number; end: number } | null {
+    if (!box) return null;
+    const end = box.selectionStart ?? draft.length;
+    const m = /(^|\s)@([^\s@]*)$/.exec(draft.slice(0, end));
+    return m ? { query: m[2], start: end - m[2].length - 1, end } : null;
+  }
+  function look() {
+    const at = atCursor();
+    const next = at ? at.query : null;
+    if (next !== mentionQ) picked = 0;
+    if (next === null) dismissed = false;
+    mentionQ = next;
+  }
+  function complete(o: MentionOption) {
+    const at = atCursor();
+    if (!at) return;
+    const text = `@${o.insert} `;
+    draft = draft.slice(0, at.start) + text + draft.slice(at.end);
+    mentionQ = null; picked = 0;
+    const pos = at.start + text.length;
+    queueMicrotask(() => { box?.focus(); box?.setSelectionRange(pos, pos); grow(); });
+  }
 
   let typer: TypingSender | null = null;
   // The others are told while I write: when I start, again every few seconds while I go on, and when I stop (box emptied, message sent, box left,
@@ -35,6 +76,7 @@
     e?.preventDefault();
     const text = draft.trim();
     if (!text) return;
+    problem = '';
     failed = !(await p2p.sendGroupMessage(id, text, replying?.id));
     if (!failed) { draft = ''; cancel(); if (box) box.style.height = ''; typer?.stop(); }
   }
@@ -51,55 +93,77 @@
     gifOpen = false;
     box?.focus();
   }
-  async function shrink(file: File): Promise<Uint8Array | null> {
-    if (file.size <= MAX_GROUP_IMG && /^image\/(jpeg|png|gif|webp)$/.test(file.type)) return new Uint8Array(await file.arrayBuffer());
-    const bmp = await createImageBitmap(file);
-    for (const edge of [1280, 1024, 800, 600, 400]) {
-      const k = Math.min(1, edge / Math.max(bmp.width, bmp.height));
-      const c = document.createElement('canvas');
-      c.width = Math.max(1, Math.round(bmp.width * k)); c.height = Math.max(1, Math.round(bmp.height * k));
-      c.getContext('2d')?.drawImage(bmp, 0, 0, c.width, c.height);
-      for (const q of [0.85, 0.7, 0.55]) {
-        const blob = await new Promise<Blob | null>(r => c.toBlob(r, 'image/jpeg', q));
-        if (blob && blob.size <= MAX_GROUP_IMG) { bmp.close(); return new Uint8Array(await blob.arrayBuffer()); }
-      }
-    }
-    bmp.close();
-    return null;
-  }
-  async function pick() {
-    const file = picker.files?.[0];
-    picker.value = '';
-    if (!file) return;
+  // Files of any kind, from the picker, a paste or a drop (see GroupDrop): the words in the box go with the first one
+  const sending = $derived(groupFiles.sending[id] ?? []);
+  async function sendFiles(list: File[]) {
+    if (!list.length || !running) { failed = list.length > 0; return; }
     busy = true;
     try {
-      const bytes = await shrink(file).catch(() => null);
-      failed = !bytes || !(await p2p.sendGroupImage(id, bytes, draft.trim(), replying?.id));
-      if (!failed) { draft = ''; cancel(); if (box) box.style.height = ''; typer?.stop(); }
+      const r = await groupFiles.send(id, list, draft.trim(), replying?.id);
+      failed = r.failed.length > 0;
+      problem = r.failed.length ? `Not sent: ${r.failed.join(', ')}.` : '';
+      if (r.sent) { void sounds.play('groupMessageSent'); draft = ''; cancel(); if (box) box.style.height = ''; typer?.stop(); }
     } finally { busy = false; }
   }
+  let problem = $state('');
+  async function pick() {
+    const list = [...(picker.files ?? [])];
+    picker.value = '';
+    await sendFiles(list);
+  }
+  // A picture or a file pasted (a screenshot, or a file copied in a file manager) is sent; pasted text goes in the box as usual
+  function paste(e: ClipboardEvent) {
+    const list = [...(e.clipboardData?.files ?? [])];
+    if (!list.length) return;
+    e.preventDefault();
+    void sendFiles(list);
+  }
+  // Called by the drop area around the chat
+  export function dropped(list: File[]) { void sendFiles(list); }
   function key(e: KeyboardEvent) {
+    if (mentionOpen && !e.isComposing) {
+      if (e.key === 'ArrowDown') { e.preventDefault(); picked = (picked + 1) % options.length; return; }
+      if (e.key === 'ArrowUp') { e.preventDefault(); picked = (picked - 1 + options.length) % options.length; return; }
+      if (e.key === 'Enter' || e.key === 'Tab') { e.preventDefault(); complete(options[Math.min(picked, options.length - 1)]); return; }
+      if (e.key === 'Escape') { e.preventDefault(); dismissed = true; return; }
+    }
     if (e.key === 'Enter' && !e.shiftKey && !e.isComposing) { e.preventDefault(); void send(); }
     else if (e.key === 'Escape' && replying) { e.preventDefault(); cancel(); }
   }
-  function grow() { box.style.height = 'auto'; box.style.height = `${Math.min(160, box.scrollHeight)}px`; wrote(); }
+  function grow() { box.style.height = 'auto'; box.style.height = `${Math.min(160, box.scrollHeight)}px`; wrote(); look(); }
 </script>
 
 <!-- The same message box as a server's: a framed field, the buttons inside it -->
 <div class="composer">
   {#if gifOpen}<GifPicker onpick={sendGif} onclose={() => (gifOpen = false)} />{/if}
-  {#if failed}<p class="problem">Not sent.{running ? '' : ' You are offline: go online in Friends.'}</p>
+  {#if mentionOpen}
+    <ul class="mentions" role="listbox" aria-label="Mention someone">
+      <li class="mgroup" role="presentation">Mention</li>
+      {#each options as o, i (o.kind + o.insert)}
+        <!-- svelte-ignore a11y_click_events_have_key_events -->
+        <li role="option" aria-selected={i === picked} class="mopt" class:on={i === picked}
+          onmousedown={e => e.preventDefault()} onmouseenter={() => (picked = i)} onclick={() => complete(o)}>
+          {#if o.color}<span class="dot" style:background={o.color}></span>{/if}
+          <span class="mname">@{o.insert}</span>
+          {#if o.sub}<span class="msub">{o.sub}</span>{/if}
+        </li>
+      {/each}
+    </ul>
+  {/if}
+  {#if denied.length}<p class="problem dim" role="status">You can not mention {denied.join(', ')}: it is sent as plain text and calls nobody.</p>{/if}
+  {#each sending as s, i (i)}<p class="problem dim" role="status">Sending {s.name}: {formatBytes(s.sent)} of {formatBytes(s.total)}</p>{/each}
+  {#if failed}<p class="problem">{problem || 'Not sent.'}{running ? '' : ' You are offline: go online in Friends.'}</p>
   {:else if !running}<p class="problem dim">You are offline. Go online in Friends to reach the others.</p>{/if}
   <GroupTyping {id} />
   <form class="frame" onsubmit={send}>
     {#if replying}
-      <div class="replying"><span class="to">Replying to <strong>{replying.name}</strong></span><span class="what">{replying.text ? replying.text.replace(/\s+/g, ' ').slice(0, 120) : 'Picture'}</span>
+      <div class="replying"><span class="to">Replying to <strong>{replying.name}</strong></span><span class="what">{replying.text ? replying.text.replace(/\s+/g, ' ').slice(0, 120) : 'Attachment'}</span>
         <button class="icon-btn x" type="button" onclick={cancel} aria-label="Cancel reply" title="Cancel reply (Esc)"><Icon name="x" size={14} /></button></div>
     {/if}
     <div class="box">
-      <input bind:this={picker} type="file" accept="image/*" hidden onchange={pick} />
-      <button class="icon-btn" type="button" disabled={busy || !running} aria-label="Send a picture" title="Send a picture" onclick={() => picker.click()}><Icon name="paperclip" /></button>
-      <textarea bind:this={box} bind:value={draft} rows="1" maxlength="2000" {placeholder} aria-label="Message" oninput={grow} onkeydown={key} onblur={() => typer?.stop()}></textarea>
+      <input bind:this={picker} type="file" multiple hidden onchange={pick} />
+      <button class="icon-btn" type="button" disabled={busy || !running} aria-label="Send files" title="Send files or pictures" onclick={() => picker.click()}><Icon name="paperclip" /></button>
+      <textarea bind:this={box} bind:value={draft} rows="1" maxlength="2000" {placeholder} aria-label="Message" oninput={grow} onpaste={paste} onkeydown={key} onkeyup={look} onclick={look} onblur={() => { typer?.stop(); mentionQ = null; }}></textarea>
       <button class="icon-btn gif-btn" type="button" title="GIFs" aria-label="GIFs" aria-expanded={gifOpen} disabled={!running}
         onmousedown={e => e.preventDefault()} onclick={() => (gifOpen = !gifOpen)}><Icon name="gif" /></button>
       <button class="icon-btn send" type="submit" disabled={!draft.trim()} aria-label="Send" title="Send"><Icon name="send" size={18} /></button>
@@ -119,6 +183,13 @@
   .replying .to { flex: none; }
   .replying strong { color: var(--text); font-weight: 650; }
   .replying .what { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .mentions { position: absolute; left: 16px; right: 16px; bottom: calc(100% + 4px); z-index: 30; margin: 0; padding: 4px 0; list-style: none; max-height: min(340px, 50vh); overflow-y: auto; background: var(--bg-2); border: 1px solid var(--line-strong); box-shadow: 0 -8px 24px rgb(0 0 0 / 0.35); }
+  .mgroup { padding: 6px 12px 2px; font-size: 11px; font-weight: 700; letter-spacing: 0.06em; text-transform: uppercase; color: var(--text-faint); }
+  .mopt { display: flex; align-items: center; gap: 8px; padding: 5px 12px; cursor: pointer; }
+  .mopt.on { background: var(--bg-active); }
+  .mopt .dot { flex: none; width: 10px; height: 10px; border-radius: 50%; }
+  .mname { font-size: 13px; font-weight: 650; color: var(--text); overflow-wrap: anywhere; }
+  .msub { font-size: 12px; color: var(--text-dim); }
   .send:not(:disabled) { color: var(--accent-hover); }
   .problem { margin: 0 0 6px; padding: 0 4px; font-size: 12px; color: var(--danger); }
   .problem.dim { color: var(--text-dim); }

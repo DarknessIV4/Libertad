@@ -121,8 +121,11 @@
     stunBusy = true;
     try {
       const set = await iceServers();
-      const hasStun = set.some(s => [s.urls].flat().some(u => /^stuns?:/i.test(u)));
-      stun = await stunTest(hasStun ? set : [...stunList('stun.l.google.com:19302', true).map(urls => ({ urls })), ...set]);
+      const chosen = store.settings.stunServer.trim();
+      // Connections ask one STUN server; the test also asks the backups, to show which servers this network lets through
+      const all = stunList(chosen || 'stun.l.google.com:19302', chosen ? store.settings.stunBackup !== false : true).map(urls => ({ urls }));
+      const relays = set.filter(s => [s.urls].flat().some(u => /^turns?:/i.test(u)));
+      stun = await stunTest([...all, ...relays]);
     } catch (e) { say(clean(e)); } finally { stunBusy = false; }
   }
   const copyStunLog = () => act(async () => { await navigator.clipboard.writeText(stun?.log.join('\n') ?? ''); return 'STUN log copied.'; });

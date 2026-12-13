@@ -5,9 +5,12 @@
   import { p2p } from '../lib/p2p.svelte.ts';
   import { voice } from '../lib/audio/voice.svelte.ts';
   import { groups } from '../lib/groups.svelte.ts';
-  import { callOrJoin, callLabel, groupMenu, askCall, callTitle, groupMemberMenu, openPersonProfile, type GroupPerson } from '../lib/group-actions.ts';
+  import { callOrJoin, callLabel, groupMenu, askCall, callTitle, groupMemberMenu, openPersonProfile, addChannel, channelMenu, moveChannel, type GroupPerson, type ShowCard } from '../lib/group-actions.ts';
   import GroupMemberCard from './GroupMemberCard.svelte';
-  import { groupLine, memberLabel, memberPicture, myCallIn } from '../lib/group-helpers.ts';
+  import GroupRelayInfo from './GroupRelayInfo.svelte';
+  import type { CardAnchor } from '../lib/anchored-card.ts';
+  import { groupLine, memberLabel, memberPicture, myCallIn, mayDo, callInChannel, channelsOf, rowsOf, chatUnder, mainVoice } from '../lib/group-helpers.ts';
+  import { wireChannel } from '../core/group-roles.ts';
   import { groupMedia } from '../lib/group-media.svelte.ts';
   import { watchTogether } from '../lib/watch-together.svelte.ts';
   import { soundMenu } from '../lib/sound-menu.ts';
@@ -26,6 +29,7 @@
   const maxW = () => Math.max(MIN_W, Math.min(520, window.innerWidth - 520));
   let width = $state(Math.max(MIN_W, Number((() => { try { return localStorage.getItem('libertad.sidebarWidth'); } catch { return null; } })()) || DEFAULT_W));
 
+  let relayInfo = $state(false);
   const running = $derived(p2p.state.running);
   const call = $derived(myCallIn(group));
   // Me, in the bar under the list (like the server's): my name and picture, and where I am
@@ -35,16 +39,50 @@
 
   // The small Start call button works like the big one: with a default switched on (in the choice window) it starts the call that way
   // at once; with none it opens the choice; with a call on it joins it. Right-click opens the choice any time no call is on.
-  function startOrJoin() {
-    void callOrJoin(group);
+  function startOrJoin(ch = '') {
+    void callOrJoin(group, undefined, ch);
     onnavigate();
   }
+  // The channels, the group's own Call and Chat among them (each has an id of its own: rename, remove and rearrange work on all of them; a call or a
+  // message names the group's own with '', see wireChannel). Chats made for a voice channel hang under it.
+  const voiceChannels = $derived(channelsOf(group, 'voice'));
+  // The list as shown: voice and chat channels in one order, which can be changed by dragging
+  const rows = $derived(rowsOf(group));
+  const textNow = $derived(groups.textChannel(group.id));
+  // The voice channel my call is in; a channel that was deleted while the call goes on is the group's own Call again (the first voice channel when that is gone too)
+  const callCh = $derived.by(() => { const at = call?.channel ?? ''; return voiceChannels.some(c => wireChannel(c.id) === at) ? at : mainVoice(group); });
+  const openText = (ch: string) => { groups.selectText(group.id, ch); onnavigate(); };
+  // Rearranging: hold a channel (the group's own Call and Chat too) and drag it before or after any other, voice or chat (for those with the power to edit channels)
+  const canEdit = $derived(mayDo(group, 'editChannels'));
+  let dragging = $state<{ id: string; kind: 'voice' | 'text' } | null>(null);
+  let over = $state<{ id: string; after: boolean } | null>(null);
+  const dragStart = (e: DragEvent, id: string, kind: 'voice' | 'text') => {
+    dragging = { id, kind };
+    e.dataTransfer?.setData('text/plain', id);
+    if (e.dataTransfer) e.dataTransfer.effectAllowed = 'move';
+  };
+  const dragOver = (e: DragEvent, id: string, kind: 'voice' | 'text') => {
+    if (!dragging || dragging.id === id) return;
+    e.preventDefault();
+    const r = (e.currentTarget as HTMLElement).getBoundingClientRect();
+    over = { id, after: e.clientY > r.top + r.height / 2 };
+  };
+  const dragEnd = () => { dragging = null; over = null; };
+  const drop = (e: DragEvent) => {
+    e.preventDefault();
+    if (dragging && over) moveChannel(group, dragging.id, over.id, over.after);
+    dragEnd();
+  };
 
-  // Right-click on free space of the list (rows keep their own menus): only the custom background, for this computer (the group's own menu is on its name above)
+  // Right-click on free space of the list (rows keep their own menus): add a voice or a chat channel (for those who may), and the custom background, for this computer
+  // (the group's own menu is on its name above)
   function listMenu(e: MouseEvent) {
     const free = e.target instanceof Element && e.target.matches('.scroll, .tree');
     if (!free) return;
-    menu.show(e, customBackgroundItems('left'));
+    const add = mayDo(group, 'createChannels')
+      ? [{ label: 'Add a voice channel', action: () => addChannel(group, 'voice') }, { label: 'Add a chat channel', action: () => addChannel(group, 'text') }]
+      : [];
+    menu.show(e, customBackgroundItems('left', add));
   }
   // Screen share, camera and Watch Together, as in the server's user bar and in a friend call. They work once the call is active (the
   // sharing runs on the call's own session, see GroupCallMedia) and end with it.
@@ -65,8 +103,8 @@
     return { id: m.id, name, self, person, src: self ? offlineAvatar() : g ? memberPicture(g) : m.friend ? p2p.avatarOf(m.friend) : null, muted: m.muted };
   }));
   // Clicking a person in the call opens their profile card and right-clicking opens their menu, as for a person in a server's channel
-  let card = $state<GroupPerson | null>(null);
-  const showCard = (p: GroupPerson) => (card = p);
+  let card = $state<{ person: GroupPerson; at?: CardAnchor } | null>(null);
+  const showCard: ShowCard = (p, at) => (card = { person: p, at });
 </script>
 
 <aside class="sidebar" style:width={resizable ? `${width}px` : undefined}>
@@ -81,35 +119,56 @@
 
   <div class="scroll" role="presentation" oncontextmenu={listMenu}>
     <ul class="tree">
-      <li>
-        <div class="row" class:live={!!group.call}>
-          <Icon name="channel" size={18} />
-          <span class="label">Call</span>
-          {#if group.call && !call}<span class="count">{group.call.size}</span>{/if}
-          <button class="mini" disabled={blocked || !!call} title={callTitle(group)} onclick={() => startOrJoin()} oncontextmenu={e => askCall(e, group)}>{callLabel(group)}</button>
-        </div>
-        {#if call}
-          <ul class="users">
-            {#each inCall as u (u.id)}
-              <li>
-                <button class="person" title="Profile of {u.name}"
-                  onclick={e => openPersonProfile(u.person, e.currentTarget, showCard)}
-                  oncontextmenu={e => groupMemberMenu(e, group, u.person, showCard)}>
-                  <Avatar name={u.name} size={22} src={u.src} speaking={voice.groupTalking(u.id) || (u.self && voice.transmitting && !p2p.muted)} />
-                  <span class="label">{u.name}{u.self ? ' (you)' : ''}</span>
-                  {#if u.muted}<Icon name="mic-off" size={13} />{/if}
-                </button>
-              </li>
-            {/each}
-          </ul>
-        {/if}
-      </li>
-      <li>
-        <button class="row" onclick={onnavigate}>
-          <Icon name="hash" size={18} /><span class="label">Chat</span>
-          {#if group.unread && !(groups.activeId === group.id)}<span class="badge">{group.unread}</span>{/if}
-        </button>
-      </li>
+      <!-- Voice channels (the group's own Call among them) and chat channels (the group's own Chat among them), in one list: each is a call of its own, with the people in it under it while I am in it -->
+      {#each rows as v (v.id)}
+       {#if v.kind === 'voice'}
+        {@const w = wireChannel(v.id)}
+        {@const on = callInChannel(group, w)}
+        <li>
+          <div class="row" role="presentation" class:live={!!on} class:dragged={dragging?.id === v.id} class:drop-before={over?.id === v.id && !over.after} class:drop-after={over?.id === v.id && over.after}
+            draggable={canEdit} ondragstart={e => dragStart(e, v.id, 'voice')} ondragover={e => dragOver(e, v.id, 'voice')} ondrop={drop} ondragend={dragEnd}
+            oncontextmenu={e => channelMenu(e, group, { id: v.id, name: v.name, kind: 'voice' })}>
+            <Icon name="channel" size={18} />
+            <span class="label">{v.name}</span>
+            {#if on && !(call && callCh === w)}<span class="count">{on.size}</span>{/if}
+            <button class="mini" disabled={blocked || !!call} title={callTitle(group, w)} onclick={() => startOrJoin(w)} oncontextmenu={e => askCall(e, group, w)}>{callLabel(group, w)}</button>
+          </div>
+          {#if call && callCh === w}
+            <ul class="users">
+              {#each inCall as u (u.id)}
+                <li>
+                  <button class="person" title="Profile of {u.name}"
+                    onclick={e => openPersonProfile(u.person, e.currentTarget, showCard)}
+                    oncontextmenu={e => groupMemberMenu(e, group, u.person, showCard)}>
+                    <Avatar name={u.name} size={22} src={u.src} speaking={voice.groupTalking(u.id) || (u.self && voice.transmitting && !p2p.muted)} />
+                    <span class="label">{u.name}{u.self ? ' (you)' : ''}</span>
+                    {#if u.muted}<Icon name="mic-off" size={13} />{/if}
+                  </button>
+                </li>
+              {/each}
+            </ul>
+          {/if}
+          <!-- The chat made for this voice channel: shown in the middle while in its call -->
+          {#if chatUnder(group, w)}
+            {@const c = chatUnder(group, w)!}
+            <button class="row child" class:current={textNow === c.id} onclick={() => openText(c.id)} oncontextmenu={e => channelMenu(e, group, { id: c.id, name: c.name, kind: 'text' })}>
+              <Icon name="hash" size={16} /><span class="label">{c.name}</span>
+            </button>
+          {/if}
+        </li>
+       {:else}
+        {@const t = v}
+        {@const w = wireChannel(t.id)}
+        <li>
+          <button class="row" class:current={textNow === w} class:dragged={dragging?.id === t.id} class:drop-before={over?.id === t.id && !over.after} class:drop-after={over?.id === t.id && over.after}
+            draggable={canEdit} ondragstart={e => dragStart(e, t.id, 'text')} ondragover={e => dragOver(e, t.id, 'text')} ondrop={drop} ondragend={dragEnd}
+            onclick={() => openText(w)} oncontextmenu={e => channelMenu(e, group, { id: t.id, name: t.name, kind: 'text' })}>
+            <Icon name="hash" size={18} /><span class="label">{t.name}</span>
+            {#if t.home && group.unread && !(groups.activeId === group.id)}<span class="badge">{group.unread}</span>{/if}
+          </button>
+        </li>
+       {/if}
+      {/each}
     </ul>
   </div>
 
@@ -133,15 +192,15 @@
         aria-label={cameraOn ? 'Stop sharing your camera' : 'Share your camera'} onclick={() => groupMedia.toggle('camera')}><Icon name="camera" size={18} /></button>
       <button use:tip class="icon-btn" class:live={watchOn} class:invite={watchInvite} disabled={!call || (!watchOn && !watchInvite && !canShare)}
         title={watchTitle} aria-pressed={watchOn} aria-label={watchTitle} onclick={() => groupMedia.toggle('watch')}><Icon name="watch" size={18} /></button>
+      <button class="icon-btn info" title="Relay and connections" aria-label="Relay and connections" onclick={() => (relayInfo = true)}><Icon name="info" size={18} /></button>
       {#if call}
         <button class="icon-btn danger" title="Leave call" aria-label="Leave call" onclick={() => p2p.leaveGroup()}><Icon name="phone-off" size={18} /></button>
-      {:else}
-        <button class="icon-btn info" title="Group menu" aria-label="Group menu" onclick={e => groupMenu(e, group)}><Icon name="info" size={18} /></button>
       {/if}
     </div>
   </footer>
 </aside>
-{#if card}<GroupMemberCard {group} person={card} onclose={() => (card = null)} />{/if}
+{#if relayInfo}<GroupRelayInfo group={call} onclose={() => (relayInfo = false)} />{/if}
+{#if card}<GroupMemberCard {group} person={card.person} at={card.at} onclose={() => (card = null)} />{/if}
 
 <style>
   .sidebar { --rh-shift: 2.5px; position: relative; width: 260px; flex: none; display: flex; flex-direction: column; background: var(--panel-left, var(--bg-1)); min-height: 0; }
@@ -156,6 +215,11 @@
   .row { display: flex; align-items: center; gap: 8px; width: 100%; min-height: 32px; padding: 4px 8px; color: var(--text-dim); text-align: left; transition: background 100ms var(--ease), color 100ms var(--ease); }
   :global(:root[data-rounded]) .row { border-radius: var(--r-item) !important; }
   .row:hover { background: var(--bg-hover); color: var(--text); }
+  .row.child { padding-left: 30px; min-height: 28px; }
+  .row.dragged { opacity: 0.4; }
+  .row.drop-before { box-shadow: 0 -2px 0 var(--accent); }
+  .row.drop-after { box-shadow: 0 2px 0 var(--accent); }
+  .row.current { background: var(--bg-hover); color: var(--text); }
   .row.live { color: var(--text); }
   .row.live :global(svg) { color: var(--speaking); }
   .label { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }

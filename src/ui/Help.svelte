@@ -114,4 +114,5 @@
   .help-tip :global(code) { font: 12px var(--mono, monospace); }
   .help-tip :global(p) { margin: 0; }
   .help-tip :global(p + p) { margin-top: 8px; }
+  .help-tip :global(.spot) { margin-top: 10px; }
 </style>

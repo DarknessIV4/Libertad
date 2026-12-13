@@ -413,7 +413,10 @@ export const DOOR = {
   friendAck: 16,  // { nonce }: the request arrived (nothing about what the person will do with it)
   roles: 17,      // { entries: [...] }: signed entries of the group's roles (src/core/group-roles.ts); the receiver checks them and passes on what is new
   mod: 18,        // a signed moderation command for the person this link is with: mute, deafen, or leave the call (parseMod)
-  typing: 19      // { on }: I am writing a message in this group (or stopped); sent straight to each linked member, never passed on (parseTyping)
+  typing: 19,     // { on }: I am writing a message in this group (or stopped); sent straight to each linked member, never passed on (parseTyping)
+  fileWant: 20,   // { h, off }: send me this file from byte off on (a file of any kind that a message carries)
+  fileData: 21,   // a piece of a file: [h 32 bytes][offset f64][total f64][bytes] (numbers, not u32: a file may be bigger than 4 GB)
+  fileNo: 22      // { h }: from the one asked: I do not have it (or will not send it); from the one who asked: stop sending it
 } as const;
 export type DoorType = typeof DOOR[keyof typeof DOOR];
 
@@ -452,6 +455,12 @@ export const MAX_GROUP_IMG = 384 * 1024;
 export const IMG_CHUNK = 48 * 1024;
 export const IMG_MIMES = ['image/jpeg', 'image/png', 'image/gif', 'image/webp'] as const;
 export type ImgMime = typeof IMG_MIMES[number];
+// A file of any kind in a message: the most it may be, and how it is cut into frames. The bytes never go through the message: they are asked for
+// (fileWant) and come as pieces (fileData), are written to disk as they arrive, and are taken only when they are the file the message names.
+export const MAX_GROUP_FILE = 5 * 1024 ** 5;
+export const FILE_CHUNK = 48 * 1024;
+export const MAX_FILE_NAME = 200;
+export const MAX_FILE_MIME = 100;
 
 // eslint-disable-next-line no-control-regex
 export const cleanGroupName = (v: unknown): string => typeof v === 'string' ? v.replace(/[\u0000-\u001f\u007f]/g, '').trim().slice(0, MAX_GROUP_NAME) : '';
@@ -508,7 +517,11 @@ export interface GroupImg { h: string; mime: ImgMime; n: number }
 // everywhere; the copy that is held with the newest edited time wins, and an older copy that comes back (history sharing) never replaces it.
 // re: the id of the message this one answers (a reply). It is part of what the author signs (v4), so it can not be changed or added by anyone else.
 // A device that does not know replies yet can not verify such a message and leaves it out.
-export interface GroupMsg { id: string; author: string; name: string; text: string; at: number; sig: string; img?: GroupImg; edited?: number; re?: string }
+// A file sent in a message (instead of a picture): h is the SHA-256 of all its bytes, n their number, name what it is called, mime what the sender
+// says it is (only used to show it; it is never trusted to run anything). Signed with the message, so a file can not be swapped for another.
+export interface GroupFile { h: string; n: number; name: string; mime: string }
+// ch: the chat channel it was written in (absent: the group's own Chat)
+export interface GroupMsg { id: string; author: string; name: string; text: string; at: number; sig: string; img?: GroupImg; file?: GroupFile; edited?: number; re?: string; ch?: string }
 
 const MSG_ID = HEX(8);
 const IMG_HASH = HEX(32);
@@ -519,6 +532,10 @@ export const cleanImgHash = (v: unknown): string => typeof v === 'string' && IMG
 // first layout (v1), so messages signed before pictures existed still verify; one with a picture has its own (v2) with the picture in it.
 // An edited message has its own layout (v3) with the time of the edit and the picture (if any) in it, signed again by the author.
 export function msgBytes(groupId: string, m: Omit<GroupMsg, 'sig'>): Uint8Array {
+  // In a channel (v6): everything of a file message (the file may be absent), with the channel at the end. A message of the group's own Chat keeps the layout it always had.
+  if (m.ch) return new TextEncoder().encode(`libertad/group/chat/v6\n${JSON.stringify([groupId, m.id, m.author, m.name, m.at, m.text, m.edited ?? 0, m.img ? [m.img.h, m.img.mime, m.img.n] : null, m.re ?? null, m.file ? [m.file.h, m.file.n, m.file.name, m.file.mime] : null, m.ch])}`);
+  // A file (v5): everything of an edited reply, with the file at the end
+  if (m.file) return new TextEncoder().encode(`libertad/group/chat/v5\n${JSON.stringify([groupId, m.id, m.author, m.name, m.at, m.text, m.edited ?? 0, m.img ? [m.img.h, m.img.mime, m.img.n] : null, m.re ?? null, [m.file.h, m.file.n, m.file.name, m.file.mime]])}`);
   // A reply (v4): the layout of an edited message with the id of the message it answers at the end (0 when it was not edited)
   if (m.re) return new TextEncoder().encode(`libertad/group/chat/v4\n${JSON.stringify([groupId, m.id, m.author, m.name, m.at, m.text, m.edited ?? 0, m.img ? [m.img.h, m.img.mime, m.img.n] : null, m.re])}`);
   if (m.edited) return new TextEncoder().encode(`libertad/group/chat/v3\n${JSON.stringify([groupId, m.id, m.author, m.name, m.at, m.text, m.edited, m.img ? [m.img.h, m.img.mime, m.img.n] : null])}`);
@@ -539,12 +556,31 @@ export function parseGroupMsg(o: Record<string, unknown> | null): GroupMsg | nul
   if (o.edited !== undefined && edit < at) return null;
   // The message this one answers, when there is one: a real message id
   if (o.re !== undefined && !cleanMsgId(o.re)) return null;
-  const e = { ...(edit ? { edited: edit } : {}), ...(o.re !== undefined ? { re: o.re as string } : {}) };
+  // The channel it was written in, when it was not the group's own chat: a channel id
+  if (o.ch !== undefined && !/^[0-9a-f]{8}$/.test(String(o.ch))) return null;
+  const e = { ...(edit ? { edited: edit } : {}), ...(o.re !== undefined ? { re: o.re as string } : {}), ...(o.ch !== undefined ? { ch: o.ch as string } : {}) };
+  // A message carries a picture or a file, not both
+  if (o.file !== undefined) {
+    const f = parseGroupFile(o.file);
+    return f && o.img === undefined ? { id, author, name: o.name, text: o.text, at, ...e, sig, file: f } : null;
+  }
   if (o.img === undefined) return o.text ? { id, author, name: o.name, text: o.text, at, ...e, sig } : null;
   const i = o.img as Record<string, unknown> | null;
   const h = cleanImgHash(i?.h), n = i?.n;
   if (!i || typeof i !== 'object' || !h || !(IMG_MIMES as readonly unknown[]).includes(i.mime) || typeof n !== 'number' || !Number.isInteger(n) || n < 1 || n > MAX_GROUP_IMG) return null;
   return { id, author, name: o.name, text: o.text, at, ...e, sig, img: { h, mime: i.mime as ImgMime, n } };
+}
+
+// No path, no control characters: a name is only a label (the person picks where a file is saved)
+// eslint-disable-next-line no-control-regex
+export const cleanFileName = (v: unknown): string => typeof v === 'string' ? v.replace(/[\u0000-\u001f\u007f\\/:*?"<>|]/g, '_').trim().slice(0, MAX_FILE_NAME) : '';
+export function parseGroupFile(v: unknown): GroupFile | null {
+  const i = v as Record<string, unknown> | null;
+  if (!i || typeof i !== 'object') return null;
+  const h = cleanImgHash(i.h), n = i.n, name = cleanFileName(i.name);
+  const mime = typeof i.mime === 'string' && i.mime.length <= MAX_FILE_MIME && /^(?:[\w.+-]+\/[\w.+-]+)?$/.test(i.mime) ? i.mime : null;
+  if (!h || typeof n !== 'number' || !Number.isInteger(n) || n < 1 || n > MAX_GROUP_FILE || !name || name !== i.name || mime === null) return null;
+  return { h, n, name, mime };
 }
 
 // A message deleted by its author: signed by the author with their call key, so only the author can delete it. at: the moment of the deletion (UTC).
@@ -628,7 +664,9 @@ export function parseDoorHello(payload: Uint8Array): DoorHello | null {
   return o && groupId && proof ? { groupId, name: cleanMemberName(o.name), proof } : null;
 }
 
-export interface DoorCallState { callId: string; name: string; relayKey: string; size: number; active: boolean }
+// ch: the voice channel the call is in (absent: the group's own Call)
+export interface DoorCallState { callId: string; name: string; relayKey: string; size: number; active: boolean; ch?: string }
+const cleanCh = (v: unknown): string | undefined => (typeof v === 'string' && /^[0-9a-f]{8}$/.test(v) ? v : undefined);
 export function parseCallState(payload: Uint8Array): DoorCallState | null {
   const o = decodeJson(payload);
   const callId = cleanCallId(o?.callId);
@@ -636,15 +674,17 @@ export function parseCallState(payload: Uint8Array): DoorCallState | null {
   const size = typeof o.size === 'number' && Number.isInteger(o.size) ? Math.max(0, Math.min(MAX_GROUP, o.size)) : 0;
   if (o.active === false) return { callId, name: '', relayKey: '', size: 0, active: false };
   const relayKey = cleanCallKey(o.relayKey);
-  return relayKey ? { callId, name: cleanMemberName(o.name), relayKey, size, active: true } : null;
+  const ch = cleanCh(o.ch);
+  return relayKey ? { callId, name: cleanMemberName(o.name), relayKey, size, active: true, ...(ch && { ch }) } : null;
 }
 
 // The ring over a door is the same as an invite over a friend link, without "from" (the door link says who is ringing)
-export interface DoorRing { callId: string; name: string; relayKey: string; token: string }
+export interface DoorRing { callId: string; name: string; relayKey: string; token: string; ch?: string }
 export function parseDoorRing(payload: Uint8Array): DoorRing | null {
   const o = decodeJson(payload);
   const callId = cleanCallId(o?.callId), relayKey = cleanCallKey(o?.relayKey), token = cleanMac(o?.token);
-  return o && callId && relayKey && token ? { callId, name: cleanMemberName(o.name), relayKey, token } : null;
+  const ch = cleanCh(o?.ch);
+  return o && callId && relayKey && token ? { callId, name: cleanMemberName(o.name), relayKey, token, ...(ch && { ch }) } : null;
 }
 
 // What the admin hands a member it has just let in: the group (its secret, so the member can be in it from now on) and the people it knows

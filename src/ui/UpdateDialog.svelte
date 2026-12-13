@@ -1,6 +1,7 @@
 <script lang="ts">
   import { onMount } from 'svelte';
   import Modal from './Modal.svelte';
+  import ReleaseNotes from './ReleaseNotes.svelte';
   import { desktop } from '../lib/native.ts';
   import { formatBytes } from '../lib/html.ts';
   import { isAndroid } from '../lib/platform.ts';
@@ -9,9 +10,12 @@
   // The start-up update question, in the app's own windows and buttons (so it follows Settings > Appearance).
   // electron/updater.ts sends the update it found; Yes downloads it with a progress bar, No closes this.
   // `preview`: opened from Settings > Developer to test how this looks; Yes then only plays a fake download
-  type Info = { current: string; latest: string; kind: 'appimage' | 'windows' | 'manual' | 'apk'; size?: number; preview?: boolean; fail?: boolean };
+  type Info = { current: string; latest: string; kind: 'appimage' | 'windows' | 'manual' | 'apk'; size?: number; name?: string; body?: string; preview?: boolean; fail?: boolean };
+  // The Changelog button: the new release's description (the one the Announcements tab shows after the update), in a window of its own
+  let changelog = $state(false);
   let info = $state<Info | null>(null);
   let found: AndroidUpdate | null = null;
+  const PREVIEW_NOTES = '### What is new\n\n- This is a made-up description, so the Changelog window can be tested.\n- It is shown the same way after the update, in Notifications > Announcements.';
   let step = $state<'ask' | 'busy' | 'done' | 'error'>('ask');
   let done = $state(0);
   let total = $state(0);
@@ -34,14 +38,14 @@
     // Android: the start-up check, when Auto update is on (the desktop one comes from the main process)
     let startup: ReturnType<typeof setTimeout> | undefined;
     if (isAndroid() && androidAutoUpdate.get()) {
-      startup = setTimeout(() => { checkAndroidUpdate().then(u => { if (u.available) { found = u; show({ current: u.current, latest: u.latest, kind: 'apk', size: u.size }); } }).catch(() => {}); }, 4000);
+      startup = setTimeout(() => { checkAndroidUpdate().then(u => { if (u.available) { found = u; show({ current: u.current, latest: u.latest, kind: 'apk', size: u.size, name: u.name, body: u.body }); } }).catch(() => {}); }, 4000);
     }
     return () => {
       clearTimeout(startup); offAvailable?.(); offProgress?.(); window.removeEventListener('libertad:update-preview', onPreview); };
   });
 
   function show(i: Info) {
-    info = i; step = 'ask'; done = 0; total = i.size ?? 0; error = '';
+    info = i; changelog = false; step = 'ask'; done = 0; total = i.size ?? 0; error = '';
     if (desktop) desktop.system.get().then(s => { autoUpdate = s.autoUpdate; }).catch(() => {});
     else autoUpdate = androidAutoUpdate.get();
   }
@@ -108,6 +112,7 @@
     {/if}
     {#snippet footer()}
       {#if step === 'ask'}
+        <button class="btn changelog" onclick={() => (changelog = true)}>Changelog</button>
         <button class="btn" onclick={close}>No</button>
         <!-- svelte-ignore a11y_autofocus -->
         <button class="btn primary" onclick={yes} autofocus>Yes</button>
@@ -121,8 +126,16 @@
     {/snippet}
   </Modal>
 {/if}
+{#if info && changelog}
+  <Modal title={info.name || `Libertad ${info.latest}`} onclose={() => (changelog = false)} width={520}>
+    <ReleaseNotes body={info.preview && !info.body ? PREVIEW_NOTES : (info.body ?? '')} />
+    {#snippet footer()}<button class="btn" onclick={() => (changelog = false)}>Close</button>{/snippet}
+  </Modal>
+{/if}
 
 <style>
+  /* Left-most in the same bar as No and Yes */
+  .changelog { margin-right: auto; }
   .msg { margin: 0 0 6px; }
   .check { display: flex; align-items: center; gap: 8px; margin-top: 14px; font-size: 13px; cursor: pointer; }
   .detail { margin: 10px 0 0; color: var(--text-dim); font-size: 13px; }

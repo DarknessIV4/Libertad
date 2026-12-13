@@ -14,7 +14,7 @@
   import { bgPause, stills } from '../lib/still.svelte.ts';
   import { callOrJoin, callLabel, askCall, callTitle, SELF_BG } from '../lib/group-actions.ts';
   import { hiddenCards } from '../lib/hidden-cards.svelte.ts';
-  import { memberLabel, memberPicture, myCallIn } from '../lib/group-helpers.ts';
+  import { memberLabel, memberPicture, myCallIn, friendCardBackground } from '../lib/group-helpers.ts';
   import { offlineAvatar } from '../lib/offline-self.ts';
   import type { P2pSavedGroup } from '../core/p2p-wire.ts';
   import { summary, endText } from '../lib/group-ui.ts';
@@ -35,7 +35,7 @@
       const g = group.members.find(x => x.key === m.key);
       const self = m.id === call.me;
       const name = g ? memberLabel(g) : m.friend ? p2p.nameOf(m.friend) : m.name || 'Member';
-      return { id: m.id, key: m.key, name, self, muted: m.muted, deafened: m.deafened, src: self ? offlineAvatar() : g ? memberPicture(g) : m.friend ? p2p.avatarOf(m.friend) : null };
+      return { id: m.id, key: m.key, friend: m.friend ?? g?.friend, name, self, muted: m.muted, deafened: m.deafened, src: self ? offlineAvatar() : g ? memberPicture(g) : m.friend ? p2p.avatarOf(m.friend) : null };
     }).sort((a, b) => Number(b.self) - Number(a.self) || a.name.localeCompare(b.name));
   });
   const ended = $derived(p2p.state.groupEnd?.callId && !p2p.state.group && !group.call ? p2p.state.groupEnd : null);
@@ -79,7 +79,7 @@
 
   const talking = (c: { id: number; self: boolean }) => voice.groupTalking(c.id) || (c.self && voice.transmitting && !p2p.muted);
 
-  // My own card's background (the same as in the servers: a card background of my own, else my banner); the others' are not sent in a group
+  // My own card's background (the same as in the servers: a card background of my own, else my banner); a friend's comes from the profile they sent (friendCardBackground), other members send none
   const myBg = $derived(ownCard.view() ?? cardSource.view() ?? ownBanner.view());
 
   // The stage of a server's voice channel (VoiceStage) over this call, once its stand-in session is there (from then on the screen,
@@ -95,7 +95,7 @@
       name: u => byNumber.get(u.session)?.name ?? u.name,
       avatar: n => byNumber.get(n)?.src ?? null,
       talking: n => { const c = byNumber.get(n); return !!c && talking(c); },
-      background: n => (n === groupMedia.me ? myBg : null),
+      background: n => (n === groupMedia.me ? myBg : friendCardBackground(byNumber.get(n)?.friend)),
       backgroundKey: SELF_BG,
       menu: (e, u) => { const c = byNumber.get(u.session); if (c) cardMenu(e, c); }
     };
@@ -166,10 +166,11 @@
         {#each rows as row, r (r)}
           <div class="row" role="presentation">
             {#each row as c (c.id)}
+              {@const bg = c.self ? myBg : friendCardBackground(c.friend)}
               <div class="tile" class:talking={talking(c)} class:self={c.self} role="presentation" title={c.name} oncontextmenu={e => cardMenu(e, c)}>
-                {#if c.self && myBg}
-                  {#if myBg.kind === 'color'}<span class="card-bg" style="background-color:{myBg.color}" aria-hidden="true"></span>
-                  {:else if myBg.kind === 'image'}<MediaFill class="card-bg" view={myBg} paused={bgPause.paused(SELF_BG)} crop={myBg.mime.startsWith('video/') ? null : stills.crop(myBg)} />{/if}
+                {#if bg}
+                  {#if bg.kind === 'color'}<span class="card-bg" style="background-color:{bg.color}" aria-hidden="true"></span>
+                  {:else if bg.kind === 'image'}<MediaFill class="card-bg" view={bg} paused={bgPause.paused(c.self ? SELF_BG : { hash: c.key, name: c.name })} crop={bg.mime.startsWith('video/') ? null : stills.crop(bg)} />{/if}
                 {/if}
                 <Avatar name={c.name} size={avatar} speaking={talking(c)} src={c.src} />
                 <span class="who">{c.name}{c.self ? ' (you)' : ''}</span>

@@ -32,7 +32,8 @@ export const FILE = {
 } as const;
 export type FileType = typeof FILE[keyof typeof FILE];
 
-export const MAX_FILE = 100 * 1024 ** 3;
+// What the protocol carries; what a person may send is their own setting, at most this (core/file-size.ts)
+export const MAX_FILE = 5 * 1024 ** 5;
 // Keeps the bookkeeping small even when a server's limits make pieces small
 export const MAX_PIECES = 1048576;
 

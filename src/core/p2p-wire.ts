@@ -205,9 +205,17 @@ export interface P2pGroupCall {
   // The saved group this call belongs to ('' for a call that was made from a list of friends); and the admin's call key (what a member who
   // joins late dials)
   groupId?: string;
+  // The voice channel of the saved group this call is in (absent: the group's own Call)
+  channel?: string;
   admin: string;
   // Muted or deafened by someone with the power to (a role of the group): I can not undo it myself
   forced?: { muted: boolean; deafened: boolean };
+  // Who is connected to whom, as far as this device knows it. via: the call key of the relay that carries my audio now ('' when none
+  // yet; my own key when I relay). attached: the members whose audio I carry as a relay (call keys). peerRelays: the other relays
+  // of the cascade I am linked to.
+  via?: string;
+  attached?: string[];
+  peerRelays?: string[];
 }
 // 'full': the room is at its limit and the join was refused. 'norelay': nobody left can relay the call (shown as "Nobody left can relay this call.")
 export type P2pGroupEndReason = 'left' | 'ended' | 'kicked' | 'lost' | 'declined' | 'unanswered' | 'unreachable' | 'keys' | 'full' | 'norelay';
@@ -226,7 +234,8 @@ export interface P2pSavedGroupMember {
   self: boolean;
 }
 // A call of the group that is on. mine: I am in it (joining or active). size: how many people are in it.
-export interface P2pSavedGroupCall { callId: string; name: string; admin: string; size: number; mine: boolean }
+// ch: the voice channel it is in (absent: the group's own Call)
+export interface P2pSavedGroupCall { callId: string; name: string; admin: string; size: number; mine: boolean; ch?: string }
 export interface P2pSavedGroup {
   id: string;
   name: string;
@@ -235,6 +244,8 @@ export interface P2pSavedGroup {
   createdAt: number;
   members: P2pSavedGroupMember[];
   call: P2pSavedGroupCall | null;
+  // Every call of the group that is on, one for each voice channel that has one (call is the one I am in, else the biggest)
+  calls?: P2pSavedGroupCall[];
   // Messages from others that I have not seen, and when the last one came
   unread: number;
   lastAt: number;
@@ -245,7 +256,12 @@ export interface P2pSavedGroup {
 export interface P2pGroupImage { h: string; mime: string; n: number; have: boolean }
 // edited: when the author last changed the text (UTC ms), absent for a message that was never edited
 // deleted: the message was deleted (by its author, or here) and is to be taken off the page; the rest of it is not to be shown
-export interface P2pGroupMessage { id: string; author: string; name: string; text: string; at: number; mine: boolean; img?: P2pGroupImage; edited?: number; re?: string; deleted?: boolean }
+// file: a file of any kind sent with it (have: all of it is on this computer; got: how much, while it is coming)
+export interface P2pGroupFile { h: string; n: number; name: string; mime: string; have: boolean; got?: number }
+export interface P2pGroupMessage { id: string; author: string; name: string; text: string; at: number; mine: boolean; ch?: string; img?: P2pGroupImage; file?: P2pGroupFile; edited?: number; re?: string; deleted?: boolean }
+// How a file of a group is coming (from the hub, see electron/group-hub.ts): looking for it, coming, here, or why it did not
+export type P2pGroupFileState = 'asking' | 'loading' | 'done' | 'failed';
+export interface P2pGroupFileEvent { id: string; h: string; state: P2pGroupFileState; got: number; total: number; error?: string }
 
 export interface P2pState {
   // Joined the network: calls and requests can arrive
@@ -315,6 +331,8 @@ export interface ProfileManifest { text: string; slots: Partial<Record<ProfileSl
 
 // What adding a friend bundle (from another device) did: friends added, pictures saved, and each picture that could not be used, with the reason
 // removed / removedKeys: friends the other device had removed on purpose (a sync between the person's own devices only)
+// What importing saved groups from another device did: groups added, and groups removed because they were removed there later than joined here
+export interface GroupsResult { added: number; removed: number }
 export interface BundleResult { added: number; pictures: number; skipped: string[]; removed: number; removedKeys: string[] }
 
 export const MAX_PROFILE_TEXT = 40000;

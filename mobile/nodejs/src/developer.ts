@@ -45,7 +45,7 @@ export const CRASH_LINE = /uncaught|unhandled|fatal|crash|out of memory|SIGSEGV|
 
 // ─── What the other parts of the backend tell ────────────────────────────────
 
-export interface DhtInfo { running: boolean; bootstrapped: boolean; host: string; port: number; firewalled: boolean; randomized: boolean; online: number; friends: number }
+export interface DhtInfo { running: boolean; bootstrapped: boolean; host: string; port: number; firewalled: boolean; randomized: boolean; online: number; friends: number; nodes?: number }
 export interface TorrentDebug { started: boolean; port: number; torrents: { name: string; peers: number; down: number; up: number; ready: boolean }[]; transcodeJobs: number }
 
 export interface DeveloperOptions {

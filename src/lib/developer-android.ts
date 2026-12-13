@@ -12,7 +12,7 @@ interface BackendReport {
   node: string; v8: string; arch: string; kernel: string; hostname: string; cpu: string; cores: number; cpuMhz: number;
   userData: string; logBytes: number; live: DeveloperLive;
 }
-interface DhtInfo { running: boolean; bootstrapped: boolean; host: string; port: number; firewalled: boolean; randomized: boolean; online: number; friends: number }
+interface DhtInfo { running: boolean; bootstrapped: boolean; host: string; port: number; firewalled: boolean; randomized: boolean; online: number; friends: number; nodes?: number }
 interface Storage { dir: string; total: number; buckets: Record<string, number>; free: number; disk: number }
 interface Crashes { list: { line: string; gpu: boolean }[]; gpuRestarts: number }
 

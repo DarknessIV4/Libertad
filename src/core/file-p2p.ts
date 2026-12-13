@@ -16,6 +16,14 @@ const MAX_SDP = 20000;
 // After a failed attempt the peer is served through the server for a while, then a new attempt is made. Short, because a
 // person who has just changed a setting (STUN, relay) or been asked to try again should not wait two minutes for it to count.
 const RETRY_MS = 30000;
+// A channel that is full and takes nothing for this long is dead (the path under it stopped); it is closed so pieces go another way
+// and a new connection is made, instead of the sender waiting on it for ever
+const STALL_MS = 12000;
+// ICE says "disconnected" when the path stopped answering. It often comes back, but not for ever
+const DISCONNECTED_MS = 8000;
+// A relayed connection is tried again as a direct one when a new transfer starts and it is at least this old (the NAT may let a
+// direct one through now, and a connection that was fast when it opened can end up on a relay after the network changed)
+const RELAY_RECHECK_MS = 60000;
 
 export interface P2PHost {
   config(): Promise<RTCConfiguration>;
@@ -44,6 +52,8 @@ interface Conn {
   open: boolean;
   born: number;
   last: number;
+  // Found by report(): the selected route goes through a relay (TURN), which is only as fast as that server
+  relayed: boolean;
   partial: Map<string, { bytes: Uint8Array; got: number }>;
 }
 
@@ -114,7 +124,7 @@ export class FileP2P {
     const dc = pc.createDataChannel('file', { negotiated: true, id: 0, ordered: true });
     dc.binaryType = 'arraybuffer';
     dc.bufferedAmountLowThreshold = LOW;
-    const c: Conn = { id: `c${nextConn++}`, peer, role, pc, dc, open: false, born: Date.now(), last: Date.now(), partial: new Map() };
+    const c: Conn = { id: `c${nextConn++}`, peer, role, pc, dc, open: false, born: Date.now(), last: Date.now(), relayed: false, partial: new Map() };
     const e = this.peers.get(peer) ?? {};
     this.peers.set(peer, e);
     const old = e[role];
@@ -138,6 +148,11 @@ export class FileP2P {
       // The reason goes to the console before the connection is closed (its statistics are gone after that)
       if (pc.connectionState === 'failed') void logIceFailure('[FileP2P]', pc, `${role}, person ${peer}`).finally(() => this.shut(c));
       else if (pc.connectionState === 'closed') this.shut(c);
+      else if (pc.connectionState === 'disconnected') {
+        // The path stopped answering. Chromium may find another one by itself; if it has not within a few seconds the connection is of no use,
+        // and one that stays open but carries nothing is worse than none: pieces would wait on it instead of taking the other road
+        setTimeout(() => { if (c.open && pc.connectionState === 'disconnected') this.shut(c); }, DISCONNECTED_MS);
+      }
     });
     // An attempt that goes nowhere is dropped, and the person is served through the server for a while
     setTimeout(() => {
@@ -166,7 +181,8 @@ export class FileP2P {
       if (!local) return;
       const via = `${local.candidateType}${local.relayProtocol ? `/${local.relayProtocol}` : `/${local.protocol}`} to ${remote?.candidateType ?? '?'}`;
       console.info(`[FileP2P] direct connection to ${c.peer} (${c.role}) via ${via}`);
-      if (local.candidateType === 'relay' || remote?.candidateType === 'relay') console.warn('[FileP2P] this connection is relayed, so it is only as fast as the relay server');
+      c.relayed = local.candidateType === 'relay' || remote?.candidateType === 'relay';
+      if (c.relayed) console.warn('[FileP2P] this connection is relayed, so it is only as fast as the relay server');
     } catch { /* stats unavailable */ }
   }
 
@@ -184,7 +200,13 @@ export class FileP2P {
 
   // We want pieces from this person: offer a connection
   async connect(peer: number, file: string): Promise<void> {
-    if (this.closed || !this.host.known(peer) || this.isOpen(peer) || this.peers.get(peer)?.out) return;
+    if (this.closed || !this.host.known(peer)) return;
+    // Only a connection that is open and direct (or young) is kept: a relayed one is replaced by a new try
+    const open = this.pick(peer);
+    if (open) {
+      if (!open.relayed || Date.now() - open.born < RELAY_RECHECK_MS) return;
+      this.shut(open);
+    } else if (this.peers.get(peer)?.out) return;
     if ((this.failedUntil.get(peer) ?? 0) > Date.now() || this.count() >= MAX_CONNS) return;
     let c: Conn | undefined;
     try {
@@ -266,7 +288,13 @@ export class FileP2P {
 
   // Pauses while the channel has plenty queued, so memory stays small and the limit is felt at once
   private async room(c: Conn): Promise<boolean> {
+    let stuck = 0;
+    let lastBuffered = c.dc.bufferedAmount;
     while (c.dc.readyState === 'open' && c.dc.bufferedAmount > HIGH) {
+      // Nothing has left the buffer for a long time: the path is dead although the channel still says open
+      if (c.dc.bufferedAmount < lastBuffered) stuck = 0;
+      else if (++stuck * 500 >= STALL_MS) { console.warn(`[FileP2P] connection to ${c.peer} carries nothing, closing it`); this.shut(c); return false; }
+      lastBuffered = c.dc.bufferedAmount;
       await new Promise<void>(resolve => {
         const done = () => { clearTimeout(timer); c.dc.removeEventListener('bufferedamountlow', done); resolve(); };
         const timer = setTimeout(done, 500);

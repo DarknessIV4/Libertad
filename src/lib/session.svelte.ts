@@ -393,8 +393,10 @@ export class Session {
       // Your picture, kept on this device (servers drop it when you leave unless you are registered)
       // Your banner, cards and avatar are announced in your description, and fetched from this computer
       Promise.all(SLOTS.map(s => OWN[s].loaded)).then(() => { if (live()) this.syncBanner(); });
-      // A description set before friends could see it is handed to them too
+      // The description is kept on this device. One that was only ever on a server is taken over once (before friends could
+      // see it); after that this device's description is what the server gets when you join, whatever it had before.
       p2p.adoptDescription(stripBanner(client.self?.comment ?? ''));
+      this.pushDescription();
       share.entered(this);
       thumbs.entered(this);
       textChannels.entered(this);
@@ -677,10 +679,28 @@ export class Session {
     this.connect(updated);
   }
 
-  // html comes from the rich editor, already sanitized XHTML. Only the text goes to the server: pictures never do.
+  // html comes from the rich editor, already sanitized XHTML. Only the text goes to a server: pictures never do.
+  // It is saved on this device first and then goes to every server you are on, friends, calls and groups (see Sessions.setDescription).
   setComment(html: string): void {
-    p2p.setDescription(stripBanner(html));
-    this.client?.setComment(stripBanner(html));
+    sessions.setDescription(html);
+  }
+
+  // Gives this server the description kept on this device, unless it already has exactly that
+  pushDescription(): void {
+    const client = this.client;
+    if (!client || this.status !== 'connected' || !client.self || !p2p.descriptionSet) return;
+    let want = p2p.description;
+    // The description kept here may be longer than this server takes (pictures count against its image limit): the server then
+    // gets it without the pictures, and with none at all when even the text is too long. Friends and groups always get all of it.
+    const { messageLength, imageMessageLength } = client.config;
+    const fits = (h: string) => { const max = /<img\b/i.test(h) ? imageMessageLength : messageLength; return !max || h.length <= max; };
+    if (!fits(want)) {
+      want = want.replace(/<img\b[^>]*>/gi, '');
+      if (!fits(want)) return;
+    }
+    // A long description is only announced by its hash: it cannot be compared, so it is sent again
+    if (!client.self.commentHash && stripBanner(client.self.comment ?? '') === want) return;
+    client.setComment(want);
   }
 
   // ─── Other people's banners and card backgrounds ────────────────────────────
@@ -1292,6 +1312,13 @@ class Sessions {
 
   byServer(id: string): Session | undefined {
     return this.list.find(s => s.server?.id === id);
+  }
+
+  // Your description for everywhere: saved on this device (friends, calls and groups get it from there), and written to every
+  // server you are on. Servers you join later get it as you join. Works with no server at all.
+  setDescription(html: string): void {
+    p2p.setDescription(stripBanner(html));
+    for (const s of this.list) s.pushDescription();
   }
 
   // Your picture for every server: saved here and sent to the ones you are on (null removes it)

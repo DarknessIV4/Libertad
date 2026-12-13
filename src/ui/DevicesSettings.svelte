@@ -36,6 +36,8 @@
     c.removed && `${c.removed} friend${c.removed === 1 ? '' : 's'} removed`,
     c.pictures && `${c.pictures} friend picture${c.pictures === 1 ? '' : 's'}`,
     c.addons && `${c.addons} add-on change${c.addons === 1 ? '' : 's'}`,
+    c.servers && `${c.servers} server change${c.servers === 1 ? '' : 's'}`,
+    c.groups && `${c.groups} group change${c.groups === 1 ? '' : 's'}`,
     c.profile && `${c.profile} profile picture${c.profile === 1 ? '' : 's'} or card${c.profile === 1 ? '' : 's'}`
   ].filter(Boolean).join(', ');
 
@@ -92,13 +94,14 @@
     <label class="check"><input type="checkbox" disabled={!devices.options.enabled} checked={devices.options.friends} onchange={e => devices.setOption('friends', e.currentTarget.checked)} /> Friends (new ones, and the ones you remove)</label>
     <label class="check indent"><input type="checkbox" disabled={!devices.options.enabled || !devices.options.friends} checked={devices.options.friendCards} onchange={e => devices.setOption('friendCards', e.currentTarget.checked)} /> Friends' profiles (their pictures and cards)</label>
     <label class="check"><input type="checkbox" disabled={!devices.options.enabled} checked={devices.options.addons} onchange={e => devices.setOption('addons', e.currentTarget.checked)} /> Add-Ons (torrent providers and updates provider; the newest change wins, removals too)</label>
+    <label class="check"><input type="checkbox" disabled={!devices.options.enabled} checked={devices.options.servers} onchange={e => devices.setOption('servers', e.currentTarget.checked)} /> Servers and groups (saved servers with their passwords, and saved groups; the newest change wins, removals too)</label>
   </div>
 </div>
 
 <div class="hfield head">
   <h3>Linked devices</h3>
   <Help>
-    <p>Devices you linked by scanning your identity's QR code. Linking keeps a permanent encrypted connection between them while Libertad is open on both. When both are connected, <strong>Sync</strong> brings what is new on either one to the other: profile pictures and cards, friends (also the ones you remove), your friends' pictures, and your add-ons (the newest change of each wins, removals too).</p>
+    <p>Devices you linked by scanning your identity's QR code. Linking keeps a permanent encrypted connection between them while Libertad is open on both. When both are connected, <strong>Sync</strong> brings what is new on either one to the other: profile pictures and cards, friends (also the ones you remove), your friends' pictures, your add-ons, and your saved servers and groups (the newest change of each wins, removals too). Group messages are not copied: members share them as before.</p>
     <p>Removing a friend deletes everything kept about them (their pictures, cards and friend code) and, at the next sync, on your linked devices too, unless you added them again after. A profile picture or card is taken from the device that changed it last.</p>
   </Help>
 </div>

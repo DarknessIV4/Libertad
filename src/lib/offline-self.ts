@@ -1,6 +1,7 @@
 import { store } from './settings.svelte.ts';
 import { identities } from './identities.svelte.ts';
 import { OWN } from './banner.svelte.ts';
+import { p2p } from './p2p.svelte.ts';
 import { isVideoMime } from '../core/banner.ts';
 import type { User } from '../core/client.ts';
 
@@ -24,6 +25,6 @@ export function offlineUser(): User {
   return {
     session: OFFLINE_SESSION, name: offlineName(), userId: null, channelId: 0,
     mute: false, deaf: false, suppress: false, selfMute: false, selfDeaf: false, prioritySpeaker: false, recording: false,
-    comment: '', commentHash: null, texture: null, textureHash: null, hash: ''
+    comment: p2p.description, commentHash: null, texture: null, textureHash: null, hash: ''
   };
 }

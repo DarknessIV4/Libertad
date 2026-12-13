@@ -11,6 +11,13 @@
 //   kick    removes a person from the group (they can be invited again)
 //   ban     removes a person for good: nobody's computer lets them back in until an unban
 //   unban   takes a ban back
+//   orderChannels  puts the channels in an order (the whole list of their ids); it needs the power "editChannels" too
+//   A chat channel can be made under a voice channel (parent): it is the chat shown in the middle while in that call
+//   renameChannel / delChannel  change or remove a channel; they need the power "editChannels". A removed channel stays removed (its id is not made again)
+//   channel adds a channel (a chat or a voice one) to the group; it needs the power "createChannels".
+//   The group's own Call and Chat are channels like the others: they have ids of their own (HOME_VOICE, HOME_TEXT) that renameChannel, delChannel,
+//   orderChannels and a chat's parent can name, and they need the same powers. On the wire and on disk their messages and calls still carry no
+//   channel ('' as it always was), so nothing made before this changes. A group always keeps at least one voice channel and one chat channel.
 //
 // Every entry is signed with its author's call key. What the group's rules are now is not stored: it is worked out from the entries in
 // order of time (foldRoles), and an entry counts only when its author was allowed to make it at that point. Every computer that holds the same
@@ -20,28 +27,55 @@
 // that is as high as their own, nor give a power they do not have themselves; the owner is above all of it. Everybody also has the role
 // "everyone" (id below), which holds what every member may do, and sits under all others.
 //
+// Mentions of roles: "@Role" (or "@everyone" / "@all", the role everybody has) in a message calls everybody who has the role. Whoever has the power
+// "mentionRoles" may do it, and a role can also be set so that people standing below it may not (mentionable: off) or may (on) mention it; the ones
+// who stand as high as the role, or higher, and the owner, always may. A mention of a person ("@Name") needs nothing.
+//
 // A group that has no owner (made before roles) works as it always did: any member can invite; nobody can mute, deafen, kick or ban.
 import { cleanCallKey, cleanMemberName, decodeJson } from './group-wire.ts';
 
-export const PERMS = ['invite', 'muteDeafen', 'kick', 'ban', 'createRoles', 'editRoles'] as const;
+export const PERMS = ['invite', 'muteDeafen', 'kick', 'ban', 'createRoles', 'editRoles', 'mentionRoles', 'createChannels', 'editChannels'] as const;
 export type GroupPerm = typeof PERMS[number];
 export const EVERYONE = 'everyone';
 export const MAX_ROLES = 24;
 export const MAX_ROLE_ENTRIES = 1500;
 export const MAX_ROLE_NAME = 24;
+export const MAX_CHANNELS = 32;
+// The group's own Call and Chat: the ids they go by in the entries above (a message or a call in them carries no channel at all, '')
+export const HOME_VOICE = '0000ca11';
+export const HOME_TEXT = '0000c4a7';
+export const HOME_NAMES = { voice: 'Call', text: 'Chat' } as const;
+export const isHome = (id: string): boolean => id === HOME_VOICE || id === HOME_TEXT;
+export const homeId = (kind: 'text' | 'voice'): string => (kind === 'voice' ? HOME_VOICE : HOME_TEXT);
+// The channel a message or a call names ('' is the group's own), as the id the rules know it by
+export const channelKey = (ch: string | undefined, kind: 'text' | 'voice'): string => ch || homeId(kind);
+// The other way: the id the rules know a channel by, as a message or a call carries it
+export const wireChannel = (id: string): string => (isHome(id) ? '' : id);
+export const MAX_CHANNEL_NAME = 24;
 // A moderation command (mute, deafen, remove from the call) is only taken while it is this fresh
 export const MOD_WINDOW_MS = 5 * 60 * 1000;
 
-export interface GroupRole { id: string; name: string; color: string; perms: GroupPerm[]; pos: number }
+// mentionable: people who stand below this role may mention it too (off: only the ones as high as it, or higher, may). Never set on "everyone".
+export interface GroupRole { id: string; name: string; color: string; perms: GroupPerm[]; pos: number; mentionable: boolean }
 
 export type RoleBody =
   | { k: 'owner' }
-  | { k: 'role'; role: string; name: string; color: string; perms: GroupPerm[]; pos: number }
+  | { k: 'role'; role: string; name: string; color: string; perms: GroupPerm[]; pos: number; mentionable?: boolean }
   | { k: 'delRole'; role: string }
   | { k: 'assign'; who: string; roles: string[] }
   | { k: 'kick'; who: string }
   | { k: 'ban'; who: string; name: string }
-  | { k: 'unban'; who: string };
+  | { k: 'unban'; who: string }
+  | { k: 'channel'; id: string; name: string; kind: ChannelKind; parent?: string }
+  | { k: 'orderChannels'; ids: string[] }
+  | { k: 'renameChannel'; id: string; name: string }
+  | { k: 'delChannel'; id: string };
+export type ChannelKind = 'text' | 'voice';
+export const CHANNEL_KINDS: readonly ChannelKind[] = ['text', 'voice'];
+// A channel of the group, apart from the always-there Call and Chat (whose id is '')
+// parent: for a chat channel, the voice channel it belongs to (its chat, shown in the middle while in that call)
+// home: the group's own Call or Chat (only in what the page is shown)
+export interface GroupChannel { id: string; name: string; kind: ChannelKind; at: number; parent?: string; home?: true }
 export type RoleUnsigned = RoleBody & { by: string; at: number };
 export type RoleEntry = RoleUnsigned & { sig: string };
 export type RoleKind = RoleBody['k'];
@@ -54,21 +88,31 @@ const COLOR = /^#[0-9a-f]{6}$/i;
 const SIG = /^[0-9a-f]{128}$/;
 // eslint-disable-next-line no-control-regex
 export const cleanRoleName = (v: unknown): string => typeof v === 'string' ? v.replace(/[\u0000-\u001f\u007f]/g, '').trim().slice(0, MAX_ROLE_NAME) : '';
+// eslint-disable-next-line no-control-regex
+export const cleanChannelName = (v: unknown): string => typeof v === 'string' ? v.replace(/[\u0000-\u001f\u007f]/g, '').trim().slice(0, MAX_CHANNEL_NAME) : '';
+// A channel id is 8 hex characters, like a role's. '' is the group's own Call or Chat.
+export const cleanChannelId = (v: unknown): string => typeof v === 'string' && ROLE_ID.test(v) ? v : '';
 export const cleanRoleId = (v: unknown): string => typeof v === 'string' && (ROLE_ID.test(v) || v === EVERYONE) ? v : '';
 export const cleanPerms = (v: unknown): GroupPerm[] => Array.isArray(v) ? PERMS.filter(p => v.includes(p)) : [];
 const cleanAt = (v: unknown): number => typeof v === 'number' && Number.isFinite(v) && v > 0 && v < 8.64e15 ? Math.floor(v) : 0;
-const cleanPos = (v: unknown): number | null => typeof v === 'number' && Number.isFinite(v) && Math.abs(v) < 1e9 ? v : null;
+// 1e9 included: the role everybody has is signed with it (a position nobody reads), and an entry with it was being refused when it came in off the wire or off the disk
+const cleanPos = (v: unknown): number | null => typeof v === 'number' && Number.isFinite(v) && Math.abs(v) <= 1e9 ? v : null;
 
 // What the author signs: a fixed layout, so every computer checks the same bytes
 export function entryBytes(groupId: string, e: RoleUnsigned): Uint8Array {
   let rest: unknown[];
   switch (e.k) {
     case 'owner': rest = []; break;
-    case 'role': rest = [e.role, e.name, e.color, e.perms, e.pos]; break;
+    // mentionable is part of what is signed only when it is on: the entries made before it existed (and the ones with it off) keep the bytes they were signed over
+    case 'role': rest = [e.role, e.name, e.color, e.perms, e.pos, ...(e.mentionable ? [true] : [])]; break;
     case 'delRole': rest = [e.role]; break;
     case 'assign': rest = [e.who, e.roles]; break;
     case 'kick': case 'unban': rest = [e.who]; break;
     case 'ban': rest = [e.who, e.name]; break;
+    case 'channel': rest = e.parent ? [e.id, e.name, e.kind, e.parent] : [e.id, e.name, e.kind]; break;
+    case 'orderChannels': rest = [e.ids]; break;
+    case 'renameChannel': rest = [e.id, e.name]; break;
+    case 'delChannel': rest = [e.id]; break;
   }
   return new TextEncoder().encode(`libertad/group/roles/v1\n${JSON.stringify([groupId, e.k, e.by, e.at, ...rest])}`);
 }
@@ -87,8 +131,9 @@ export function parseEntry(o: unknown): RoleEntry | null {
       const role = cleanRoleId(r.role), name = cleanRoleName(r.name), pos = cleanPos(r.pos);
       if (!role || pos === null || typeof r.color !== 'string' || !COLOR.test(r.color)) return null;
       if (role !== EVERYONE && !name) return null;
+      if (r.mentionable !== undefined && typeof r.mentionable !== 'boolean') return null;
       if (!Array.isArray(r.perms) || r.perms.length > PERMS.length || r.perms.some(p => !(PERMS as readonly unknown[]).includes(p))) return null;
-      return { k: 'role', role, name: role === EVERYONE ? '' : name, color: r.color.toLowerCase(), perms: cleanPerms(r.perms), pos, ...head };
+      return { k: 'role', role, name: role === EVERYONE ? '' : name, color: r.color.toLowerCase(), perms: cleanPerms(r.perms), pos, ...(role !== EVERYONE && r.mentionable === true ? { mentionable: true } : {}), ...head };
     }
     case 'delRole': { const role = cleanRoleId(r.role); return role && role !== EVERYONE ? { k: 'delRole', role, ...head } : null; }
     case 'assign': {
@@ -100,6 +145,21 @@ export function parseEntry(o: unknown): RoleEntry | null {
     }
     case 'kick': case 'unban': { const who = cleanCallKey(r.who); return who ? { k: r.k, who, ...head } : null; }
     case 'ban': { const who = cleanCallKey(r.who); return who ? { k: 'ban', who, name: cleanMemberName(r.name), ...head } : null; }
+    case 'orderChannels': {
+      if (!Array.isArray(r.ids) || r.ids.length > MAX_CHANNELS + 2) return null;
+      const ids = r.ids.map(cleanChannelId);
+      return ids.every(Boolean) && new Set(ids).size === ids.length ? { k: 'orderChannels', ids, ...head } : null;
+    }
+    case 'renameChannel': { const id = cleanChannelId(r.id), name = cleanChannelName(r.name); return id && name ? { k: 'renameChannel', id, name, ...head } : null; }
+    case 'delChannel': { const id = cleanChannelId(r.id); return id ? { k: 'delChannel', id, ...head } : null; }
+    case 'channel': {
+      const id = cleanChannelId(r.id), name = cleanChannelName(r.name);
+      const parent = r.parent === undefined ? '' : cleanChannelId(r.parent);
+      if (r.parent !== undefined && !parent) return null;
+      // The group's own Call and Chat are there from the start: nobody makes a channel with their ids
+      if (isHome(id)) return null;
+      return id && name && (CHANNEL_KINDS as readonly unknown[]).includes(r.kind) ? { k: 'channel', id, name, kind: r.kind as ChannelKind, ...(parent && { parent }), ...head } : null;
+    }
   }
   return null;
 }
@@ -125,12 +185,31 @@ export interface RolesState {
   banned: Map<string, { at: number; name: string }>;
   // When each person was last kicked (a ban counts as a kick)
   kicked: Map<string, number>;
+  // The channels made, by id
+  channels: Map<string, GroupChannel>;
+  // The channels that were removed (their messages are not taken any more, and the id is not used again)
+  goneChannels: Set<string>;
+  // The order the channels were last put in (ids, the group's own Call and Chat among them; channels not in it come after, in the order they were made)
+  order: string[];
+  // The names the group's own Call and Chat were given (by their ids); one that was never renamed is not in it. A removed one is in goneChannels.
+  homeNames: Map<string, string>;
   // The entries that counted
   ok: Set<string>;
 }
 
-const everyoneRole = (): GroupRole => ({ id: EVERYONE, name: 'everyone', color: '#99aab5', perms: [], pos: Infinity });
-export const emptyRoles = (): RolesState => ({ owner: '', roles: new Map([[EVERYONE, everyoneRole()]]), assign: new Map(), banned: new Map(), kicked: new Map(), ok: new Set() });
+const everyoneRole = (): GroupRole => ({ id: EVERYONE, name: 'everyone', color: '#99aab5', perms: [], pos: Infinity, mentionable: false });
+export const emptyRoles = (): RolesState => ({ owner: '', roles: new Map([[EVERYONE, everyoneRole()]]), assign: new Map(), banned: new Map(), kicked: new Map(), channels: new Map(), goneChannels: new Set(), order: [], homeNames: new Map(), ok: new Set() });
+
+// The group's own Call or Chat, while it is there
+export const homeAlive = (st: RolesState, id: string): boolean => isHome(id) && !st.goneChannels.has(id);
+// A channel that is there (the group's own Call and Chat included): its kind
+export function kindOf(st: RolesState, id: string): ChannelKind | null {
+  if (isHome(id)) return homeAlive(st, id) ? (id === HOME_VOICE ? 'voice' : 'text') : null;
+  return st.channels.get(id)?.kind ?? null;
+}
+// How many channels of this kind are there, the group's own included (a chat made for a voice channel counts: it can be written in as well)
+export const standing = (st: RolesState, kind: ChannelKind): number =>
+  (homeAlive(st, homeId(kind)) ? 1 : 0) + [...st.channels.values()].filter(c => c.kind === kind).length;
 
 // What a person may do. The owner may do everything; in a group with no owner only the old rule stands (any member can invite).
 export function permsOf(st: RolesState, key: string): Set<GroupPerm> {
@@ -197,7 +276,7 @@ function apply(st: RolesState, e: RoleEntry): boolean {
       if (!old) {
         if (!me.has('createRoles') || st.roles.size - 1 >= MAX_ROLES || !below(e.pos) || !subset(e.perms, me)) return false;
       } else if (!me.has('editRoles') || !below(old.pos) || !below(e.pos) || !subset(e.perms.filter(p => !old.perms.includes(p)), me)) return false;
-      st.roles.set(e.role, { id: e.role, name: e.name, color: e.color, perms: e.perms, pos: e.pos });
+      st.roles.set(e.role, { id: e.role, name: e.name, color: e.color, perms: e.perms, pos: e.pos, mentionable: e.mentionable === true });
       return true;
     }
     case 'delRole': {
@@ -208,7 +287,8 @@ function apply(st: RolesState, e: RoleEntry): boolean {
       return true;
     }
     case 'assign': {
-      if (!me.has('editRoles') || e.who === st.owner || !isOwner && !(rankOf(st, e.who) > rank)) return false;
+      // Nobody touches the owner's roles but the owner: giving themselves a role changes none of their powers (they have them all and stand above everyone)
+      if (!me.has('editRoles') || (e.who === st.owner && !isOwner) || !isOwner && !(rankOf(st, e.who) > rank)) return false;
       const was = st.assign.get(e.who) ?? [];
       // Every role that is given or taken has to be one the author is above, and has to exist
       for (const id of e.roles) if (!st.roles.has(id)) return false;
@@ -223,12 +303,120 @@ function apply(st: RolesState, e: RoleEntry): boolean {
       if (e.k === 'ban') st.banned.set(e.who, { at: e.at, name: e.name });
       return true;
     }
+    case 'channel': {
+      if (!me.has('createChannels') || st.channels.has(e.id) || st.goneChannels.has(e.id) || st.channels.size >= MAX_CHANNELS) return false;
+      // Under a voice channel: only a chat channel, only one for each voice channel
+      if (isHome(e.id)) return false;
+      if (e.parent && (e.kind !== 'text' || kindOf(st, e.parent) !== 'voice' || [...st.channels.values()].some(c => c.parent === e.parent))) return false;
+      st.channels.set(e.id, { id: e.id, name: e.name, kind: e.kind, at: e.at, ...(e.parent && { parent: e.parent }) });
+      return true;
+    }
+    case 'orderChannels': {
+      if (!me.has('editChannels')) return false;
+      // Only channels that are there count (ids of removed ones, or unknown, are left out), each once
+      st.order = [...new Set(e.ids)].filter(id => kindOf(st, id) !== null);
+      return true;
+    }
+    case 'renameChannel': {
+      if (isHome(e.id)) {
+        if (!homeAlive(st, e.id) || !me.has('editChannels')) return false;
+        st.homeNames.set(e.id, e.name);
+        return true;
+      }
+      const old = st.channels.get(e.id);
+      if (!old || !me.has('editChannels')) return false;
+      st.channels.set(e.id, { ...old, name: e.name });
+      return true;
+    }
+    case 'delChannel': {
+      const kind = kindOf(st, e.id);
+      if (!kind || !me.has('editChannels')) return false;
+      // The last channel of a kind stays
+      if (standing(st, kind) < 2) return false;
+      if (isHome(e.id)) {
+        st.homeNames.delete(e.id);
+        st.goneChannels.add(e.id);
+        st.order = st.order.filter(x => x !== e.id);
+        for (const [k, c] of st.channels) if (c.parent === e.id) st.channels.set(k, { id: c.id, name: c.name, kind: c.kind, at: c.at });
+        return true;
+      }
+      st.channels.delete(e.id);
+      st.goneChannels.add(e.id);
+      // A chat under a voice channel that goes stays, as a chat channel of its own
+      for (const [k, c] of st.channels) if (c.parent === e.id) st.channels.set(k, { id: c.id, name: c.name, kind: c.kind, at: c.at });
+      return true;
+    }
     case 'unban': {
       if (!me.has('ban') || !st.banned.has(e.who) || e.who === e.by) return false;
       st.banned.delete(e.who);
       return true;
     }
   }
+}
+
+// ─── The channel list, for the page ───────────────────────────────────────────
+
+// The same list the page draws, with the group's own Call and Chat among the others. Pure (no imports of the page), so the stores can use it.
+// The channels that stand on their own, of one kind, in the order shown; a chat under a voice channel is not among them (see chatOf).
+export function viewRows(v: GroupRolesView | undefined, kind: ChannelKind): GroupChannel[] {
+  const home = v ? v.home[kind] : { name: HOME_NAMES[kind], gone: false };
+  const own: GroupChannel[] = home.gone ? [] : [{ id: homeId(kind), name: home.name, kind, at: 0, home: true }];
+  const rows = [...own, ...(v?.channels ?? []).filter(c => c.kind === kind && !c.parent)];
+  const at = (id: string): number => { const i = v?.order.indexOf(id) ?? -1; return i < 0 ? Number.MAX_SAFE_INTEGER : i; };
+  return rows.sort((a, b) => at(a.id) - at(b.id));
+}
+// All the channels that stand on their own, voice and chat together, in the order they are shown (they can be put in any order among each other)
+export function viewAllRows(v: GroupRolesView | undefined): GroupChannel[] {
+  const at = (id: string): number => { const i = v?.order.indexOf(id) ?? -1; return i < 0 ? Number.MAX_SAFE_INTEGER : i; };
+  return [...viewRows(v, 'voice'), ...viewRows(v, 'text')].sort((a, b) => at(a.id) - at(b.id));
+}
+// A channel by the id the page holds it by: how a message or a call names it ('' is the group's own Call or Chat)
+export const viewChannel = (v: GroupRolesView | undefined, wire: string, kind: ChannelKind): GroupChannel | undefined =>
+  wire ? v?.channels.find(c => c.id === wire && c.kind === kind) : viewRows(v, kind).find(c => c.home);
+// The channel to take when the one asked for is gone: '' (the group's own) while it is there, else the first one shown
+// (a chat made for a voice channel is taken when nothing else of the kind is left)
+export const viewFallback = (v: GroupRolesView | undefined, kind: ChannelKind): string => {
+  const rows = viewRows(v, kind);
+  if (rows.some(c => c.home)) return '';
+  return wireChannel(rows[0]?.id ?? v?.channels.find(c => c.kind === kind)?.id ?? '');
+};
+// The chat that belongs to a voice channel (the voice channel as a message or a call names it)
+export const viewChatUnder = (v: GroupRolesView | undefined, voiceWire: string): GroupChannel | undefined =>
+  v?.channels.find(c => c.kind === 'text' && c.parent === channelKey(voiceWire, 'voice'));
+
+// ─── Mentions ─────────────────────────────────────────────────────────────────
+
+// May this person mention this role in a message (the role "everyone" is what "@everyone" and "@all" call)? A group with no owner has no roles:
+// there everybody may call everybody, as on a server. Otherwise the power "mentionRoles" is needed, and for a role other than "everyone" either
+// the role is mentionable, or the person stands as high as the role (holds it, or a higher one) or is the owner.
+export function mayMentionRole(st: RolesState, by: string, role: string): boolean {
+  if (!st.owner) return role === EVERYONE;
+  if (by === st.owner) return st.roles.has(role);
+  const r = st.roles.get(role);
+  if (!r || !can(st, by, 'mentionRoles')) return false;
+  return role === EVERYONE || r.mentionable || rankOf(st, by) <= r.pos;
+}
+
+// The same, from what the page holds (GroupRolesView)
+export function viewPerms(v: GroupRolesView, key: string): Set<GroupPerm> {
+  if (!v.owner) return new Set<GroupPerm>(['invite']);
+  if (key === v.owner) return new Set(PERMS);
+  const out = new Set<GroupPerm>(v.roles.find(r => r.id === EVERYONE)?.perms ?? []);
+  for (const id of v.assign[key] ?? []) for (const p of v.roles.find(r => r.id === id)?.perms ?? []) out.add(p);
+  return out;
+}
+export function viewRank(v: GroupRolesView, key: string): number {
+  if (v.owner && key === v.owner) return -Infinity;
+  let best = Infinity;
+  for (const id of v.assign[key] ?? []) { const r = v.roles.find(x => x.id === id); if (r && r.pos < best) best = r.pos; }
+  return best;
+}
+export function mayMentionRoleView(v: GroupRolesView | undefined, by: string, role: string): boolean {
+  if (!v || !v.owner) return role === EVERYONE;
+  if (by === v.owner) return v.roles.some(r => r.id === role);
+  const r = v.roles.find(x => x.id === role);
+  if (!r || !viewPerms(v, by).has('mentionRoles')) return false;
+  return role === EVERYONE || r.mentionable || viewRank(v, by) <= r.pos;
 }
 
 // ─── Entries held, and what a new one would do ────────────────────────────────
@@ -291,8 +479,28 @@ export interface GroupRolesView {
   me: { owner: boolean; perms: GroupPerm[]; rank: number | null };
   // How high each person stands (null: no role at all), for the people whose rank is not null
   ranks: Record<string, number>;
+  // The channels made, in the order they were made (not the group's own Call and Chat: see home)
+  channels: GroupChannel[];
+  // The group's own Call and Chat: the name each goes by now, and whether it was removed
+  home: { voice: { name: string; gone: boolean }; text: { name: string; gone: boolean } };
+  // Every channel that is there, the group's own Call and Chat among them, in the order they are shown (ids)
+  order: string[];
 }
 const rankOut = (r: number): number | null => r === Infinity ? null : r === -Infinity ? -1e9 : r;
+
+// Where a channel stands in the last order that was set (channels that are not in it come after)
+const rankCh = (st: RolesState, c: GroupChannel): number => { const i = st.order.indexOf(c.id); return i < 0 ? Number.MAX_SAFE_INTEGER : i; };
+
+// Where the group's own Call and Chat stand when no order was ever set: before the channels people made (a Call, then a Chat)
+// Never put in an order: the voice channels, then the chat channels (the group's own first in each); once an order was set, the channels made
+// after it come at the end in the order they were made
+const rankAny = (st: RolesState, id: string): number => {
+  const i = st.order.indexOf(id);
+  if (i >= 0) return i;
+  const text = id === HOME_TEXT || st.channels.get(id)?.kind === 'text';
+  if (!st.order.length) return (text ? 2e6 : 1e6) + (isHome(id) ? -1 : 0);
+  return isHome(id) ? -2 + (id === HOME_TEXT ? 1 : 0) : Number.MAX_SAFE_INTEGER;
+};
 
 export function rolesView(st: RolesState, self: string): GroupRolesView {
   const custom = [...st.roles.values()].filter(r => r.id !== EVERYONE).sort((a, b) => a.pos - b.pos);
@@ -305,6 +513,13 @@ export function rolesView(st: RolesState, self: string): GroupRolesView {
     assign: Object.fromEntries(st.assign),
     banned: [...st.banned].map(([key, b]) => ({ key, ...b })).sort((a, b) => b.at - a.at),
     me: { owner: !!st.owner && st.owner === self, perms: [...permsOf(st, self)], rank: rankOut(rankOf(st, self)) },
-    ranks
+    ranks,
+    channels: [...st.channels.values()].sort((a, b) => rankCh(st, a) - rankCh(st, b) || a.at - b.at || (a.id < b.id ? -1 : 1)),
+    home: {
+      voice: { name: st.homeNames.get(HOME_VOICE) || HOME_NAMES.voice, gone: st.goneChannels.has(HOME_VOICE) },
+      text: { name: st.homeNames.get(HOME_TEXT) || HOME_NAMES.text, gone: st.goneChannels.has(HOME_TEXT) }
+    },
+    order: [...[HOME_VOICE, HOME_TEXT].filter(id => homeAlive(st, id)), ...st.channels.keys()]
+      .sort((a, b) => rankAny(st, a) - rankAny(st, b) || ((st.channels.get(a)?.at ?? 0) - (st.channels.get(b)?.at ?? 0)) || (a < b ? -1 : 1))
   };
 }

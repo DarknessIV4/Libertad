@@ -18,6 +18,7 @@
   import { ownBanner, ownProfile, ownAvatar, OWN } from '../lib/banner.svelte.ts';
   import { OFFLINE_SESSION, offlineUser, offlineAvatar } from '../lib/offline-self.ts';
   import MediaFill from './MediaFill.svelte';
+  import { confirmLinks } from '../lib/confirm-link.ts';
   import { bgPause } from '../lib/still.svelte.ts';
   import { imageEditor, EDITABLE_OR_GIF } from '../lib/image-editor.svelte.ts';
 
@@ -35,9 +36,11 @@
   const hue = $derived([...(user?.name ?? '')].reduce((h, c) => (h * 31 + c.charCodeAt(0)) >>> 0, 7) % 360);
 
   // The description comes later when the server only announced its hash
-  $effect(() => { if (user?.commentHash && !user.comment) session.loadComment(user.session); });
-  const comment = $derived(user?.comment ? renderIncoming(stripBanner(user.comment), store.trustedHosts).html : '');
-  const pending = $derived(!!user?.commentHash && !user.comment);
+  // Yours is the one kept on this device (the same on every server, offline, and for friends); others' come from the server
+  $effect(() => { if (!isSelf && user?.commentHash && !user.comment) session.loadComment(user.session); });
+  const descText = $derived(isSelf ? p2p.description : user?.comment ?? '');
+  const comment = $derived(descText ? renderIncoming(stripBanner(descText), store.trustedHosts).html : '');
+  const pending = $derived(!isSelf && !!user?.commentHash && !user.comment);
 
   // A banner too big for a description is fetched from its owner (within the limit in Settings)
   $effect(() => {
@@ -320,7 +323,7 @@
   let draftDesc = $state('');
   $effect(() => { void open; editingDesc = false; });
   function startDescEdit() {
-    const doc = new DOMParser().parseFromString(stripBanner(user?.comment ?? '').replace(/<br\s*\/?>/gi, '\n'), 'text/html');
+    const doc = new DOMParser().parseFromString(stripBanner(descText).replace(/<br\s*\/?>/gi, '\n'), 'text/html');
     draftDesc = (doc.body.textContent ?? '').trim();
     editingDesc = true;
   }
@@ -372,9 +375,7 @@
       {/if}
 
       <div class="box">
-        {#if offline}
-          <p class="dim">Your description is kept by each server. Connect to one to edit it. Your picture and banner are saved here and shown wherever you connect.</p>
-        {:else}
+        {#if !offline}
         <h4>In channel</h4>
         <p class="where"><Icon name="channel" size={14} /><span>{channelName}</span></p>
         {#if sharing}
@@ -382,6 +383,7 @@
         {/if}
         {#if user && session.watchTogether[user.session]}
           <p class="where live"><Icon name="watch" size={14} /><span>Hosting watch together: {session.watchTogether[user.session].title}</span></p>
+        {/if}
         {/if}
         <div class="desc-area">
           <div class="dhead">
@@ -398,14 +400,21 @@
             <textarea class="desc-input" rows="3" bind:value={draftDesc} use:focusNow maxlength="2000" placeholder="Tell people about yourself"
               onkeydown={e => { if (e.key === 'Enter' && !e.shiftKey) { e.preventDefault(); saveDesc(); } }}></textarea>
           {:else if comment}
-            <div class="html">{@html comment}</div>
+            {#if isSelf}
+              <div class="html editable" use:confirmLinks role="button" tabindex="0" title="Click to edit" onclick={e => { if (!(e.target as Element).closest('a')) startDescEdit(); }}
+                onkeydown={e => { if (e.key === 'Enter' && e.target === e.currentTarget) startDescEdit(); }}>{@html comment}</div>
+            {:else}
+              <div class="html" use:confirmLinks>{@html comment}</div>
+            {/if}
           {:else if pending}
             <p class="dim">Loading...</p>
           {:else}
-            <p class="dim">{isSelf ? 'You have no description yet.' : 'No description.'}</p>
+            <p class="dim">{isSelf ? 'You have no description yet. Click the pen to write one.' : 'No description.'}</p>
+          {/if}
+          {#if isSelf && editingDesc}
+            <p class="dim keep">Saved on this device. It is shown to friends, in groups and calls, and put on every server you join.</p>
           {/if}
         </div>
-        {/if}
       </div>
 
       {#if error}<p class="error">{error}</p>{/if}
@@ -495,4 +504,6 @@
   .btn.icon { padding: 8px 10px; }
   @keyframes pop { from { opacity: 0; transform: var(--from, none); } }
   @keyframes up { from { transform: translateY(24px); opacity: 0; } }
+  .html.editable { cursor: text; }
+  .keep { margin: 4px 0 0; font-size: 12px; }
 </style>

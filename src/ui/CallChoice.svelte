@@ -3,6 +3,8 @@
   import Icon from './Icon.svelte';
   import { groups } from '../lib/groups.svelte.ts';
   import { callOrJoin, callDefault, setCallDefault, type CallMode } from '../lib/group-actions.ts';
+  import { callInChannel, channelName } from '../lib/group-helpers.ts';
+  import { ui } from '../lib/ui.svelte.ts';
 
   // How to start a call in a saved group: Call Everyone (rings the members who are online) or Start Call (only you are in it, nobody is
   // rung; the others see it is on and can join). The switch beside each one makes it the default, so Start call does it straight away;
@@ -12,12 +14,14 @@
   const g = $derived(groups.byId(id));
   const def = $derived(callDefault());
   // The group is gone, or a call is on already (starting one is no longer the question)
-  $effect(() => { if (!g || g.call) onclose(); });
+  const ch = ui.callChoiceCh;
+  const chName = $derived(ch ? channelName(g, 'voice', ch) : '');
+  $effect(() => { if (!g || callInChannel(g, ch)) onclose(); });
 
   function pick(mode: CallMode) {
     const group = g;
     onclose();
-    if (group) void callOrJoin(group, mode);
+    if (group) void callOrJoin(group, mode, ch);
   }
   const toggle = (mode: CallMode) => setCallDefault(def === mode ? '' : mode);
 
@@ -28,7 +32,7 @@
 </script>
 
 {#if g}
-<Modal title="Start a call in {g.name}" {onclose} width={440}>
+<Modal title="Start a call in {chName ? `${g.name} / ${chName}` : g.name}" {onclose} width={440}>
   <ul class="opts">
     {#each OPTIONS as o (o.mode)}
       <li>

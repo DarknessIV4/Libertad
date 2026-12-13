@@ -123,9 +123,11 @@ export async function relayIce(address: string): Promise<RTCIceServer[]> {
 
 export async function iceServers(): Promise<RTCIceServer[]> {
   const stun = store.settings.stunServer.trim();
-  // Empty contacts nobody, as the setting says. With one chosen, backup servers are asked too (unless turned off), so a
-  // network that blocks one STUN server does not leave the connection without a public address.
-  const chosen: RTCIceServer[] = stunList(stun, store.settings.stunBackup !== false).map(urls => ({ urls }));
+  // Empty contacts nobody, as the setting says. Connections ask only the chosen server: behind a router that gives every
+  // destination its own port (symmetric NAT) a connection that asks many STUN servers at once reports no public address at all,
+  // while one server alone does (seen with 10 servers: 0 srflx candidates, so nothing connected). The backup servers are only
+  // used by the STUN test (Settings, Developer), to say which ones this network lets through.
+  const chosen: RTCIceServer[] = stunList(stun, false).map(urls => ({ urls }));
   // A Libertad relay server adds its STUN and its relay, which takes over by itself when no direct
   // connection comes up (mobile and company networks). It is the one set in Settings.
   const relay = store.settings.relayServer.trim();
@@ -155,9 +157,17 @@ export const GATHER_MS = 3000;
 // gathering to be complete can take the whole GATHER_MS when one server or network interface is
 // slow, and that wait happens twice (offer and answer) before any picture is sent.
 export const GRACE_MS = 350;
+// Candidates are not trickled: whatever has not been found when the description goes out is lost for the whole connection. A relay
+// (TURN) address takes a round trip or two to allocate, much longer than a STUN answer, so after the first public address the
+// description waited only 350 ms and the relay route was missing whenever the STUN server answered first. Which of the two came first
+// was a matter of luck, so a connection that needed the relay (a router that gives each destination its own port) came up "sometimes".
+// With a relay server in the settings the description now waits for its address as well, up to this long.
+export const RELAY_GRACE_MS = 1800;
+const usesTurn = (pc: RTCPeerConnection) => (pc.getConfiguration().iceServers ?? []).some(s => [s.urls].flat().some(u => /^turns?:/i.test(u)));
 export function gathered(pc: RTCPeerConnection, ms = GATHER_MS): Promise<void> {
   if (pc.iceGatheringState === 'complete') return Promise.resolve();
   const relayOnly = pc.getConfiguration().iceTransportPolicy === 'relay';
+  const wantRelay = usesTurn(pc);
   return new Promise(resolve => {
     let grace: ReturnType<typeof setTimeout> | undefined;
     const done = () => {
@@ -169,10 +179,16 @@ export function gathered(pc: RTCPeerConnection, ms = GATHER_MS): Promise<void> {
     const check = () => { if (pc.iceGatheringState === 'complete') done(); };
     const onCandidate = (e: RTCPeerConnectionIceEvent) => {
       const type = e.candidate?.type;
-      if (grace || !(type === 'relay' || (type === 'srflx' && !relayOnly))) return;
-      grace = setTimeout(done, GRACE_MS);
+      if (type === 'relay') {
+        // The slowest address has come: only a moment for the rest
+        clearTimeout(grace);
+        grace = setTimeout(done, GRACE_MS);
+        return;
+      }
+      if (grace || !(type === 'srflx' && !relayOnly)) return;
+      grace = setTimeout(done, wantRelay ? RELAY_GRACE_MS : GRACE_MS);
     };
-    const timer = setTimeout(done, ms);
+    const timer = setTimeout(done, wantRelay ? Math.max(ms, RELAY_GRACE_MS + 1000) : ms);
     pc.addEventListener('icegatheringstatechange', check);
     pc.addEventListener('icecandidate', onCandidate);
   });

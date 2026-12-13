@@ -6,17 +6,21 @@
   import { p2p } from '../lib/p2p.svelte.ts';
   import { clockOf, dayOf, dayLabel, fullTime } from '../lib/time.ts';
   import GroupPicture from './GroupPicture.svelte';
+  import GroupFile from './GroupFile.svelte';
   import { offlineAvatar } from '../lib/offline-self.ts';
   import { menu, type MenuItem } from '../lib/menu.svelte.ts';
   import { ui } from '../lib/ui.svelte.ts';
   import { store } from '../lib/settings.svelte.ts';
   import { MAX_GROUP_TEXT } from '../core/group-wire.ts';
   import type { P2pGroupMessage } from '../core/p2p-wire.ts';
+  import { segments, mentionColor, type MentionContext } from '../lib/group-mentions.ts';
 
   // The messages of one group: the name of whoever wrote, then what they wrote; lines in a row from one person share the name
   let { id, empty }: { id: string; empty: Snippet } = $props();
 
-  const all = $derived(groups.logs[id] ?? []);
+  // The messages of the chat channel on screen (the group's own Chat has the ones written without a channel)
+  const channel = $derived(groups.textChannel(id));
+  const all = $derived((groups.logs[id] ?? []).filter(m => (m.ch ?? '') === channel));
   // Only the newest messages are drawn (Settings, Groups); going up to the top loads as many older ones, and so on
   const perLoad = $derived(store.settings.groupShowLimit !== false ? Math.max(1, Math.round(Number(store.settings.groupShowCount)) || 30) : 0);
   let visible = $state(0);
@@ -27,7 +31,7 @@
   let seenLen = 0;
   // A group (or the setting) changed: start again from the newest. New messages while reading older ones do not move what is on screen.
   $effect(() => {
-    const n = all.length, per = perLoad, gid = id;
+    const n = all.length, per = perLoad, gid = `${id}/${channel}`;
     untrack(() => {
       if (seenId !== gid || seenPer !== per || visible === 0 || !per) {
         visible = per; expanded = false; pinned = true; seenId = gid; seenPer = per;
@@ -95,6 +99,12 @@
   // A member who is my friend is shown with the name I gave them and their picture
   const memberOf = (key: string) => group?.members.find(m => m.key === key);
   const nameOf = (key: string, fallback: string) => { const m = memberOf(key); return (m?.friend ? p2p.nameOf(m.friend) : '') || m?.name || fallback || `${key.slice(0, 8)}…`; };
+  // Who a mention can mean here: the members (by their own name, and by the name I gave them), and the group's roles
+  const selfKey = $derived(group?.members.find(m => m.self)?.key ?? '');
+  const mctx = $derived<MentionContext>({
+    people: (group?.members ?? []).map(m => ({ key: m.key, names: [m.name, nameOf(m.key, m.name)] })),
+    roles: group?.roles
+  });
   const pictureOf = (key: string) => { const m = memberOf(key); return m?.self ? offlineAvatar() : m?.friend ? p2p.avatarOf(m.friend) : null; };
 
   // Another group, or another number to show: back at the newest messages
@@ -125,7 +135,7 @@
     }
     return out.reverse();
   }
-  const snippet = (q: P2pGroupMessage) => (q.text ? q.text.replace(/\s+/g, ' ').slice(0, 140) : 'Picture');
+  const snippet = (q: P2pGroupMessage) => (q.text ? q.text.replace(/\s+/g, ' ').slice(0, 140) : q.file ? q.file.name : 'Picture');
   let flash = $state('');
   let flashTimer: ReturnType<typeof setTimeout> | undefined;
   // Clicking the quote goes to the original message, loading older ones first when it is above what is drawn
@@ -141,10 +151,21 @@
     clearTimeout(flashTimer);
     flashTimer = setTimeout(() => (flash = ''), 1600);
   }
+  // Coming from a mention in the bell: go to that message once this group's messages are here
+  $effect(() => {
+    const j = groups.jumpTo;
+    if (!j || j.group !== id || !all.some(x => x.id === j.msg)) return;
+    untrack(async () => {
+      await tick(); await tick();
+      if (!list || groups.jumpTo !== j) return;
+      groups.jumpTo = null;
+      await jump(j.msg);
+    });
+  });
   // Times are the moment of sending in UTC, shown in this computer's own time zone; a new calendar day (here) starts with its date
   const newDay = (i: number) => i === 0 || dayOf(entries[i - 1].at) !== dayOf(entries[i].at);
 
-  // Right-click on a message of mine: Edit (the others get the new text; the message says it was edited) and Delete (removed for everybody who is
+  // Right-click on a message: Reply and Copy Message for every message; Edit (the others get the new text; the message says it was edited) and Delete (removed for everybody who is
   // online now, and later for the others when histories are compared, while both share history; a deletion tag is kept so that nobody's shared
   // history brings it back)
   let note = $state('');
@@ -165,6 +186,8 @@
     if (e.defaultPrevented || (e.target as Element | null)?.closest?.('a')) return;
     // Every message can be answered; only my own can be edited or deleted
     const items: MenuItem[] = [{ label: 'Reply', action: () => groups.reply(id, m, m.mine ? 'You' : nameOf(m.author, m.name)) }];
+    // Copy Message: the whole text of the message as it was written (a picture or file alone has no text to copy)
+    if (m.text.trim()) items.push({ label: 'Copy Message', action: () => { navigator.clipboard.writeText(m.text).catch(() => say('The message could not be copied.')); } });
     if (m.mine) items.push(
       { label: 'Edit', action: () => (ui.prompt = {
         title: 'Edit message', label: 'The others in the group get the new text', confirm: 'Save', initial: m.text,
@@ -195,10 +218,8 @@
     else say('The chat could not be cleared.');
   }
 
-  // Text with its links: a link is a link, everything else stays text (nothing here is HTML)
-  const URL_RE = /(https?:\/\/[^\s<>"']+)/g;
+  // Text with its links and mentions: a link is a link, a mention is a tag, everything else stays text (nothing here is HTML)
   const GIF = /^https:\/\/media\.giphy\.com\/media\/[A-Za-z0-9]+\/giphy\.gif$/;
-  const parts = (text: string) => text.split(URL_RE).map((t, i) => ({ t, link: i % 2 === 1 }));
 </script>
 
 <div class="wrap" role="log" aria-label="Messages">
@@ -210,8 +231,10 @@
       {@const day = newDay(i)}
       {@const same = !day && grouped(i)}
       {#if day}<div class="day" role="separator"><span>{dayLabel(m.at)}</span></div>{/if}
+      {@const segs = m.text && !GIF.test(m.text) ? segments(m.text, m.author, mctx) : []}
+      {@const called = !m.mine && m.text ? mentionColor(m.text, m.author, mctx, selfKey) : null}
       <!-- svelte-ignore a11y_no_static_element_interactions -->
-      <div class="msg" class:same class:mine={m.mine} class:flash={flash === m.id} data-id={m.id} oncontextmenu={e => messageMenu(e, m)}>
+      <div class="msg" class:same class:mine={m.mine} class:flash={flash === m.id} class:mention={called !== null} style:--mc={called || undefined} data-id={m.id} oncontextmenu={e => messageMenu(e, m)}>
         <span class="face">{#if !same}<Avatar name={nameOf(m.author, m.name)} size={36} src={m.mine ? offlineAvatar() : pictureOf(m.author)} />{/if}</span>
         <div class="body">
           {#if !same}<div class="meta"><strong>{m.mine ? 'You' : nameOf(m.author, m.name)}</strong><time datetime={new Date(m.at).toISOString()} title={fullTime(m.at)}>{clockOf(m.at)}</time></div>{/if}
@@ -227,12 +250,13 @@
             </div>
           {/if}
           {#if m.img}<GroupPicture {id} img={m.img} />{/if}
+          {#if m.file}<GroupFile {id} file={m.file} />{/if}
           {#if !m.text}
-            <!-- a picture alone -->
+            <!-- a picture or a file alone -->
           {:else if GIF.test(m.text)}
             <img class="gif" src={m.text} alt="GIF" loading="lazy" referrerpolicy="no-referrer" />
           {:else}
-            <p>{#each parts(m.text) as p, k (k)}{#if p.link}<a href={p.t} target="_blank" rel="noopener noreferrer">{p.t}</a>{:else}{p.t}{/if}{/each}{#if m.edited}<span class="edited" title="Edited {fullTime(m.edited)}">(edited)</span>{/if}</p>
+            <p>{#each segs as p, k (k)}{#if p.t === 'link'}<a href={p.s} target="_blank" rel="noopener noreferrer">{p.s}</a>{:else if p.t === 'role'}<span class="mtag role" style:--c={p.color} title={p.role === 'everyone' ? 'Everybody in the group' : 'Everybody with this role'}>{p.s}</span>{:else if p.t === 'person'}<span class="mtag">{p.s}</span>{:else}{p.s}{/if}{/each}{#if m.edited}<span class="edited" title="Edited {fullTime(m.edited)}">(edited)</span>{/if}</p>
           {/if}
           {#if m.edited && !m.text}<p class="edited-only"><span class="edited" title="Edited {fullTime(m.edited)}">(edited)</span></p>{/if}
         </div>
@@ -260,6 +284,12 @@
   .older:hover { color: var(--text); background: var(--bg-hover); }
   .msg { display: flex; gap: 12px; padding: 4px 16px; }
   .msg.same { padding-top: 0; }
+  /* A message that calls me (my name, a role I have, or everyone): a blue tint and a glowing bar on its left edge, as on a server */
+  /* The light follows the colour of the role that called me (--mc); called by my name it is the usual blue */
+  .msg.mention { --mention: var(--mc, #4aa8ff); background: linear-gradient(90deg, color-mix(in srgb, var(--mention) 14%, transparent), color-mix(in srgb, var(--mention) 4%, transparent)); box-shadow: inset 3px 0 0 var(--mention), inset 14px 0 18px -12px color-mix(in srgb, var(--mention) 55%, transparent); }
+  .mtag { color: #5db2ff; font-weight: 600; padding: 0 3px; border-radius: 4px; background: rgb(74 168 255 / 0.16); text-shadow: 0 0 8px rgb(74 168 255 / 0.9), 0 0 16px rgb(74 168 255 / 0.5); box-shadow: 0 0 10px rgb(74 168 255 / 0.35); }
+  /* A role is shown in its own colour */
+  .mtag.role { color: color-mix(in srgb, var(--c, #5db2ff) 75%, white); background: color-mix(in srgb, var(--c, #5db2ff) 22%, transparent); text-shadow: 0 0 8px color-mix(in srgb, var(--c, #5db2ff) 80%, transparent); box-shadow: 0 0 10px color-mix(in srgb, var(--c, #5db2ff) 35%, transparent); }
   .msg.flash { background: color-mix(in srgb, var(--accent) 22%, transparent); }
   .thread { margin: 2px 0 4px; }
   .quote { display: flex; align-items: baseline; gap: 6px; margin: 0 0 2px; padding: 2px 8px; border-left: 3px solid var(--accent); font-size: 12px; color: var(--text-dim); cursor: pointer; min-width: 0; max-width: 100%; }

@@ -22,6 +22,9 @@ export interface UpdateInfo {
   kind: 'appimage' | 'windows' | 'manual';
   page: string;
   size: number;
+  // The release's title and description (as on the release page), for the Changelog button of the update popup
+  name?: string;
+  body?: string;
 }
 interface Asset { name: string; size: number; browser_download_url: string; digest?: string }
 // The SHA-256 GitHub shows for every release file is what decides: an update is offered when the
@@ -79,7 +82,7 @@ export async function checkForUpdate(): Promise<UpdateInfo> {
     signal: AbortSignal.timeout(15000)
   });
   if (!res.ok) throw new Error(res.status === 404 ? `no release found at ${host} yet` : `${host} answered ${res.status}`);
-  const rel = await res.json() as { tag_name: string; html_url: string; assets: Asset[] };
+  const rel = await res.json() as { tag_name: string; name?: string; body?: string; html_url: string; assets: Asset[] };
   const current = app.getVersion();
   const latest = String(rel.tag_name).replace(/^v/i, '');
   const asset = pickAsset(rel.assets ?? [], process.platform, !!process.env.APPIMAGE);
@@ -87,9 +90,31 @@ export async function checkForUpdate(): Promise<UpdateInfo> {
   const remote = asset?.digest?.startsWith('sha256:') ? asset.digest.slice(7).toLowerCase() : '';
   const local = remote ? await localDigest() : '';
   const differs = !!remote && !!local && remote !== local;
-  found = { available: isNewer(latest, current) || (differs && !isNewer(current, latest)), current, latest, kind, page: rel.html_url, size: asset?.size ?? 0, asset };
+  found = { available: isNewer(latest, current) || (differs && !isNewer(current, latest)), current, latest, kind, page: rel.html_url, size: asset?.size ?? 0, name: String(rel.name || `Libertad ${latest}`), body: String(rel.body ?? ''), asset };
   const { asset: _a, ...info } = found;
   return info;
+}
+
+// What the release of the version in use says (its title and description, as on the release page), for the Announcements tab
+// after an update. null when it cannot be found or reached; the page then tries again at the next start.
+export interface ReleaseNotes { version: string; name: string; body: string; page: string }
+export async function currentReleaseNotes(): Promise<ReleaseNotes | null> {
+  const source = resolveUpdateSource(readSystem().updateSource);
+  if (!source) return null;
+  const version = app.getVersion();
+  const base = source.replace(/\/releases\/latest$/, '');
+  const urls = base !== source ? [`${base}/releases/tags/v${version}`, `${base}/releases/tags/${version}`, source] : [source];
+  for (const url of urls) {
+    try {
+      const res = await fetch(url, { headers: { 'User-Agent': 'Libertad-updater', Accept: 'application/vnd.github+json, application/json' }, signal: AbortSignal.timeout(15000) });
+      if (!res.ok) continue;
+      const rel = await res.json() as { tag_name?: string; name?: string; body?: string; html_url?: string };
+      // Only the release of this very version (the latest one may already be a newer one)
+      if (String(rel.tag_name ?? '').replace(/^v/i, '') !== version) continue;
+      return { version, name: String(rel.name || `Libertad ${version}`), body: String(rel.body ?? ''), page: String(rel.html_url ?? '') };
+    } catch { /* try the next address */ }
+  }
+  return null;
 }
 
 async function download(asset: Asset, to: string, progress: (done: number, total: number) => void): Promise<void> {

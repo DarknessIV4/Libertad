@@ -25,6 +25,8 @@ export interface AndroidUpdate {
   page: string;
   url: string;
   sha256: string;
+  name?: string;
+  body?: string;
 }
 interface Asset { name: string; size: number; browser_download_url: string; digest?: string }
 
@@ -50,6 +52,24 @@ export async function androidAppInfo(): Promise<{ version: string; flavor: strin
   return { version: me.version, flavor: me.flavor };
 }
 
+// The title and description of the release of the installed version, for the Announcements tab after an update (null: not found or not reachable)
+export async function androidReleaseNotes(): Promise<{ version: string; name: string; body: string; page: string } | null> {
+  const me = await (await plugin()).info();
+  const source = resolveUpdateSource(load<{ updatesUrl?: string }>('libertad.settings', {}).updatesUrl);
+  if (!source) return null;
+  const base = source.replace(/\/releases\/latest$/, '');
+  for (const url of base !== source ? [`${base}/releases/tags/v${me.version}`, `${base}/releases/tags/${me.version}`, source] : [source]) {
+    try {
+      const res = await fetch(url, { headers: { Accept: 'application/vnd.github+json, application/json' }, signal: AbortSignal.timeout(15000) });
+      if (!res.ok) continue;
+      const rel = await res.json() as { tag_name?: string; name?: string; body?: string; html_url?: string };
+      if (String(rel.tag_name ?? '').replace(/^v/i, '') !== me.version) continue;
+      return { version: me.version, name: String(rel.name || `Libertad ${me.version}`), body: String(rel.body ?? ''), page: String(rel.html_url ?? '') };
+    } catch { /* try the next address */ }
+  }
+  return null;
+}
+
 export async function checkAndroidUpdate(): Promise<AndroidUpdate> {
   const me = await (await plugin()).info();
   const source = resolveUpdateSource(load<{ updatesUrl?: string }>('libertad.settings', {}).updatesUrl);
@@ -57,7 +77,7 @@ export async function checkAndroidUpdate(): Promise<AndroidUpdate> {
   const host = new URL(source).hostname;
   const res = await fetch(source, { headers: { Accept: 'application/vnd.github+json, application/json' }, signal: AbortSignal.timeout(15000) });
   if (!res.ok) throw new Error(res.status === 404 ? `no release found at ${host} yet` : `${host} answered ${res.status}`);
-  const rel = await res.json() as { tag_name: string; html_url: string; assets: Asset[] };
+  const rel = await res.json() as { tag_name: string; name?: string; body?: string; html_url: string; assets: Asset[] };
   const latest = String(rel.tag_name).replace(/^v/i, '');
   const asset = pick(rel.assets ?? [], me.flavor);
   if (!asset) throw new Error('the latest release has no APK for this phone');
@@ -66,7 +86,8 @@ export async function checkAndroidUpdate(): Promise<AndroidUpdate> {
   const differs = !!remote && remote !== me.sha256;
   return {
     available: isNewer(latest, me.version) || (differs && !isNewer(me.version, latest)),
-    current: me.version, latest, flavor: me.flavor, size: asset.size, page: rel.html_url, url: asset.browser_download_url, sha256: remote
+    current: me.version, latest, flavor: me.flavor, size: asset.size, page: rel.html_url, url: asset.browser_download_url, sha256: remote,
+    name: String(rel.name || `Libertad ${latest}`), body: String(rel.body ?? '')
   };
 }
 

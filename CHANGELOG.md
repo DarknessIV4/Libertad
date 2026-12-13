@@ -2,7 +2,53 @@
  
 All notable changes to Libertad.
 
-## Coming Soon 0.7.0:
+## 0.7.1 - 2026-12-13
+
+### Not Fixed Yet:
+
+- Android app working for friend calls, groups calls, groups, Only in Local network currently, doesnt reach the outer internet.
+
+### Fixed:
+
+- Try backup STUN servers option causing the user to not get an address at all, now fixed.
+- SWARM screen sharing having no sound.
+- AV1 encoding not getting enforced correctly.
+- Messages having no sound at all in groups.
+- User cards not loading in groups.
+- Avatars and profiles, not laoding for offline people in groups (Member list, and chat).
+- Group call sound suddenly freezing for 30 seconds, relay getting banned then unbanned in that moment.
+- File sharing suddenly dropping to texts by the mumble server instead of quick p2p transfer.
+- UI issues.
+
+### Changed:
+
+- Roles now appear better in member list, and appear in profile cards inside groups.
+- Better showcase of roles.
+- The ability for group owner to have roles (wasnt implemented before)
+- Better naming for custom app theme, in visual preview in settings.
+- Max upload and download of files can be changed in settings now, with a maximum of 5PB, speed depends on your Hardware hash speed,and network upload speed.
+
+### Added:
+
+- Profile customization option in settings, for ease of access.
+- Syncing for servers and groups between devices.
+- Ability to mention people and roles in groups, With better coloring for the recievers.
+- Ability to add channels inside groups, and rearrange them freely (no specefic channel permissions, Yet)
+- Notification icon on the left panel, shows mentions, and latest updates changelog.
+- Ability to see the update changelog before updating (in the update available menu).
+- An option for the app to choose the best STUN server fo you (in STUN servers option in settings).
+
+### Planned to be added in 0.7.X update:
+
+- Improvements to file sharing algorithm
+- Saving to cloud drives.
+- Better mobile UI.
+- Channel permissions in Groups.
+- Music bot for groups, or something similar.
+- Soundboard for group calls
+- Other QOL depending on testers suggestions.
+
+## 0.7.0 - 2026-12-11
 
 ### Delayed:
 

@@ -5,6 +5,7 @@
   import VoiceSettings from './VoiceSettings.svelte';
   import IdentityList from './IdentityList.svelte';
   import AppearanceSettings from './AppearanceSettings.svelte';
+  import CustomizationSettings from './CustomizationSettings.svelte';
   import SoundSettings from './SoundSettings.svelte';
   import ShortcutSettings from './ShortcutSettings.svelte';
   import AndroidSystem from './AndroidSystem.svelte';
@@ -23,7 +24,7 @@
 
   // The tabs people see are the leaves; each belongs to a supertab (Voice & Sounds, Appearance, Experience, Profile, Add-Ons).
   // The older names ('files', 'accessibility', 'devices'...) are still accepted from the places that open Settings.
-  type Tab = 'quick' | 'voice' | 'voice-input' | 'sounds' | 'themes' | 'interface' | 'shortcuts' | 'networking' | 'groups' | 'system' | 'developer' | 'identities' | 'accounts' | 'addons';
+  type Tab = 'quick' | 'voice' | 'voice-input' | 'sounds' | 'themes' | 'interface' | 'shortcuts' | 'networking' | 'groups' | 'system' | 'developer' | 'customization' | 'identities' | 'accounts' | 'addons';
   type Asked = Tab | 'appearance' | 'accessibility' | 'files' | 'devices';
   const LEGACY: Record<string, Tab> = { appearance: 'themes', accessibility: 'shortcuts', files: 'networking', devices: 'identities' };
   const leaf = (t: Asked): Tab => (LEGACY[t] ?? t) as Tab;
@@ -113,10 +114,11 @@
       ...(desktop || isAndroid() ? [{ id: 'system' as Tab, label: 'System' }] : []),
       ...((desktop || isAndroid()) && s.developerMenu ? [{ id: 'developer' as Tab, label: 'Developer' }] : [])
     ] },
-    ...(native || desktop ? [{ id: 'profile', label: 'Profile', icon: 'user', subs: [
+    { id: 'profile', label: 'Profile', icon: 'user', subs: [
+      { id: 'customization' as Tab, label: 'Customization' },
       ...(native ? [{ id: 'identities' as Tab, label: 'Identities' }] : []),
       ...(desktop ? [{ id: 'accounts' as Tab, label: 'Accounts' }] : [])
-    ] }] : []),
+    ] },
     { id: 'addons', label: 'Add-Ons', icon: 'plus', subs: [] }
   ]);
   const activeSuper = $derived(supers.find(g => g.subs.length ? g.subs.some(x => x.id === tab) : g.id === tab));
@@ -274,6 +276,8 @@
     {/if}
   {:else if id === 'developer'}
     {#if (desktop || isAndroid()) && s.developerMenu}<DeveloperSettings />{/if}
+  {:else if id === 'customization'}
+    <CustomizationSettings />
   {:else if id === 'accounts'}
     <AccountsSettings />
   {:else if id === 'identities'}

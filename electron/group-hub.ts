@@ -3,19 +3,21 @@
 // and the group's messages. Calls themselves are made by group-core.ts; this decides who is rung and who is told. No server: only the members'
 // own computers (see the serverless guarantee, test/group.test.ts). Takes the DHT as a parameter, so it is tested on a local test network.
 import { createHash, createHmac, randomBytes } from 'node:crypto';
+import { openForPlaced, writeAt, cutTo, openForWrite, writeBytes, closeFd, removeFile, fileExists, fileSize, openForRead, sha256File, type FileHandle } from './group-file-io.ts';
 import type { Dht, DhtServer, DhtSocket } from './p2p-core.ts';
+import { RangePlan, type Seg } from '../src/core/range-plan.ts';
 import { GroupCalls, signBytes, verifyBytes, groupCallSecret } from './group-core.ts';
 import { GroupStore, groupHistory, groupShare, sharesMsg, doorKeyPair, doorProof, groupIdOf, newGroupSecret, type GroupRecord } from './group-store.ts';
 import { FrameReader } from '../src/core/p2p-wire.ts';
 import { TypingTracker } from '../src/core/typing.ts';
 import {
-  foldRoles, signEntry, verifyEntry, parseEntry, addEntries, wouldCount, lateOk, pickOwner, rolesView, nextPos, modAllowed, modBytes, parseMod, can, entryId, cleanRoleId, cleanRoleName, cleanPerms,
-  EVERYONE, MOD_WINDOW_MS, MAX_ROLE_ENTRIES, type RolesState, type RoleEntry, type RoleBody, type ModOp, type GroupPerm
+  foldRoles, signEntry, verifyEntry, parseEntry, addEntries, wouldCount, lateOk, pickOwner, rolesView, nextPos, modAllowed, modBytes, parseMod, can, entryId, cleanRoleId, cleanRoleName, cleanPerms, cleanChannelName, cleanChannelId,
+  EVERYONE, MOD_WINDOW_MS, MAX_ROLE_ENTRIES, MAX_CHANNELS, HOME_VOICE, HOME_TEXT, isHome, kindOf, standing, viewFallback, type RolesState, type RoleEntry, type RoleBody, type ModOp, type GroupPerm
 } from '../src/core/group-roles.ts';
-import type { P2pSavedGroup, P2pGroupMessage } from '../src/core/p2p-wire.ts';
+import type { P2pSavedGroup, P2pGroupMessage, P2pGroupFileEvent } from '../src/core/p2p-wire.ts';
 import {
-  DOOR, TYPING_REFRESH_MS, parseTyping, HAVE_IDS, SYNC_MAX, MAX_GROUP_PEOPLE, MAX_GROUP_IMG, IMG_CHUNK, cleanImgHash, cleanMsgId, delBytes, editsOf, haveSum, sameSum, parseHaveMsg, sniffImage, cleanGroupName, cleanGroupText, cleanMemberName, decodeJson, mergePeople, msgBytes, parseCallState, parseDoorHello, parseDoorRing,
-  parseGroupMsg, parseGroupDel, parseFriendReq, parsePeople, toHex, unhex, type DoorCallState, type GroupGrant, type GroupMsg, type GroupPeople
+  DOOR, TYPING_REFRESH_MS, parseTyping, HAVE_IDS, SYNC_MAX, MAX_GROUP_PEOPLE, MAX_GROUP_IMG, IMG_CHUNK, MAX_GROUP_FILE, FILE_CHUNK, cleanFileName, MAX_FILE_MIME, cleanImgHash, cleanMsgId, delBytes, editsOf, haveSum, sameSum, parseHaveMsg, sniffImage, cleanGroupName, cleanGroupText, cleanMemberName, decodeJson, mergePeople, msgBytes, parseCallState, parseDoorHello, parseDoorRing,
+  parseGroupMsg, parseGroupDel, parseFriendReq, parsePeople, toHex, unhex, type DoorCallState, type GroupGrant, type GroupMsg, type GroupFile, type GroupPeople
 } from '../src/core/group-wire.ts';
 
 const hex = (b: Uint8Array) => Buffer.from(b).toString('hex');
@@ -57,8 +59,27 @@ interface Link {
   // What this person says about the call of the group they are in
   call?: DoorCallState;
   waiting: (() => void)[];
+  // Files being sent to this person, by hash (stop: they said to stop, or it is over)
+  sending?: Map<string, { stop: boolean }>;
 }
-interface Live { typers: TypingTracker; typeTimer?: ReturnType<typeof setTimeout>; mine: { on: boolean; at: number }; expect?: { old: string; until: number }; rec: GroupRecord; st: RolesState; pending: RoleEntry[]; secret: Uint8Array; door?: DhtServer; links: Map<string, Link>; dialing: Map<string, { step: number; next: number; busy: boolean }>; sentCall: string }
+
+// A file of a group on its way in: from one link at a time, written to <hash>.part as it comes (src/core/group-wire.ts, DOOR.fileWant)
+// Several people may send different stretches of it at once (src/core/range-plan.ts): `srcs` is who sends which, `tried` who has said no or failed
+interface Download { id: string; h: string; total: number; got: number; fd: number; plan: RangePlan; srcs: Map<Link, Seg>; probing: Link | null; tried: Set<string>; last: number; checking: boolean; retries: number; wait?: ReturnType<typeof setTimeout> }
+interface Upload { id: string; path: string; fd: number; size: number; got: number; name: string; mime: string; at: number }
+const MAX_UPLOADS = 4;
+const MAX_SENDS = 4;
+const UPLOAD_IDLE_MS = 10 * 60 * 1000;
+
+const drained = (s: DhtSocket): Promise<void> => new Promise(res => {
+  const done = () => { s.off('drain', done); s.off('close', done); res(); };
+  s.once('drain', done);
+  s.once('close', done);
+});
+interface Live { typers: TypingTracker; typeTimer?: ReturnType<typeof setTimeout>; mine: { on: boolean; at: number }; expect?: { old: string; until: number }; rec: GroupRecord; st: RolesState; pending: RoleEntry[]; secret: Uint8Array; door?: DhtServer; links: Map<string, Link>; dialing: Map<string, { step: number; next: number; busy: boolean }>; sentCall: string;
+  // The channels the page is in: where my next message goes (a chat channel; '' is the group's own Chat) and where the next call I start or join is (a voice channel; '' is the group's own Call). Set by the page (use), not kept.
+  // The group's own Call or Chat may have been removed: then '' stands for the first channel of its kind that is left (see chOf).
+  sendCh: string; callCh: string }
 
 export interface HubOptions {
   dht: Dht;
@@ -67,6 +88,8 @@ export interface HubOptions {
   calls: GroupCalls;
   name(): string;
   friendOfCallKey(callKey: string): string | undefined;
+  // My saved friends, for members whose call key has not been learned yet (see guessFriends)
+  friends?(): FriendLine[];
   friendName(friend: string): string;
   // Something changed that the page shows
   changed(): void;
@@ -74,6 +97,8 @@ export interface HubOptions {
   onChat(id: string, m: P2pGroupMessage): void;
   // Who is writing in a group changed: their call keys, in the order they started. The page names them.
   onTyping?(id: string, keys: string[]): void;
+  // A file of a group is coming, is here, or could not be had
+  onFile?(e: P2pGroupFileEvent): void;
   // I was removed from a group (kicked or banned): its record is gone from here, and a call of it that I was in has to be left
   onRemoved?(id: string): void;
   // A member sent me a friend request over our link (callKey: theirs, proven by the link itself)
@@ -105,10 +130,20 @@ export class GroupHub {
     this.tick();
   }
 
+  // Groups that were put in the store from outside (a sync with another of the person's devices) start working like the others
+  async adopt(): Promise<void> {
+    if (!this.running) return;
+    for (const rec of this.o.store.groups.values()) await this.open(rec);
+    this.tick();
+    this.o.changed();
+  }
+
   async stop(): Promise<void> {
     this.running = false;
     clearInterval(this.timer);
     for (const a of [...this.asking.values()]) a.done(false);
+    for (const u of [...this.uploads.keys()]) this.abortUpload(u);
+    for (const d of [...this.dls.values()]) this.endDownload(d, 'failed', 'Stopped.');
     const closing: Promise<void>[] = [];
     for (const g of this.live.values()) closing.push(this.shut(g));
     this.live.clear();
@@ -125,7 +160,7 @@ export class GroupHub {
   private async open(rec: GroupRecord): Promise<void> {
     if (this.live.has(rec.id)) return;
     const secret = unhex(rec.secret);
-    const g: Live = { typers: new TypingTracker(), mine: { on: false, at: 0 }, rec, st: foldCached(rec.roles ?? [], rec.owner ?? ''), pending: [], secret, links: new Map(), dialing: new Map(), sentCall: '' };
+    const g: Live = { typers: new TypingTracker(), mine: { on: false, at: 0 }, rec, st: foldCached(rec.roles ?? [], rec.owner ?? ''), pending: [], secret, links: new Map(), dialing: new Map(), sentCall: '', sendCh: '', callCh: '' };
     this.live.set(rec.id, g);
     // I am one of my group's people, seen now
     this.mergeIn(g, { members: [{ key: this.selfKey, name: this.o.name(), at: this.now() }], gone: [] });
@@ -277,6 +312,8 @@ export class GroupHub {
         g.links.delete(link.key);
         // What they said about a call goes with the link, and so does their "writing"
         if (link.call) this.o.changed();
+        for (const s of link.sending?.values() ?? []) s.stop = true;
+        for (const d of [...this.dls.values()]) if (d.srcs.has(link)) this.lostSource(g, d, link, 'The connection was lost.', true);
         this.typed(g, link.key, false);
         if (link.ready) this.o.changed();
       }
@@ -353,6 +390,9 @@ export class GroupHub {
       }
       case DOOR.imgWant: return this.onImgWant(g, link, payload);
       case DOOR.imgData: return this.onImgData(g, link, payload);
+      case DOOR.fileWant: return void this.onFileWant(g, link, payload);
+      case DOOR.fileData: return this.onFileData(g, link, payload);
+      case DOOR.fileNo: return this.onFileNo(g, link, payload);
       case DOOR.bye: {
         const at = Number(decodeJson(payload)?.at);
         this.mergeIn(g, { members: [], gone: [{ key: link.key, at: Number.isFinite(at) && at > 0 ? Math.floor(at) : this.now() }] }, link);
@@ -380,7 +420,7 @@ export class GroupHub {
     s.write(frame(DOOR.members, { members: g.rec.people.members, gone: g.rec.people.gone }));
     this.sendRoles(g, link);
     const call = this.o.calls.groupCall();
-    if (call?.groupId === g.rec.id) s.write(frame(DOOR.callState, { callId: call.callId, name: call.name, relayKey: call.admin, size: call.size, active: true }));
+    if (call?.groupId === g.rec.id) s.write(frame(DOOR.callState, { callId: call.callId, name: call.name, relayKey: call.admin, size: call.size, active: true, ...(call.ch && { ch: call.ch }) }));
     this.sendSum(g, link);
     // I am in the middle of a message: the one who just came online hears it too
     if (g.mine.on && this.now() - g.mine.at < TYPING_REFRESH_MS * 2) s.write(frame(DOOR.typing, { on: true }));
@@ -491,6 +531,16 @@ export class GroupHub {
       this.cut(g, e.who);
     }
     for (const key of st.banned.keys()) this.cut(g, key);
+    // Channels that were removed: what was written in them goes from this computer (the same on every computer once it has the news)
+    if (st.goneChannels.size) {
+      const id = g.rec.id;
+      for (const m of [...this.o.store.messages(id)]) {
+        // A message with no channel is in the group's own Chat
+        if (!st.goneChannels.has(m.ch || HOME_TEXT)) continue;
+        const shown = this.view(id, m);
+        if (this.o.store.discard(id, m.id)) this.o.onChat(id, { ...shown, deleted: true });
+      }
+    }
   }
 
   private cut(g: Live, key: string): void {
@@ -547,7 +597,9 @@ export class GroupHub {
         if (!rid || (rid !== EVERYONE && !name)) return 'The role needs a name.';
         const color = typeof a.color === 'string' && /^#[0-9a-f]{6}$/i.test(a.color) ? a.color.toLowerCase() : old?.color ?? '#99aab5';
         const pos = rid === EVERYONE ? 1e9 : typeof a.pos === 'number' && Number.isFinite(a.pos) ? a.pos : old?.pos ?? nextPos(st);
-        body = { k: 'role', role: rid, name, color, perms: cleanPerms(a.perms), pos };
+        // Whether people below the role may mention it: as asked, or as it was (an edit that says nothing about it leaves it alone)
+        const mentionable = rid !== EVERYONE && (typeof a.mentionable === 'boolean' ? a.mentionable : old?.mentionable ?? false);
+        body = { k: 'role', role: rid, name, color, perms: cleanPerms(a.perms), pos, ...(mentionable ? { mentionable: true } : {}) };
         break;
       }
       case 'delRole': { const rid = cleanRoleId(a.id); if (!rid || rid === EVERYONE) return 'That role can not be removed.'; body = { k: 'delRole', role: rid }; break; }
@@ -562,13 +614,52 @@ export class GroupHub {
         body = a.t === 'ban' ? { k: 'ban', who: member, name } : { k: a.t, who: member };
         break;
       }
+      case 'channel': {
+        const name = cleanChannelName(a.name);
+        const kind = a.kind === 'voice' ? 'voice' : a.kind === 'text' ? 'text' : null;
+        if (!name || !kind) return 'The channel needs a name.';
+        if (st.channels.size >= MAX_CHANNELS) return 'The group has the most channels it can have.';
+        const parent = a.parent === undefined || a.parent === '' ? '' : cleanChannelId(a.parent);
+        if (parent) {
+          if (kind !== 'text') return 'Only a chat channel can go under a voice channel.';
+          if (kindOf(st, parent) !== 'voice') return 'That voice channel is gone.';
+          if ([...st.channels.values()].some(c => c.parent === parent)) return 'That voice channel has its chat already.';
+        }
+        // Not an id the group's own Call and Chat go by, and not one in use or removed
+        let cid = '';
+        do cid = toHex(new Uint8Array(randomBytes(4))); while (isHome(cid) || st.channels.has(cid) || st.goneChannels.has(cid));
+        body = { k: 'channel', id: cid, name, kind, ...(parent && { parent }) };
+        break;
+      }
+      case 'orderChannels': {
+        const ids = Array.isArray(a.ids) ? [...new Set(a.ids.map(cleanChannelId).filter(x => x && kindOf(st, x) !== null))] : [];
+        if (!ids.length) return 'Nothing to do.';
+        body = { k: 'orderChannels', ids };
+        break;
+      }
+      case 'renameChannel': {
+        const ch = cleanChannelId(a.id), name = cleanChannelName(a.name);
+        if (!ch || kindOf(st, ch) === null) return 'That channel is gone.';
+        if (!name) return 'The channel needs a name.';
+        body = { k: 'renameChannel', id: ch, name };
+        break;
+      }
+      case 'delChannel': {
+        const ch = cleanChannelId(a.id);
+        const kind = ch ? kindOf(st, ch) : null;
+        if (!ch || !kind) return 'That channel is gone.';
+        // The group keeps one voice channel and one chat channel at least (a chat made for a voice channel is one)
+        if (standing(st, kind) < 2) return kind === 'voice' ? 'The group needs at least one voice channel. Add another one first.' : 'The group needs at least one chat channel. Add another one first.';
+        body = { k: 'delChannel', id: ch };
+        break;
+      }
       default: return 'Nothing to do.';
     }
     // Later than anything held, so the order of time is the order of what I did
     const last = (g.rec.roles ?? []).reduce((m, e) => Math.max(m, e.at), 0);
     const e = signEntry(g.rec.id, body, this.selfKey, Math.max(this.now(), last + 1), b => signBytes(this.o.keyPair.secretKey, b));
     if (!wouldCount(g.rec.roles ?? [], e, g.rec.owner || (body.k === 'owner' ? this.selfKey : ''))) {
-      return body.k === 'owner' ? 'Could not take ownership.' : 'You are not allowed to do that. (A role, or a person, that is as high as yours or higher can not be changed.)';
+      return body.k === 'owner' ? 'Could not take ownership.' : body.k === 'channel' ? 'You are not allowed to create channels in this group.' : body.k === 'orderChannels' ? 'You are not allowed to rearrange channels in this group.' : body.k === 'renameChannel' || body.k === 'delChannel' ? 'You are not allowed to rename or delete channels in this group.' : 'You are not allowed to do that. (A role, or a person, that is as high as yours or higher can not be changed.)';
     }
     if ((g.rec.roles ?? []).length >= MAX_ROLE_ENTRIES) return 'The group has reached the most changes it can keep.';
     if (body.k === 'owner') this.pinOwner(g, this.selfKey);
@@ -613,11 +704,36 @@ export class GroupHub {
 
   // ─── Calls ──────────────────────────────────────────────────────────────────
 
-  // Starts a call in the group and rings its people who are online
-  async call(id: string, only?: string[]): Promise<boolean> {
+  // The friend a member of the group is shown as when their call key is not known yet (see guessFriends): the same answer the member list gives
+  guessedFriend(id: string, callKey: string): string | undefined {
+    const g = this.live.get(id);
+    if (!g || !this.o.friends) return undefined;
+    return guessFriends(this.o.friends(), g.rec.people.members.filter(m => m.key !== this.selfKey), k => this.o.friendOfCallKey(k)).get(callKey);
+  }
+
+  // A channel that is still there ('' is the group's own Chat or Call). What a removed channel falls back to is the group's own while it is there,
+  // else the first channel of that kind that is left (the group always keeps one).
+  private chOf(g: Live, ch: string | undefined, kind: 'text' | 'voice' = 'voice'): string {
+    if (ch && g.st.channels.get(ch)?.kind === kind) return ch;
+    return !ch && !g.st.goneChannels.has(kind === 'voice' ? HOME_VOICE : HOME_TEXT) ? '' : viewFallback(rolesView(g.st, this.selfKey), kind);
+  }
+
+  // The page says which channel it is in: a chat channel (where my next message goes) or a voice channel (where the next call I start or join is).
+  // '' is the group's own Chat or Call. A channel that does not exist (here) is taken as the group's own.
+  use(id: string, kind: unknown, ch: unknown): boolean {
+    const g = this.live.get(id);
+    if (!g || (kind !== 'text' && kind !== 'voice')) return false;
+    const to = this.chOf(g, cleanChannelId(ch), kind);
+    if (kind === 'text') g.sendCh = to; else g.callCh = to;
+    return true;
+  }
+
+  // Starts a call in the group (in the voice channel the page is in) and rings its people who are online
+  async call(id: string, only?: string[], channel?: string): Promise<boolean> {
     const g = this.live.get(id);
     if (!g) return false;
-    if (!(await this.o.calls.create([], g.rec.name, { id, secret: g.secret, name: g.rec.name }))) return false;
+    const ch = this.chOf(g, channel ?? g.callCh);
+    if (!(await this.o.calls.create([], g.rec.name, { id, secret: g.secret, name: g.rec.name, ...(ch && { channel: ch }) }))) return false;
     this.ring(id, (only ?? g.rec.people.members.map(m => m.key)).filter(k => k !== this.selfKey && (only || g.links.get(k)?.ready)));
     return true;
   }
@@ -628,9 +744,9 @@ export class GroupHub {
     if (!g) return false;
     // Rung into this very call already: joining is accepting
     if (this.o.calls.ringingGroup() === id) return this.o.calls.accept();
-    const c = this.remoteCall(g);
+    const c = this.remoteCall(g, this.chOf(g, g.callCh));
     if (!c || this.o.calls.busy()) return false;
-    const r = this.o.calls.ringIn({ id, secret: g.secret }, { callId: c.callId, name: c.name, relayKey: c.relayKey }, () => {});
+    const r = this.o.calls.ringIn({ id, secret: g.secret }, { callId: c.callId, name: c.name, relayKey: c.relayKey, ...(c.ch && { ch: c.ch }) }, () => {});
     return r === 'ringing' && this.o.calls.accept();
   }
 
@@ -643,7 +759,7 @@ export class GroupHub {
     for (const key of new Set(keys)) {
       if (key === this.selfKey || !this.isMember(g, key) || g.st.banned.has(key)) continue;
       const token = toHex(new Uint8Array(createHmac('sha256', groupCallSecret(g.secret, call.callId)).update(Buffer.concat([unhex(call.callId), unhex(key)])).digest()));
-      this.withLink(g, key, l => l.socket.write(frame(DOOR.ring, { callId: call.callId, name: call.name, relayKey: call.admin, token })));
+      this.withLink(g, key, l => l.socket.write(frame(DOOR.ring, { callId: call.callId, name: call.name, relayKey: call.admin, token, ...(call.ch && { ch: call.ch }) })));
       n++;
     }
     return n;
@@ -651,7 +767,7 @@ export class GroupHub {
 
   // The host of a call is gone. The people still in it pass the call on: the first of them, by key, starts it again and rings the others, whose
   // clients take the ring without asking (they were in the call). If the first does not, the next does after a few seconds, and so on.
-  handover(h: { groupId: string; callId: string; name: string; successors: string[]; staying: boolean }): void {
+  handover(h: { groupId: string; callId: string; name: string; successors: string[]; staying: boolean; channel?: string }): void {
     const g = this.live.get(h.groupId);
     if (!g || !this.running) return;
     const keys = [...new Set(h.successors)].sort();
@@ -663,15 +779,15 @@ export class GroupHub {
     unref(setTimeout(() => { void this.takeOver(g, h, keys); }, 1200 + rank * HANDOVER_MS));
   }
 
-  private async takeOver(g: Live, h: { callId: string; name: string; staying: boolean }, keys: string[]): Promise<void> {
+  private async takeOver(g: Live, h: { callId: string; name: string; staying: boolean; channel?: string }, keys: string[]): Promise<void> {
     if (!this.running || this.live.get(g.rec.id) !== g || g.expect?.old !== h.callId) return;
     const mine = this.o.calls.groupCall();
     if (mine?.groupId === g.rec.id && mine.callId !== h.callId) return;
-    const other = this.remoteCall(g);
+    const other = this.remoteCall(g, h.channel ?? '');
     if (other && other.callId !== h.callId) return;
     // Still in the old call, which limps on without its host
     if (mine?.groupId === g.rec.id && mine.callId === h.callId) this.o.calls.leave();
-    if (!(await this.call(g.rec.id, keys))) return;
+    if (!(await this.call(g.rec.id, keys, h.channel ?? ''))) return;
     g.expect = undefined;
   }
 
@@ -690,10 +806,19 @@ export class GroupHub {
   }
 
   // The call of the group that someone else is in (the biggest, when two are on)
-  private remoteCall(g: Live): DoorCallState | null {
+  // ch: only a call in this voice channel ('' is the group's own Call); without it any call
+  private remoteCall(g: Live, ch?: string): DoorCallState | null {
     let best: DoorCallState | null = null;
-    for (const l of g.links.values()) if (l.call && (!best || l.call.size > best.size)) best = l.call;
+    const want = ch === undefined ? undefined : this.chOf(g, ch);
+    for (const l of g.links.values()) if (l.call && (want === undefined || this.chOf(g, l.call.ch) === want) && (!best || l.call.size > best.size)) best = l.call;
     return best;
+  }
+
+  // Every call of the group that someone else is in, one for each call (the biggest count anybody reports)
+  private remoteCalls(g: Live): DoorCallState[] {
+    const by = new Map<string, DoorCallState>();
+    for (const l of g.links.values()) if (l.call) { const had = by.get(l.call.callId); if (!had || l.call.size > had.size) by.set(l.call.callId, l.call); }
+    return [...by.values()];
   }
 
   // The page's calls changed: the people of the group are told that a call is on, or that it is over
@@ -702,10 +827,10 @@ export class GroupHub {
     const call = this.o.calls.groupCall();
     for (const g of this.live.values()) {
       const mine = call?.groupId === g.rec.id ? call : null;
-      const key = mine ? `${mine.callId}/${mine.size}/${mine.admin}` : '';
+      const key = mine ? `${mine.callId}/${mine.size}/${mine.admin}/${mine.ch ?? ''}` : '';
       if (key === g.sentCall) continue;
       const msg = mine
-        ? frame(DOOR.callState, { callId: mine.callId, name: mine.name, relayKey: mine.admin, size: mine.size, active: true })
+        ? frame(DOOR.callState, { callId: mine.callId, name: mine.name, relayKey: mine.admin, size: mine.size, active: true, ...(mine.ch && { ch: mine.ch }) })
         : frame(DOOR.callState, { callId: g.sentCall.split('/')[0], active: false });
       g.sentCall = key;
       for (const l of g.links.values()) if (l.ready && !l.socket.destroyed) l.socket.write(msg);
@@ -758,6 +883,7 @@ export class GroupHub {
     return this.post(id, g, t, undefined, this.replyTo(id, re));
   }
 
+
   // A picture, with a few words if there are any. The bytes are checked by what they are (not by what the sender says) and kept as they are.
   sendImage(id: string, bytes: Uint8Array, text = '', re?: unknown): boolean {
     const g = this.live.get(id);
@@ -779,12 +905,12 @@ export class GroupHub {
     const g = this.live.get(id);
     const held = this.o.store.get(id, cleanMsgId(msgId));
     const t = cleanGroupText(text);
-    if (!g || !held || held.author !== this.selfKey || (!t && !held.img)) return false;
+    if (!g || !held || held.author !== this.selfKey || (!t && !held.img && !held.file)) return false;
     // Nothing to change: a success, and nothing is sent
     if (t === held.text) return true;
     // Later than the copy held, even when the clock stands still or went back
     const edited = Math.max(this.now(), held.at, (held.edited ?? 0) + 1);
-    const base = { id: held.id, author: held.author, name: held.name, at: held.at, text: t, edited, ...(held.img && { img: held.img }), ...(held.re && { re: held.re }) };
+    const base = { id: held.id, author: held.author, name: held.name, at: held.at, text: t, edited, ...(held.img && { img: held.img }), ...(held.file && { file: held.file }), ...(held.re && { re: held.re }), ...(held.ch && { ch: held.ch }) };
     const m: GroupMsg = { ...base, sig: signBytes(this.o.keyPair.secretKey, msgBytes(id, base)) };
     if (!this.o.store.edit(id, m)) return false;
     this.spread(g, m);
@@ -821,8 +947,8 @@ export class GroupHub {
   }
 
   // The time of a message is the moment it is sent, in UTC (Date.now() counts from 1970-01-01T00:00:00Z on every machine whatever its time zone)
-  private post(id: string, g: Live, text: string, img?: GroupMsg['img'], re?: string): boolean {
-    const base = { id: toHex(new Uint8Array(randomBytes(8))), author: this.selfKey, name: cleanMemberName(this.o.name()), at: this.now(), text, ...(img && { img }), ...(re && { re }) };
+  private post(id: string, g: Live, text: string, img?: GroupMsg['img'], re?: string, file?: GroupFile): boolean {
+    const base = { id: toHex(new Uint8Array(randomBytes(8))), author: this.selfKey, name: cleanMemberName(this.o.name()), at: this.now(), text, ...(img && { img }), ...(file && { file }), ...(re && { re }), ...(this.chOf(g, g.sendCh, 'text') && { ch: this.chOf(g, g.sendCh, 'text') }) };
     const m: GroupMsg = { ...base, sig: signBytes(this.o.keyPair.secretKey, msgBytes(id, base)) };
     this.o.store.add(id, m);
     this.spread(g, m);
@@ -850,6 +976,8 @@ export class GroupHub {
     if (!groupHistory.keep && m.at < this.since) return;
     // Written by a member, and by the key that says so
     if (!this.isMember(g, m.author) || !verifyBytes(m.author, msgBytes(g.rec.id, m), m.sig)) return;
+    // Written in a channel that was removed: not taken
+    if (g.st.goneChannels.has(m.ch || HOME_TEXT)) return;
     // Deleted (by its author, or on this device): nothing of it comes back
     if (this.o.store.isDead(g.rec.id, m.id, m.author)) return;
     const fresh = this.o.store.has(g.rec.id, m.id) ? this.o.store.edit(g.rec.id, m) : this.o.store.add(g.rec.id, m);
@@ -970,6 +1098,279 @@ export class GroupHub {
     this.o.changed();
   }
 
+  // ─── Files of any kind ──────────────────────────────────────────────────────
+  // The page hands a file over in pieces (beginUpload, uploadPiece, endUpload), it is kept on disk under its hash and sent as a message with the
+  // file in it. The others ask for the bytes (fileWant) and get them as pieces (fileData), written to disk as they come and taken only when the
+  // whole is the file the signed message names. Nothing of a file is held in memory beyond a piece.
+
+  private uploads = new Map<string, Upload>();
+  private dls = new Map<string, Download>();
+
+  beginUpload(id: string, name: unknown, size: unknown, mime: unknown): string | null {
+    const n = cleanFileName(name);
+    if (!this.live.get(id) || !n || typeof size !== 'number' || !Number.isInteger(size) || size < 1 || size > MAX_GROUP_FILE || this.uploads.size >= MAX_UPLOADS) return null;
+    const type = typeof mime === 'string' && mime.length <= MAX_FILE_MIME && /^[\w.+-]+\/[\w.+-]+$/.test(mime) ? mime : '';
+    const up = toHex(new Uint8Array(randomBytes(8)));
+    const p = this.o.store.ensureFilesDir(id) ? this.o.store.uploadPath(id, up) : null;
+    if (!p) return null;
+    try {
+      const fd = openForWrite(p);
+      this.uploads.set(up, { id, path: p, fd, size, got: 0, name: n, mime: type, at: Date.now() });
+    } catch { return null; }
+    // One that is left unfinished goes after a while
+    unref(setTimeout(() => { const u = this.uploads.get(up); if (u && Date.now() - u.at >= UPLOAD_IDLE_MS) this.abortUpload(up); }, UPLOAD_IDLE_MS + 1000));
+    return up;
+  }
+  // Pieces come in order, none more than the size said
+  uploadPiece(up: unknown, offset: unknown, bytes: unknown): boolean {
+    const u = typeof up === 'string' ? this.uploads.get(up) : undefined;
+    const b = bytes instanceof Uint8Array ? bytes : null;
+    if (!u || !b || offset !== u.got || b.length < 1 || u.got + b.length > u.size) return false;
+    try { writeBytes(u.fd, b); } catch { this.abortUpload(up as string); return false; }
+    u.got += b.length;
+    u.at = Date.now();
+    return true;
+  }
+  abortUpload(up: string): void {
+    const u = this.uploads.get(up);
+    if (!u) return;
+    this.uploads.delete(up);
+    closeFd(u.fd);
+    removeFile(u.path);
+  }
+  async endUpload(up: unknown, text = '', re?: unknown): Promise<boolean> {
+    const u = typeof up === 'string' ? this.uploads.get(up) : undefined;
+    if (!u) return false;
+    const id = u.id;
+    this.uploads.delete(up as string);
+    closeFd(u.fd);
+    const drop = () => removeFile(u.path);
+    const g = this.live.get(id);
+    if (!g || u.got !== u.size) { drop(); return false; }
+    let h: string;
+    try { h = await sha256File(u.path); } catch { drop(); return false; }
+    if (this.live.get(id) !== g) { drop(); return false; }
+    // The same file sent before is not kept twice
+    if (this.o.store.hasFile(id, h)) drop();
+    else if (!this.o.store.finishFile(id, u.path, h)) { drop(); return false; }
+    return this.post(id, g, cleanGroupText(text), undefined, this.replyTo(id, re), { h, n: u.size, name: u.name, mime: u.mime });
+  }
+
+  private emitFile(d: Download, state: P2pGroupFileEvent['state'], error?: string): void {
+    this.o.onFile?.({ id: d.id, h: d.h, state, got: d.got, total: d.total, ...(error && { error }) });
+  }
+  // Starts getting a file (or goes on with one that stopped, from where it was). False when no message here has it.
+  getFile(id: string, h: unknown): boolean {
+    const g = this.live.get(id);
+    const k = cleanImgHash(h);
+    const m = k ? this.o.store.fileOwner(id, k) : undefined;
+    if (!g || !m?.file) return false;
+    const key = `${id}:${k}`;
+    if (this.o.store.hasFile(id, k)) { this.o.onFile?.({ id, h: k, state: 'done', got: m.file.n, total: m.file.n }); return true; }
+    if (this.dls.has(key)) return true;
+    if (!this.o.store.ensureFilesDir(id)) return false;
+    const part = this.o.store.partPath(id, k)!;
+    let got = this.o.store.partSize(id, k);
+    if (got >= m.file.n) { removeFile(part); got = 0; }
+    let fd: number;
+    try { fd = openForPlaced(part); } catch { return false; }
+    const d: Download = { id, h: k, total: m.file.n, got, fd, plan: new RangePlan(m.file.n, got), srcs: new Map(), probing: null, tried: new Set(), last: 0, checking: false, retries: 0 };
+    this.dls.set(key, d);
+    this.emitFile(d, 'asking');
+    this.feed(g, d, 'Nobody who has it is online right now.');
+    return true;
+  }
+  // Gives every person who may send something to do: the author (or the first one linked) gets the file; the others, one after
+  // another, take half of what is left of the biggest stretch, and are dropped again if they do not have the file. whyNot: said when
+  // nobody is sending and nobody is left to ask.
+  private feed(g: Live, d: Download, whyNot: string): void {
+    if (this.dls.get(`${d.id}:${d.h}`) !== d || d.checking) return;
+    const m = this.o.store.fileOwner(d.id, d.h);
+    if (!m) return this.endDownload(d, 'failed', whyNot);
+    const ready = [...g.links.values()].filter(l => l.ready && !l.socket.destroyed && !d.srcs.has(l) && !d.tried.has(l.key));
+    // Those who already send, and finished their stretch, are idle too and come first
+    ready.sort((a, b) => Number(b.key === m.author) - Number(a.key === m.author));
+    for (const link of ready) {
+      // One new person is tried at a time, so a member who does not have the file costs one restart of the others, not one each
+      if (d.srcs.size && d.probing) break;
+      const job = d.plan.next();
+      if (!job) break;
+      d.srcs.set(link, job.seg);
+      if (d.srcs.size > 1) { d.probing = link; console.info(`[GroupFile] ${d.h.slice(0, 8)}: ${d.srcs.size} people send at once`); }
+      if (job.victim) this.restartOf(d, job.victim);
+      this.ask(d, link, job.seg);
+    }
+    if (!d.srcs.size && !d.wait) this.endDownload(d, 'failed', whyNot);
+  }
+  private ask(d: Download, link: Link, seg: Seg): void {
+    link.socket.write(frame(DOOR.fileWant, { h: d.h, off: seg.pos, end: seg.end }));
+    this.emitFile(d, d.got > 0 ? 'loading' : 'asking');
+  }
+  // A stretch was cut: its sender goes on from where it is, to the new end (a new ask for a file that is being sent replaces the old one)
+  private restartOf(d: Download, seg: Seg): void {
+    for (const [link, s] of d.srcs) if (s === seg && !link.socket.destroyed) this.ask(d, link, seg);
+  }
+  // A person stopped sending (left, said no, failed): what they did not send goes back, and somebody else is asked
+  // transient: the link broke (the person may be back through a new one in a moment), so they are not written off, and nothing fails yet
+  private lostSource(g: Live, d: Download, link: Link, whyNot: string, transient = false): void {
+    const seg = d.srcs.get(link);
+    if (seg) { d.plan.release(seg); d.srcs.delete(link); }
+    if (d.probing === link) d.probing = null;
+    if (transient && d.retries < 6) {
+      d.retries++;
+      clearTimeout(d.wait);
+      d.wait = setTimeout(() => { d.wait = undefined; this.feed(g, d, whyNot); }, 1500);
+    } else d.tried.add(link.key);
+    this.feed(g, d, whyNot);
+  }
+  private endDownload(d: Download, state: 'done' | 'failed', error?: string): void {
+    this.dls.delete(`${d.id}:${d.h}`);
+    clearTimeout(d.wait);
+    // What is on disk is valid up to here, so a new try goes on from here whatever came after it
+    if (state === 'failed') cutTo(d.fd, d.plan.prefix());
+    closeFd(d.fd);
+    if (state === 'failed') for (const l of d.srcs.keys()) if (!l.socket.destroyed) l.socket.write(frame(DOOR.fileNo, { h: d.h }));
+    d.srcs.clear();
+    this.emitFile(d, state, error);
+  }
+  // Stops a download: what came stays, and a new try goes on from it
+  cancelFile(id: string, h: unknown): boolean {
+    const k = cleanImgHash(h);
+    const d = k ? this.dls.get(`${id}:${k}`) : undefined;
+    if (!d) return false;
+    this.endDownload(d, 'failed', 'Stopped.');
+    return true;
+  }
+
+  private async onFileWant(g: Live, link: Link, payload: Uint8Array): Promise<void> {
+    const body = decodeJson(payload);
+    const h = cleanImgHash(body?.h), off = Number(body?.off ?? 0);
+    const no = () => { if (!link.socket.destroyed) link.socket.write(frame(DOOR.fileNo, { h })); };
+    const id = g.rec.id;
+    const owner = h ? this.o.store.fileOwner(id, h) : undefined;
+    const p = h ? this.o.store.filePath(id, h) : null;
+    if (!h || !owner?.file || !p || !Number.isInteger(off) || off < 0 || off >= owner.file.n || !fileExists(p)) return no();
+    // What I sent is for whoever asks; what someone else sent, only while this device shares pictures and files
+    if (owner.author !== this.selfKey && !(groupShare.on && groupShare.images)) return no();
+    const sending = link.sending ?? (link.sending = new Map());
+    // A new ask for a file that is being sent (they stopped it and went on): the old one stops, this one goes on from where they say
+    const old = sending.get(h);
+    if (old) old.stop = true;
+    else if (sending.size >= MAX_SENDS) return;
+    let size = 0;
+    try { size = fileSize(p); } catch { return no(); }
+    if (size !== owner.file.n) return no();
+    // From off to end (a stretch of the file, when several people send at once); an older client that does not know `end` sends to the end of the file
+    const end = body?.end === undefined ? size : Number(body.end);
+    if (!Number.isInteger(end) || end <= off || end > size) return no();
+    const st = { stop: false };
+    sending.set(h, st);
+    const hash = unhex(h);
+    let fh: FileHandle | null = null;
+    try {
+      fh = await openForRead(p);
+      // Read a few chunks at a time (fewer waits on the disk); the stream says when it can take more
+      const buf = Buffer.allocUnsafe(FILE_CHUNK * 16);
+      for (let pos = off; pos < end && !st.stop && !link.socket.destroyed;) {
+        const { bytesRead } = await fh.read(buf, 0, Math.min(buf.length, end - pos), pos);
+        if (!bytesRead) break;
+        for (let at = 0; at < bytesRead && !st.stop && !link.socket.destroyed; at += FILE_CHUNK) {
+          const part = buf.subarray(at, Math.min(bytesRead, at + FILE_CHUNK));
+          const out = new Uint8Array(48 + part.length);
+          out.set(hash, 0);
+          new DataView(out.buffer).setFloat64(32, pos + at);
+          new DataView(out.buffer).setFloat64(40, size);
+          out.set(part, 48);
+          if (!link.socket.write(rawFrame(DOOR.fileData, out))) await drained(link.socket);
+        }
+        pos += bytesRead;
+      }
+    } catch { /* the file went away, or the link did */ }
+    finally { if (sending.get(h) === st) sending.delete(h); await fh?.close().catch(() => {}); }
+  }
+
+  private onFileData(g: Live, link: Link, payload: Uint8Array): void {
+    if (payload.length <= 48) return;
+    const h = toHex(payload.subarray(0, 32));
+    const d = this.dls.get(`${g.rec.id}:${h}`);
+    const seg = d?.srcs.get(link);
+    if (!d || !seg || d.checking) return;
+    const v = new DataView(payload.buffer, payload.byteOffset, payload.byteLength);
+    const off = v.getFloat64(32), total = v.getFloat64(40), chunk = payload.subarray(48);
+    // The file the message names, in order within this person's stretch. What a stopped or cut send still had in flight is skipped.
+    const r = total === d.total && off >= 0 && off + chunk.length <= total ? d.plan.accept(seg, off, chunk.length) : null;
+    if (!r) return this.lostSource(g, d, link, 'The file did not arrive correctly.');
+    if (r.take) {
+      try { writeAt(d.fd, chunk.subarray(r.skip, r.skip + r.take), off + r.skip); } catch { return this.endDownload(d, 'failed', 'Could not write the file.'); }
+      d.got = d.plan.done;
+      // This person has the file: the next one may be tried
+      if (d.probing === link) { d.probing = null; this.feed(g, d, 'Nobody who has it is online right now.'); }
+    }
+    if (d.plan.complete) {
+      d.checking = true;
+      void this.finishDownload(g, d);
+      return;
+    }
+    if (d.plan.finished(seg)) {
+      // Their stretch is done: an old client that does not know about stretches goes on to the end of the file, so it is told to stop
+      if (off + chunk.length > seg.end && !link.socket.destroyed) link.socket.write(frame(DOOR.fileNo, { h: d.h }));
+      d.plan.finish(seg);
+      d.srcs.delete(link);
+      this.feed(g, d, 'Nobody who has it is online right now.');
+    }
+    const now = Date.now();
+    if (this.dls.get(`${d.id}:${d.h}`) === d && now - d.last >= 250) { d.last = now; this.emitFile(d, 'loading'); }
+  }
+  private async finishDownload(g: Live, d: Download): Promise<void> {
+    closeFd(d.fd);
+    const part = this.o.store.partPath(d.id, d.h)!;
+    let ok = false;
+    try { ok = (await sha256File(part)) === d.h; } catch { /* unreadable */ }
+    if (this.dls.get(`${d.id}:${d.h}`) !== d) return;
+    this.dls.delete(`${d.id}:${d.h}`);
+    if (!ok || !this.o.store.finishFile(d.id, part, d.h)) {
+      removeFile(part);
+      d.got = 0;
+      return this.emitFile(d, 'failed', 'The file arrived damaged. Try again.');
+    }
+    this.emitFile(d, 'done');
+    const m = this.o.store.fileOwner(d.id, d.h);
+    if (m) this.o.onChat(d.id, this.view(d.id, m));
+    this.o.changed();
+    void g;
+  }
+  private onFileNo(g: Live, link: Link, payload: Uint8Array): void {
+    const h = cleanImgHash(decodeJson(payload)?.h);
+    if (!h) return;
+    // To the one sending: stop
+    const s = link.sending?.get(h);
+    if (s) s.stop = true;
+    // To the one asking: not here; what they were to send goes to the others, and somebody else is asked
+    const d = this.dls.get(`${g.rec.id}:${h}`);
+    if (d && d.srcs.has(link)) this.lostSource(g, d, link, 'Nobody who is online has this file.');
+  }
+
+  // Where a file held here is, and how big (for saving it or showing it)
+  fileInfo(id: string, h: unknown): { path: string; name: string; n: number; mime: string } | null {
+    const k = cleanImgHash(h);
+    const m = k && this.live.has(id) ? this.o.store.fileOwner(id, k) : undefined;
+    const p = m?.file && this.o.store.hasFile(id, k) ? this.o.store.filePath(id, k) : null;
+    return m?.file && p ? { path: p, name: m.file.name, n: m.file.n, mime: m.file.mime } : null;
+  }
+  // A piece of a file held here (the phone has no folder to save into, and a small file is shown from its bytes)
+  async readFile(id: string, h: unknown, off: unknown, len: unknown): Promise<Uint8Array | null> {
+    const info = this.fileInfo(id, h);
+    const o = Number(off), n = Number(len);
+    if (!info || !Number.isInteger(o) || o < 0 || o >= info.n || !Number.isInteger(n) || n < 1) return null;
+    const fh = await openForRead(info.path).catch(() => null);
+    if (!fh) return null;
+    try {
+      const buf = Buffer.allocUnsafe(Math.min(n, 1024 * 1024, info.n - o));
+      const { bytesRead } = await fh.read(buf, 0, buf.length, o);
+      return new Uint8Array(buf.buffer, buf.byteOffset, bytesRead);
+    } finally { await fh.close().catch(() => {}); }
+  }
+
   // The bytes of a picture held here, for the page
   image(id: string, h: unknown): Uint8Array | null {
     const k = cleanImgHash(h);
@@ -1006,15 +1407,39 @@ export class GroupHub {
         online: key => !!g?.links.get(key)?.ready,
         friendOf: key => this.o.friendOfCallKey(key),
         friendName: f => this.o.friendName(f),
+        friends: this.o.friends?.(),
         call: inMine
-          ? { callId: inMine.callId, name: inMine.name, admin: inMine.admin, size: inMine.size, mine: true }
-          : remote ? { callId: remote.callId, name: remote.name, admin: remote.relayKey, size: remote.size, mine: false } : null
+          ? { callId: inMine.callId, name: inMine.name, admin: inMine.admin, size: inMine.size, mine: true, ...(inMine.ch && { ch: inMine.ch }) }
+          : remote ? { callId: remote.callId, name: remote.name, admin: remote.relayKey, size: remote.size, mine: false, ...(remote.ch && { ch: remote.ch }) } : null,
+        calls: [
+          ...(inMine ? [{ callId: inMine.callId, name: inMine.name, admin: inMine.admin, size: inMine.size, mine: true, ...(inMine.ch && { ch: inMine.ch }) }] : []),
+          ...(g ? this.remoteCalls(g).filter(c => c.callId !== inMine?.callId).map(c => ({ callId: c.callId, name: c.name, admin: c.relayKey, size: c.size, mine: false, ...(this.chOf(g, c.ch) && { ch: this.chOf(g, c.ch) }) })) : [])
+        ]
       });
     });
   }
 }
 
-interface Extras { online(key: string): boolean; friendOf(key: string): string | undefined; friendName(friend: string): string; call: P2pSavedGroup['call'] }
+interface Extras { online(key: string): boolean; friendOf(key: string): string | undefined; friendName(friend: string): string; call: P2pSavedGroup['call']; calls?: P2pSavedGroup['calls']; friends?: FriendLine[] }
+
+export interface FriendLine { key: string; name: string; status: string; callKey?: string }
+
+// A friend's call key is learned when they come online (their hello), so right after an update, or for a friend who has not been online
+// since, a member is not yet known as one. Until it is, the member who goes by exactly the name of one friend, when no other member and no other
+// friend does, is shown as that friend. This is only a label for the page (nothing is saved, nothing is trusted): the friend's own hello
+// replaces it as soon as they are online.
+export function guessFriends(friends: FriendLine[], members: { key: string; name: string }[], known: (key: string) => string | undefined): Map<string, string> {
+  const norm = (n: string) => n.trim().toLowerCase();
+  const out = new Map<string, string>();
+  const taken = new Set(members.map(m => known(m.key)).filter((f): f is string => !!f));
+  for (const f of friends) {
+    if (f.status !== 'friend' || f.callKey || taken.has(f.key) || !norm(f.name)) continue;
+    if (friends.filter(o => o.status === 'friend' && norm(o.name) === norm(f.name)).length !== 1) continue;
+    const named = members.filter(m => !known(m.key) && norm(m.name) === norm(f.name));
+    if (named.length === 1) out.set(named[0].key, f.key);
+  }
+  return out;
+}
 
 // The rules of a group worked out from its entries, once for each list held (a list is replaced when it changes)
 const folded = new WeakMap<readonly RoleEntry[], { owner: string; st: RolesState }>();
@@ -1027,27 +1452,29 @@ function foldCached(list: readonly RoleEntry[], owner: string): RolesState {
 }
 
 function describe(rec: GroupRecord, msgs: GroupMsg[], selfKey: string, x: Extras): P2pSavedGroup {
+  const guessed = x.friends ? guessFriends(x.friends, rec.people.members.filter(m => m.key !== selfKey), x.friendOf) : new Map<string, string>();
   return {
     roles: rolesView(foldCached(rec.roles ?? [], rec.owner ?? ''), selfKey),
     id: rec.id,
     name: rec.name,
     createdAt: rec.createdAt,
     members: rec.people.members.map(m => {
-      const friend = m.key === selfKey ? undefined : x.friendOf(m.key);
+      const friend = m.key === selfKey ? undefined : x.friendOf(m.key) ?? guessed.get(m.key);
       return { key: m.key, name: friend ? x.friendName(friend) : m.name, ...(friend && { friend }), online: m.key === selfKey || x.online(m.key), self: m.key === selfKey };
     }).sort((a, b) => Number(b.self) - Number(a.self) || Number(b.online) - Number(a.online) || a.name.localeCompare(b.name)),
     call: x.call,
+    calls: x.calls ?? [],
     unread: msgs.filter(m => m.author !== selfKey && m.at > rec.readAt).length,
     lastAt: msgs.at(-1)?.at ?? 0
   };
 }
 
 // The groups before the network is joined: kept ones are shown, with nobody online
-export const idleGroups = (store: GroupStore, selfKey: string): P2pSavedGroup[] =>
-  [...store.groups.values()].map(rec => describe(rec, store.messages(rec.id), selfKey, { online: () => false, friendOf: () => undefined, friendName: () => '', call: null }));
+export const idleGroups = (store: GroupStore, selfKey: string, friendOf: (callKey: string) => string | undefined = () => undefined, friendName: (friend: string) => string = () => '', friends?: FriendLine[]): P2pSavedGroup[] =>
+  [...store.groups.values()].map(rec => describe(rec, store.messages(rec.id), selfKey, { online: () => false, friendOf, friendName, friends, call: null }));
 
 export const idleMessages = (store: GroupStore, id: string, selfKey: string): P2pGroupMessage[] =>
-  store.messages(id).map(m => ({ id: m.id, author: m.author, name: m.name, text: m.text, at: m.at, mine: m.author === selfKey, ...(m.edited ? { edited: m.edited } : {}), ...(m.re ? { re: m.re } : {}), ...(m.img && { img: { ...m.img, have: store.hasImg(id, m.img.h) } }) }));
+  store.messages(id).map(m => ({ id: m.id, author: m.author, name: m.name, text: m.text, at: m.at, mine: m.author === selfKey, ...(m.ch ? { ch: m.ch } : {}), ...(m.edited ? { edited: m.edited } : {}), ...(m.re ? { re: m.re } : {}), ...(m.img && { img: { ...m.img, have: store.hasImg(id, m.img.h) } }), ...(m.file && { file: { ...m.file, have: store.hasFile(id, m.file.h) } }) }));
 
 // Deleting a message of mine while the network is not joined (the groups are only read from disk): it can not be signed or sent now, so it is
 // removed from this device only (its tag has no signature, and nobody is told)
@@ -1063,8 +1490,10 @@ function viewOf(o: HubOptions, m: GroupMsg, selfKey: string, groupId?: string): 
   const friend = m.author === selfKey ? undefined : o.friendOfCallKey(m.author);
   return {
     id: m.id, author: m.author, name: friend ? o.friendName(friend) : m.name, text: m.text, at: m.at, mine: m.author === selfKey,
+    ...(m.ch ? { ch: m.ch } : {}),
     ...(m.edited ? { edited: m.edited } : {}),
     ...(m.re ? { re: m.re } : {}),
-    ...(m.img && { img: { ...m.img, have: groupId ? o.store.hasImg(groupId, m.img.h) : false } })
+    ...(m.img && { img: { ...m.img, have: groupId ? o.store.hasImg(groupId, m.img.h) : false } }),
+    ...(m.file && { file: { ...m.file, have: groupId ? o.store.hasFile(groupId, m.file.h) : false } })
   };
 }

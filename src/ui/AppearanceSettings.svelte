@@ -10,6 +10,7 @@
   import { ui } from '../lib/ui.svelte.ts';
   import { themePresets, type ThemePreset } from '../lib/theme-presets.svelte.ts';
   import ThemePresetCard from './ThemePresetCard.svelte';
+  import ColorPreview from './ColorPreview.svelte';
 
   // 'themes': color schemes, custom colors, backgrounds and presets. 'interface': the interface, transparency and rounded edges
   let { part = 'themes' }: { part?: 'themes' | 'interface' } = $props();
@@ -215,6 +216,12 @@
             <span class="label">{c.label}</span>
             <input type="text" class="hex" value={colors[c.key]} maxlength="7" spellcheck="false" aria-label="{c.label}, hex value"
               oninput={(e) => hexInput(c.key, e)} onblur={(e) => hexDone(c.key, e)} />
+            <!-- Hover for a second or click: what the color is for, and the app with that spot outlined -->
+            <Help label="Where is {c.label} used?">
+              <p><strong>{c.label}</strong></p>
+              <p>{c.hint}</p>
+              <div class="spot"><ColorPreview {colors} focus={c.key} /></div>
+            </Help>
           </div>
         {/each}
       </div>
@@ -393,10 +400,11 @@
   .custom-bar { display: flex; flex-wrap: wrap; gap: 10px; align-items: center; justify-content: space-between; }
   .from { display: flex; align-items: center; gap: 8px; font-size: 14px; }
   .reset { padding: 0 14px; border: 1px solid var(--line); color: var(--text-dim); }
-  .colors { display: grid; grid-template-columns: repeat(auto-fill, minmax(230px, 1fr)); gap: 8px 14px; margin-top: 8px; }
+  .colors { display: grid; grid-template-columns: repeat(auto-fill, minmax(260px, 1fr)); gap: 8px 14px; margin-top: 8px; }
   .color { display: flex; align-items: center; gap: 8px; min-width: 0; }
   .color .label { flex: 1; min-width: 0; font-size: 14px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
   .pick { width: 34px; height: 28px; padding: 0; border: 1px solid var(--line); background: transparent; cursor: pointer; flex: none; }
+  .color :global(.help-btn) { margin-left: -2px; }
   .hex { width: 84px; flex: none; font-family: var(--mono); font-size: 13px; }
   .bgbox { margin-top: 8px; display: flex; flex-direction: column; border: 1px solid var(--line); background: var(--bg-1); }
   .bgrow { padding: 10px 12px; display: flex; flex-direction: column; gap: 8px; }

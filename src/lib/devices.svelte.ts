@@ -132,7 +132,7 @@ class Devices {
       this.status(dev.key, { state: 'done', stage: 'done', result, incoming, error: undefined, at: Date.now() });
       // What came is shown now: the friend list and their pictures, and the profile
       for (const k of result.here.removedKeys) p2p.forget(k);
-      if (result.here.friends || result.here.pictures || result.here.removed) void p2p.refresh();
+      if (result.here.friends || result.here.pictures || result.here.removed || result.here.groups) void p2p.refresh();
     } catch (e) {
       // A sync that gave way to the other device's (both pressed Sync at once) is not an error: the other one carries on
       if (!run.superseded) this.status(dev.key, { state: 'error', error: message(e), incoming, at: Date.now() });

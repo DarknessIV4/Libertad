@@ -165,6 +165,33 @@ test('a friend’s profile arrives, changes reach me while online, and a change 
   }
 });
 
+test('a description sent on its own reaches a friend at once, even in a call, and leaves the pictures as they were', needDht, async () => {
+  const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'p2p-prof-'));
+  const net = await createTestnet(4);
+  const ann = await peer(net.bootstrap, 'Ann', dir);
+  const bob = await peer(net.bootstrap, 'Bob', dir);
+  try {
+    const bytes = pic(7, 30000);
+    ann.node.setProfile({ text: '<p>Before</p>', slots: { avatar: { kind: 'file', mime: 'image/png', bytes }, banner: { kind: 'color', color: '#336699' } } });
+    await befriend(ann, bob);
+    const got = async () => (await bob.profiles.read(ann.node.publicKey))!;
+    await until('first profile', async () => (await got()).slots.avatar?.kind === 'file');
+
+    // A call is on: a full profile waits for it to end, the description alone does not
+    (ann.node as unknown as { call: unknown }).call = { key: bob.node.publicKey };
+    ann.node.setProfileText('<p>Changed during the call</p>');
+    await until('text arrives', async () => (await got()).text === '<p>Changed during the call</p>');
+    const p = await got();
+    assert.deepEqual(p.slots.banner, { kind: 'color', color: '#336699' });
+    assert.ok(p.slots.avatar?.kind === 'file' && sha(p.slots.avatar.bytes) === sha(bytes));
+  } finally {
+    (ann.node as unknown as { call: unknown }).call = null;
+    await ann.node.stop(); await bob.node.stop();
+    await ann.dht.destroy(); await bob.dht.destroy();
+    await net.destroy();
+  }
+});
+
 test('a picture Bob already has is not sent again when he reconnects', needDht, async () => {
   const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'p2p-prof-'));
   const net = await createTestnet(4);

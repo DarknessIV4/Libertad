@@ -42,6 +42,8 @@ export type CallMethod =
   | 'identities.bundleIn'
   | 'identities.bundleOut'
   | 'identities.importBundle'
+  | 'identities.groupsOut'
+  | 'identities.groupsIn'
   | DevicesCall
   | DeveloperCall
   | 'open'
@@ -97,11 +99,19 @@ export type P2pCall =
   | 'p2p.sgShare'
   | 'p2p.sgSendImage'
   | 'p2p.sgImage'
+  | 'p2p.sgFileBegin'
+  | 'p2p.sgFilePiece'
+  | 'p2p.sgFileEnd'
+  | 'p2p.sgFileAbort'
+  | 'p2p.sgFileGet'
+  | 'p2p.sgFileCancel'
+  | 'p2p.sgFileRead'
   | 'p2p.sgRename'
   | 'p2p.sgCall'
   | 'p2p.sgJoin'
   | 'p2p.sgInvite'
   | 'p2p.sgFriendRequest'
+  | 'p2p.sgChannel'
   | 'p2p.sgRoles'
   | 'p2p.sgMod'
   | 'p2p.sgSend'
@@ -117,6 +127,7 @@ export type P2pCall =
   | 'p2p.networkChanged'
   | 'p2p.upload'
   | 'p2p.setProfile'
+  | 'p2p.setProfileText'
   | 'p2p.setPictureLimit'
   | 'p2p.profile'
   | 'p2p.profileBytes'
@@ -153,7 +164,7 @@ export interface EventMsg { name: EventName; connId: string; args: unknown[] }
 
 // What the friend network reports (not tied to a connection): the state, the friend's audio frames and call setup messages
 // (bytes as base64), and a ping that a friend's profile changed, and a line from the device an identity is being received from (null: the link closed), and the linked devices (their state; a line from one of them: key, text)
-export type P2pEventName = 'state' | 'audio' | 'groupAudio' | 'sgChat' | 'sgTyping' | 'signal' | 'groupSignal' | 'profile' | 'pair' | 'devicesState' | 'devicesLine';
+export type P2pEventName = 'state' | 'audio' | 'groupAudio' | 'sgChat' | 'sgTyping' | 'sgFile' | 'signal' | 'groupSignal' | 'profile' | 'pair' | 'devicesState' | 'devicesLine';
 // A group call's audio crosses the channel in batches, one per 20 ms tick (a JSON message with base64 for each packet is costly at
 // 150 or more a second): what the phone's backend hands the page (GroupAudioIn[]) and the page the backend (GroupAudioOut[])
 export interface GroupAudioIn { id: number; frame: number; last: boolean; b64: string }

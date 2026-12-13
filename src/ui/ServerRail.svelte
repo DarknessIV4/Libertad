@@ -14,6 +14,7 @@
   import { ui } from '../lib/ui.svelte.ts';
   import { groups } from '../lib/groups.svelte.ts';
   import { groupMenu } from '../lib/group-actions.ts';
+  import { notifications } from '../lib/notifications.svelte.ts';
 
   let { onadd, onedit, onsettings, onbrowse }:
     { onadd: () => void; onedit: (s: SavedServer) => void; onsettings: () => void; onbrowse: () => void } = $props();
@@ -112,6 +113,13 @@
   <!-- The public list and its pings need the desktop app -->
   {#if desktop}<button class="tile add" title="Browse public servers" onclick={onbrowse}><Icon name="globe" /></button>{/if}
   <div class="spacer"></div>
+  <button class="tile ghost bell" class:open={notifications.open} aria-label="Notifications{notifications.unreadMentions ? `, ${notifications.unreadMentions} unread mention${notifications.unreadMentions === 1 ? '' : 's'}` : ''}"
+    title={notifications.unreadMentions ? `Notifications: ${notifications.unreadMentions} unread mention${notifications.unreadMentions === 1 ? '' : 's'}` : 'Notifications'} onclick={() => notifications.show()}>
+    <Icon name="bell" />
+    {#if notifications.unreadMentions}
+      <span class="mentions"><Icon name="at" size={10} />{notifications.unreadMentions > 99 ? '99+' : notifications.unreadMentions}</span>
+    {:else if notifications.unreadAnnouncements}<span class="dot" aria-hidden="true"></span>{/if}
+  </button>
   {#if desktop}<button class="tile ghost" title="Friends" onclick={() => (p2p.open = true)}><Icon name="phone" />{#if p2p.requests.length}<span class="badge">{p2p.requests.length}</span>{/if}</button>{/if}
   <button class="tile ghost" title="Settings" onclick={onsettings}><Icon name="settings" /></button>
   <!-- You: your picture and card, also before any server -->
@@ -131,7 +139,7 @@
   .tile.voice { order: -1; }
   .tile.group { background: var(--bg-2); border: 1px solid var(--line); }
   .rail {
-    width: 68px; flex: none; background-color: var(--glass-0, transparent); background-image: linear-gradient(rgb(0 0 0 / var(--panel-shade, 0.4)), rgb(0 0 0 / var(--panel-shade, 0.4))); backdrop-filter: blur(var(--panel-blur, 10px)); display: flex; flex-direction: column;
+    width: 68px; flex: none; background-color: var(--glass-rail, var(--glass-0, transparent)); background-image: linear-gradient(rgb(0 0 0 / var(--panel-shade, 0.4)), rgb(0 0 0 / var(--panel-shade, 0.4))); backdrop-filter: blur(var(--panel-blur, 10px)); display: flex; flex-direction: column;
     align-items: center; gap: 8px; padding: 12px 0; overflow-y: auto;
   }
   .tile {
@@ -162,6 +170,11 @@
   .add:hover { background: var(--speaking); color: var(--bg-0); }
   .ghost { background: transparent; color: var(--text-dim); }
   .ghost:hover { background: var(--bg-3); color: var(--text); }
+  .bell.open { background: var(--bg-3); color: var(--text); }
+  /* An @ and the number of times you were called, over the bell */
+  .mentions { position: absolute; right: -5px; top: -5px; display: inline-flex; align-items: center; gap: 1px; min-width: 20px; height: 18px; padding: 0 4px; font-size: 10px; font-weight: 700; line-height: 1; letter-spacing: 0; background: var(--danger); color: #fff; border: 2px solid var(--bg-0); }
+  .mentions :global(svg) { stroke-width: 2.6; }
+  .dot { position: absolute; right: 8px; top: 8px; width: 9px; height: 9px; background: var(--accent); border: 2px solid var(--bg-0); }
   .me { background: transparent; }
   .me:hover { background: transparent; }
   .spacer { flex: 1; }

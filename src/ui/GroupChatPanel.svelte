@@ -1,9 +1,11 @@
 <script lang="ts">
   import Icon from './Icon.svelte';
   import GroupLog from './GroupLog.svelte';
+  import { dropFiles } from '../lib/drop-files.ts';
   import GroupComposer from './GroupComposer.svelte';
   import ResizeHandle from './ResizeHandle.svelte';
   import { groups } from '../lib/groups.svelte.ts';
+  import { chatTitle } from '../lib/group-helpers.ts';
   import { chatDock, isChatEmpty } from '../lib/chat-dock.svelte.ts';
   import { menu } from '../lib/menu.svelte.ts';
   import { customBackgroundItems } from '../lib/custom-bg-menu.ts';
@@ -20,14 +22,16 @@
     document.addEventListener('visibilitychange', on);
     return () => { document.removeEventListener('visibilitychange', on); groups.setVisible(false); };
   });
+  let composer = $state<ReturnType<typeof GroupComposer>>();
+  const chName = $derived(chatTitle(group, groups.textChannel(group.id)));
 </script>
 
-<aside class="cpanel" aria-label="Group chat" style:width="{chatDock.width}px" onpointerdown={e => chatDock.pointerDown(e)}
+<aside class="cpanel" aria-label="Group chat" use:dropFiles={(f: File[]) => composer?.dropped(f)} style:width="{chatDock.width}px" onpointerdown={e => chatDock.pointerDown(e)}
   oncontextmenu={e => { if (isChatEmpty(e.target)) menu.show(e, customBackgroundItems('right')); }}>
   <ResizeHandle bind:width={chatDock.width} edge="left" min={280} max={maxW} initial={380} storageKey="libertad.chatPanelWidth" label="Resize chat" />
   <header class="cheader">
     <Icon name="hash" size={20} />
-    <h1>{group.name}</h1>
+    <h1>{chName || group.name}</h1>
     <span class="grow"></span>
     <button class="icon-btn" onclick={() => chatDock.set('middle')} title="Move the chat back to the middle" aria-label="Move the chat back to the middle"><Icon name="back" /></button>
   </header>
@@ -41,7 +45,7 @@
       {/snippet}
     </GroupLog>
   </div>
-  <GroupComposer id={group.id} placeholder={`Message ${group.name}`} />
+  <GroupComposer bind:this={composer} id={group.id} placeholder={chName ? `Message #${chName}` : `Message ${group.name}`} />
 </aside>
 
 <style>

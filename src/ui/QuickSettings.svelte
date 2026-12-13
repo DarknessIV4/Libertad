@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { limitFrom, cleanLimit, formatSize } from '../core/file-size.ts';
   import { onMount } from 'svelte';
   import { store, THEMES, type ThemeId } from '../lib/settings.svelte.ts';
   import { voice } from '../lib/audio/voice.svelte.ts';
@@ -138,6 +139,7 @@
     { id: 'nw-match', label: "Follow the host's bitrate for shared streams", section: 'Networking', kind: 'toggle', show: relayOn, checked: () => s.swarmMatchHost, toggle: on => { s.swarmMatchHost = on; save(); } },
     { id: 'nw-auto', label: 'Download files by themselves', section: 'Networking', kind: 'select', keywords: 'chat files', value: () => String(s.autoDownload),
       options: () => [{ value: '0', label: 'Never, only when clicked' }, { value: '5', label: 'Up to 5 MB' }, { value: '20', label: 'Up to 20 MB' }, { value: '100', label: 'Up to 100 MB' }, { value: '500', label: 'Up to 500 MB' }], choose: v => { s.autoDownload = Number(v); save(); } },
+    { id: 'nw-maxfile', label: 'Largest file to send', section: 'Networking', kind: 'text', keywords: 'chat files groups limit size', placeholder: '100 GB', text: () => formatSize(cleanLimit(s.maxFileSize)), commit: v => { const r = limitFrom(v); if (r) { s.maxFileSize = r.bytes; save(); } } },
     { id: 'nw-thumb', label: 'Send a preview picture with pictures and videos', section: 'Networking', kind: 'toggle', checked: () => s.sendThumbnails, toggle: on => { s.sendThumbnails = on; save(); } },
     { id: 'nw-lp', label: 'Link previews', section: 'Networking', kind: 'select', value: () => previewMode(), options: () => [{ value: 'direct', label: 'Fetched by this computer' }, { value: 'off', label: 'Off' }], choose: v => { s.linkPreviews = v as typeof s.linkPreviews; save(); } },
     { id: 'nw-yt', label: 'YouTube links', section: 'Networking', kind: 'select', value: () => s.youtube, options: () => [{ value: 'off', label: 'Plain links' }, { value: 'click', label: 'Player card, loads when clicked' }, { value: 'thumbnail', label: 'Player card with thumbnail' }], choose: v => { s.youtube = v as typeof s.youtube; save(); } },
@@ -193,7 +195,7 @@
     // Profile
     ...(desktop ? [{ id: 'pr-yt', label: "Don't sync history with YouTube", section: 'Profile', kind: 'toggle', checked: () => yt.noHistory, toggle: on => yt.setNoHistory(on) } as Item] : []),
     ...(native?.devices ? ([
-      ['enabled', 'Sync with my linked devices'], ['profile', 'Sync profile'], ['friends', 'Sync friends'], ['friendCards', "Sync friends' profiles"], ['addons', 'Sync Add-Ons']
+      ['enabled', 'Sync with my linked devices'], ['profile', 'Sync profile'], ['friends', 'Sync friends'], ['friendCards', "Sync friends' profiles"], ['addons', 'Sync Add-Ons'], ['servers', 'Sync servers and groups']
     ] as const).map(([k, label]) => ({
       id: `dv-${k}`, label, section: 'Profile', kind: 'toggle', keywords: 'devices',
       show: () => devices.list.length > 0, disabled: () => k !== 'enabled' && !devices.options.enabled,

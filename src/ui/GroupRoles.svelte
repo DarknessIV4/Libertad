@@ -22,7 +22,10 @@
     kick: { name: 'Kick', note: 'Remove people from the group (they can be invited back) or from the call.' },
     ban: { name: 'Ban', note: 'Remove people for good, and take a ban back.' },
     createRoles: { name: 'Create roles', note: 'Make new roles, under their own.' },
-    editRoles: { name: 'Edit roles', note: 'Change and remove roles under their own, and give them to people.' }
+    editRoles: { name: 'Edit roles', note: 'Change and remove roles under their own, and give them to people.' },
+    createChannels: { name: 'Create channels', note: 'Add voice and chat channels to the group (right-click the channel list).' },
+    editChannels: { name: 'Edit channels', note: 'Rename, delete and rearrange (hold and drag) the voice and chat channels people made. What was written in a deleted channel goes with it.' },
+    mentionRoles: { name: 'Mention roles', note: 'Call everybody with a role by writing @Role in the chat, and everybody in the group with @everyone or @all.' }
   };
 
   let tab = $state<'roles' | 'members' | 'bans'>('roles');
@@ -37,17 +40,17 @@
 
   // The role being made or changed. id '' is a new one.
   let selected = $state<string>('');
-  let draft = $state<{ id: string; name: string; color: string; perms: GroupPerm[] }>({ id: '', name: '', color: '#5865f2', perms: [] });
+  let draft = $state<{ id: string; name: string; color: string; perms: GroupPerm[]; mentionable: boolean }>({ id: '', name: '', color: '#5865f2', perms: [], mentionable: false });
   let drafting = $state(false);
 
   function pick(role: GroupRole) {
     selected = role.id;
-    draft = { id: role.id, name: role.name, color: role.color, perms: [...role.perms] };
+    draft = { id: role.id, name: role.name, color: role.color, perms: [...role.perms], mentionable: role.mentionable };
     drafting = true; error = '';
   }
   function startNew() {
     selected = '';
-    draft = { id: '', name: '', color: '#5865f2', perms: [] };
+    draft = { id: '', name: '', color: '#5865f2', perms: [], mentionable: false };
     drafting = true; error = '';
   }
   const editable = $derived(drafting && (draft.id ? !!r && canEdit(r.roles.find(x => x.id === draft.id)!) : canMake));
@@ -66,7 +69,7 @@
   async function save() {
     const name = draft.name.trim();
     if (draft.id !== EVERYONE && !name) { error = 'The role needs a name.'; return; }
-    const act: Record<string, unknown> = { t: 'role', name, color: draft.color, perms: [...draft.perms] };
+    const act: Record<string, unknown> = { t: 'role', name, color: draft.color, perms: [...draft.perms], mentionable: draft.id !== EVERYONE && draft.mentionable };
     if (draft.id) act.id = draft.id;
     const before = new Set(r?.roles.map(x => x.id));
     if (await run(act) && !draft.id) {
@@ -92,11 +95,11 @@
   }
   async function move(role: GroupRole, by: -1 | 1) {
     const pos = newPos(role, by);
-    if (pos !== null) await run({ t: 'role', id: role.id, name: role.name, color: role.color, perms: [...role.perms], pos });
+    if (pos !== null) await run({ t: 'role', id: role.id, name: role.name, color: role.color, perms: [...role.perms], mentionable: role.mentionable, pos });
   }
 
   // Members and their roles: a role is given or taken by clicking it; I may do that for people below me, with roles below me
-  const above = (key: string) => !!r && (owner ? key !== r.owner : my.has('editRoles') && r.me.rank !== null && key !== r.owner && (r.ranks[key] === undefined || r.me.rank < r.ranks[key]));
+  const above = (key: string) => !!r && (owner ? true : my.has('editRoles') && r.me.rank !== null && key !== r.owner && (r.ranks[key] === undefined || r.me.rank < r.ranks[key]));
   const mayGiveRole = (role: GroupRole) => !!r && role.id !== EVERYONE && (owner || (r.me.rank !== null && role.pos > r.me.rank));
   async function assign(key: string, role: GroupRole) {
     const have = [...(r?.assign[key] ?? [])];
@@ -164,6 +167,13 @@
                 </li>
               {/each}
             </ul>
+            {#if draft.id !== EVERYONE}
+              <h4>Mentions</h4>
+              <label class="check">
+                <input type="checkbox" bind:checked={draft.mentionable} disabled={!editable || busy} />
+                <span><strong>Allow this role to be mentioned by lower roles</strong><span class="dim">On: people who stand below this role can mention it, if they may mention roles. Off: only people as high as this role, or higher, can. @{draft.name.trim() || 'Role'} is shown the same either way; a mention that is not allowed is plain text and calls nobody.</span></span>
+              </label>
+            {/if}
             {#if drafting && !editable}<p class="dim">{draft.id ? 'This role is as high as your own, or higher, or you may not edit roles: you can only look at it. Nobody can change a role that stands above theirs.' : 'You are not allowed to create roles.'}</p>{/if}
             <div class="actions">
               {#if draft.id && draft.id !== EVERYONE}<button class="btn danger" disabled={!editable || busy} onclick={remove}><Icon name="trash" size={14} /> Delete</button>{/if}
@@ -183,7 +193,7 @@
             <span class="chips">
               {#each r.roles.filter(x => x.id !== EVERYONE) as role (role.id)}
                 {@const has = mine.some(x => x.id === role.id)}
-                <button class="chip" class:on={has} style:--c={role.color} disabled={busy || m.key === r.owner || !above(m.key) || !mayGiveRole(role)}
+                <button class="chip" class:on={has} style:--c={role.color} disabled={busy || !above(m.key) || !mayGiveRole(role)}
                   aria-pressed={has} onclick={() => assign(m.key, role)}>{role.name}</button>
               {/each}
               {#if !r.roles.some(x => x.id !== EVERYONE)}<span class="dim">No roles yet. Make one under Roles.</span>{/if}

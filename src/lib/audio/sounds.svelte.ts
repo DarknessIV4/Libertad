@@ -31,6 +31,8 @@ export const SOUND_EVENTS = [
   { id: 'viewerLeft', group: 'Screen sharing', name: 'Someone stopped watching your screen', ts: 'LIBERTAD_VIEWER_LEFT', keys: ['viewer_left'] },
   { id: 'message', group: 'Chat', name: 'Channel message', ts: 'CHAT_RECEIVED_MESSAGE_CHANNEL', keys: ['chat_message_inbound', 'message'] },
   { id: 'mention', group: 'Chat', name: 'Someone mentioned you (@name or @all)', ts: 'LIBERTAD_MENTION', keys: ['mention', 'ping'] },
+  // Its own sound for being called in a saved group (until a file is chosen it follows the Mention file and switch, but has its own tone)
+  { id: 'groupMention', group: 'Chat', name: 'Someone mentioned you in a saved group', ts: 'LIBERTAD_GROUP_MENTION', keys: ['group_mention'], from: 'mention' },
   { id: 'privateMessage', group: 'Chat', name: 'Direct message', ts: 'CHAT_RECEIVED_MESSAGE_CLIENT', keys: ['private', 'direct', 'pm'] },
   { id: 'messageSent', group: 'Chat', name: 'You sent a message', ts: 'CHAT_SENT_MESSAGE_CHANNEL', keys: ['chat_message_outbound', 'sent'], off: true },
   { id: 'uploadDone', group: 'Chat', name: 'A file arrived', ts: 'OTHER_FILETRANSFER_COMPLETE', keys: ['filetransfer_complete', 'upload_done'] },
@@ -52,6 +54,10 @@ export const SOUND_EVENTS = [
   { id: 'groupCallDisconnected', group: 'Calls', name: 'A group call ended', ts: 'LIBERTAD_GROUP_CALL_DISCONNECTED', keys: ['group_call_disconnected'], from: 'disconnected' },
   { id: 'groupConnected', group: 'Calls', name: 'Someone of a saved group came online', ts: 'LIBERTAD_GROUP_CONNECTED', keys: ['group_connected', 'group_online'], from: 'userConnected', off: true },
   { id: 'groupDisconnected', group: 'Calls', name: 'Someone of a saved group went offline', ts: 'LIBERTAD_GROUP_DISCONNECTED', keys: ['group_disconnected', 'group_offline'], from: 'userDisconnected', off: true },
+  // Messages in a saved group: they follow the Message setting (switch and file) until a choice is made for them. `on`: on until switched
+  // off, even though the event it follows is off (the sound of sending a message in a server is off by default; in a group it plays).
+  { id: 'groupMessage', group: 'Chat', name: 'A message in a saved group', ts: 'LIBERTAD_GROUP_MESSAGE', keys: ['group_message'], from: 'message' },
+  { id: 'groupMessageSent', group: 'Chat', name: 'You sent a message in a saved group', ts: 'LIBERTAD_GROUP_MESSAGE_SENT', keys: ['group_message_sent'], from: 'messageSent', on: true },
   { id: 'ringFriend', group: 'Calls', name: 'A friend is calling (ringing)', ts: 'LIBERTAD_RING_FRIEND', keys: ['ring_friend', 'ringing_friend', 'ringtone'], from: 'privateMessage' },
   { id: 'ringGroup', group: 'Calls', name: 'You are invited to a group call (ringing)', ts: 'LIBERTAD_RING_GROUP', keys: ['ring_group', 'ringing_group'], from: 'privateMessage' }
 ] as const;
@@ -94,6 +100,7 @@ const TONES: Record<SoundEvent, [number, number, number][]> = {
   viewerLeft: [[1109, 0, 0.05], [880, 0.06, 0.08]],
   message: [[1047, 0, 0.06]],
   mention: [[880, 0, 0.07], [1175, 0.08, 0.07], [1568, 0.16, 0.14]],
+  groupMention: [[1319, 0, 0.06], [988, 0.07, 0.06], [1319, 0.14, 0.06], [1760, 0.21, 0.16]],
   privateMessage: [[1047, 0, 0.05], [1319, 0.07, 0.07]],
   messageSent: [[1319, 0, 0.04]],
   uploadDone: [[784, 0, 0.06], [1047, 0.07, 0.08]],
@@ -113,6 +120,8 @@ const TONES: Record<SoundEvent, [number, number, number][]> = {
   groupCallDisconnected: [[784, 0, 0.09], [659, 0.09, 0.09], [523, 0.18, 0.16]],
   groupConnected: [[740, 0, 0.07], [988, 0.08, 0.1]],
   groupDisconnected: [[988, 0, 0.07], [740, 0.08, 0.1]],
+  groupMessage: [[1047, 0, 0.06]],
+  groupMessageSent: [[1319, 0, 0.04]],
   ringFriend: [[1047, 0, 0.05], [1319, 0.07, 0.07]],
   ringGroup: [[1047, 0, 0.05], [1319, 0.07, 0.07]]
 };
@@ -211,8 +220,9 @@ class Sounds {
   isOn(ev: SoundEvent): boolean {
     const chosen = this.settings.on?.[ev];
     if (chosen != null) return chosen;
-    const def = SOUND_EVENTS.find(e => e.id === ev) as { off?: boolean; from?: SoundEvent } | undefined;
+    const def = SOUND_EVENTS.find(e => e.id === ev) as { off?: boolean; on?: boolean; from?: SoundEvent } | undefined;
     if (def?.off) return false;
+    if (def?.on) return true;
     return def?.from ? this.isOn(def.from) : true;
   }
 

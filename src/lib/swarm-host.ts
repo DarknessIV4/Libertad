@@ -6,7 +6,7 @@ import { newStreamKey, randomStreamId, type StreamKey } from '../core/swarm-auth
 import { limits, admitLayer, seedCount, reportInterval, type PeerInfo, type Admit } from '../core/seats.ts';
 import { assignRoles, rosterOf, encodeRoster, b64, type Roster, type ViewerInfo } from '../core/swarm-roster.ts';
 import type { Encoding } from '../core/swarm-caps.ts';
-import { FrameHub, probeHub, type HubShape } from './frame-hub.ts';
+import { FrameHub, probeHub, probeReason, type HubShape } from './frame-hub.ts';
 import { AudioSender } from './swarm-audio.ts';
 import { NO_DEP } from '../core/swarm-frames.ts';
 
@@ -23,7 +23,7 @@ export interface HostDeps {
   maxViewers(): number;
   // send the roster to these viewers (one message addressed to all of them)
   sendRoster(to: number[], text: string): void;
-  onOverload(): void;
+  onOverload(why?: string): void;
   // the name of a user, for the stats
   name?(id: number): string;
 }
@@ -65,9 +65,12 @@ export class SwarmHost {
   }
 
   // Null when this device cannot encode for a swarm (no WebCodecs encoder, no track processor)
+  // Why the last start gave null (for the stats overlay)
+  static whyNot = '';
   static async start(track: MediaStreamTrack, shape: HubShape, order: Encoding[], deps: HostDeps): Promise<SwarmHost | null> {
     const probe = await probeHub(order, shape);
-    if (!probe) return null;
+    if (!probe) { SwarmHost.whyNot = probeReason(); return null; }
+    SwarmHost.whyNot = '';
     const key = await newStreamKey();
     let host!: SwarmHost;
     const nodeRef: { n: SwarmNode | null } = { n: null };
@@ -84,7 +87,7 @@ export class SwarmHost {
     // Picture and sound share one numbering (the replay window and the frame cache work on it)
     hub.alloc = () => host.nextId++;
     host.audio = new AudioSender((pack, ts) => { void host.node.publish({ id: host.nextId++, key: false, layer: 0, ts, dep: NO_DEP, data: pack, audio: true }); });
-    hub.onOverload = () => deps.onOverload();
+    hub.onOverload = why => deps.onOverload(why);
     host.timer = setInterval(() => host.tick(), 50);
     return host;
   }

@@ -5,6 +5,7 @@
 // Mumble. Where no direct connection can be made, the Mumble server carries the pieces as chat
 // messages, limited by the server to about one a second. The file's hash comes with the
 // announcement, so what arrives is checked either way.
+import { cleanLimit, formatSize } from '../core/file-size.ts';
 import {
   FILE, FILE_DATA_ID, MAX_FILE, MAX_PIECES, FileAssembler, Sender, pumpRouted, RateLimiter, uploadRate, encodeFileSignal, parseBody, okId, validMeta,
   pieceBytes, pieceCount, pieceSize, pieceForm, pieceMessage, parsePiece, encode15, decode15,
@@ -389,7 +390,8 @@ class Files {
     if (!client) return 'Not connected.';
     if (!this.supported(s)) return `${file.name}: sending files needs a server running Mumble 1.4 or newer`;
     if (!file.size) return `${file.name}: the file is empty`;
-    if (file.size > MAX_FILE) return `${file.name}: too large (at most 100 GB)`;
+    const most = cleanLimit(store.settings.maxFileSize);
+    if (file.size > most || file.size > MAX_FILE) return `${file.name}: too large (at most ${formatSize(most)}, Settings > Networking)`;
     const c = pieceBytes(client.config);
     if (c < 1500) return `${file.name}: this server's message limit is too small for files`;
     const count = pieceCount({ s: file.size, c });

@@ -1,6 +1,6 @@
 import type { YoutubeResult } from '../core/youtube-search.ts';
 import type { PlatformApi, IdentitySummary, PingResult, PublicServer, PhoneTorrentApi, P2pApi } from './native.ts';
-import type { P2pState, P2pGroupMessage, FriendProfileData, ProfileSlot, FriendProfileItem, BundleResult } from '../core/p2p-wire.ts';
+import type { P2pState, P2pGroupMessage, FriendProfileData, ProfileSlot, FriendProfileItem, BundleResult, GroupsResult, P2pGroupFileEvent } from '../core/p2p-wire.ts';
 import type { DevicesState, DeviceView } from '../core/devices-wire.ts';
 import type { TorrentInfo, TorrentPlay, TorrentStats } from '../core/torrent-meta.ts';
 import type { Cue, SubtitleOption } from '../core/subtitles.ts';
@@ -383,10 +383,29 @@ export function createP2pApi(backend: AndroidBackend): P2pApi {
       const r = await call('p2p.sgImage', id, h);
       return typeof r === 'string' ? Uint8Array.from(atob(r), c => c.charCodeAt(0)) : null;
     },
+    // A file goes over in pieces of base64 (the bridge carries text); the phone saves from pieces read back
+    sgFileBegin: async (id, name, size, mime) => { const r = await call('p2p.sgFileBegin', id, name, size, mime); return typeof r === 'string' ? r : null; },
+    sgFilePiece: async (up, offset, bytes) => {
+      let bin = '';
+      for (let i = 0; i < bytes.length; i += 8192) bin += String.fromCharCode(...bytes.subarray(i, i + 8192));
+      return (await call('p2p.sgFilePiece', up, offset, btoa(bin))) === true;
+    },
+    sgFileEnd: async (up, text, re) => (await call('p2p.sgFileEnd', up, text, re)) === true,
+    sgFileAbort: async up => { await call('p2p.sgFileAbort', up); },
+    sgFileGet: async (id, h) => (await call('p2p.sgFileGet', id, h)) === true,
+    sgFileCancel: async (id, h) => (await call('p2p.sgFileCancel', id, h)) === true,
+    sgFileRead: async (id, h, off, len) => {
+      const r = await call('p2p.sgFileRead', id, h, off, len);
+      return typeof r === 'string' ? Uint8Array.from(atob(r), c => c.charCodeAt(0)) : null;
+    },
+    sgFileSave: async () => null,
+    sgFileReveal: async () => false,
+    onSgFile: fn => on('sgFile', e => fn(e as P2pGroupFileEvent)),
     sgRename: async (id, name) => { await call('p2p.sgRename', id, name); },
     sgCall: async (id, ring) => (await call('p2p.sgCall', id, ring)) === true,
     sgJoin: async id => (await call('p2p.sgJoin', id)) === true,
     sgInvite: async (id, who) => Number(await call('p2p.sgInvite', id, who)) || 0,
+    sgChannel: async (id, kind, ch) => (await call('p2p.sgChannel', id, kind, ch)) === true,
     sgRoles: async (id, act) => String((await call('p2p.sgRoles', id, act)) ?? ''),
     sgMod: async (id, member, op) => String((await call('p2p.sgMod', id, member, op)) ?? ''),
     sgFriendRequest: async (id, callKey) => String((await call('p2p.sgFriendRequest', id, callKey)) ?? ''),
@@ -405,6 +424,7 @@ export function createP2pApi(backend: AndroidBackend): P2pApi {
     setBootstrap: async text => (await call('p2p.setBootstrap', text)) === true,
     networkChanged: async () => { await call('p2p.networkChanged'); },
     setProfile: async profile => { await call('p2p.setProfile', await encodeProfileOut(profile, call)); },
+    setProfileText: async text => { await call('p2p.setProfileText', text); },
     setPictureLimit: async bytes => { await call('p2p.setPictureLimit', bytes); },
     profile: async key => decodeProfileIn(key, await call('p2p.profile', key), call),
     onProfile: fn => on('profile', key => fn(String(key))),
@@ -503,6 +523,8 @@ export function createAndroidApi(bridgeFor: () => Promise<Bridge> = capacitorBri
         }
       },
       // The text goes over in pieces, like a picture: it holds the friends' pictures
+      exportGroups: (id, withRemoved) => call<string>('identities.groupsOut', id, !!withRemoved),
+      importGroups: (id, text) => call<GroupsResult>('identities.groupsIn', id, text),
       importBundle: async (id, bundle) => {
         for (let at = 0; at < bundle.length || at === 0; at += PIECE) await call('identities.bundleIn', at, bundle.slice(at, at + PIECE));
         return await call<BundleResult>('identities.importBundle', id);

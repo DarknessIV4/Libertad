@@ -9,12 +9,15 @@ import { desktop } from './native.ts';
 import { isAndroid } from './platform.ts';
 import { rtcConfig, gathered, unmaskLocal, describeIce, explainFailure } from './ice.ts';
 import { store } from './settings.svelte.ts';
+import { rateStun } from './stun-pick.ts';
+import { fastestAnswer } from '../core/ice-diagnose.ts';
 import { ui } from './ui.svelte.ts';
 import { sounds } from './audio/sounds.svelte.ts';
 import { soundInfo, captureSound, releaseSound, type SoundInfo } from './share-sound.ts';
 import { NO_CAP, parseCap, capFps, capScale, isCapped, type ViewerCap } from './stream-quality.ts';
 import { androidVideo } from './android-capture.ts';
 import { codecOrder } from '../core/codec-ladder.ts';
+import { av1OnGpu } from './hw-codec.ts';
 import { limits } from '../core/seats.ts';
 import { SWARM_LABEL } from '../core/swarm-frames.ts';
 import { encodeCaps, parseCaps, pathFor, type Encoding } from '../core/swarm-caps.ts';
@@ -181,6 +184,9 @@ class ScreenShare {
   private peers = new Map<number, RTCPeerConnection>();
   private watchPcs = new Map<number, RTCPeerConnection>();
   private watchTimers = new Map<number, ReturnType<typeof setTimeout>>();
+  // What was done about a stream that would not connect (STUN servers rated, one switched to, reconnecting), shown under the error
+  stunNotes = $state<Record<number, { busy: boolean; lines: string[] }>>({});
+  private stunTried = new Set<number>();
   private assemblers = new WeakMap<Session, ShareAssembler>();
   // Viewers whose connection came up, so leaving is only announced for those
   private live = new Set<number>();
@@ -510,6 +516,9 @@ class ScreenShare {
       // The Android WebView does not report its MediaCodec encoder as power efficient, but H.264 is the one it can do in hardware
       // (it is not offered at all when the phone has none, and then the default order stays)
       if (isAndroid()) return 'video/H264';
+      // AV1 was asked for and the graphics card has an AV1 encoder: direct connections use it too (WebRTC's own report is often
+      // "not efficient" for AV1 on a card that can do it). Viewers that cannot decode it get the next codec automatically.
+      if (store.settings.shareAv1 && await av1OnGpu(c.height, c.fps, c.bitrate)) return 'video/AV1';
       for (const mime of codecOrder(!!store.settings.shareAv1)) {
         try {
           const info = await caps.encodingInfo({ type: 'webrtc', video: { contentType: mime, width: Math.round(c.height * 16 / 9), height: c.height, bitrate: c.bitrate * 1_000_000, framerate: c.fps } });
@@ -574,6 +583,11 @@ class ScreenShare {
   private swarmChoice = new Map<number, 'allow' | 'direct'>();
   // Streams where the swarm did not work: they stay direct
   private swarmOff = new Set<number>();
+  // Why a stream we watch is direct although a swarm was possible (shown in the stats), and why our own swarm is not running
+  private swarmWhy = new Map<number, string>();
+  private swarmStatus = '';
+  // Resolves when our swarm is up, or turned out not to be possible: a viewer that asks before that waits for it
+  private swarmReady: Promise<void> = Promise.resolve();
   private swarmRetries = new Map<number, ReturnType<typeof setInterval>>();
   // Whether this device can decode what a swarm sends, asked once
   private encodings: Promise<Encoding[]> | null = null;
@@ -702,6 +716,14 @@ class ScreenShare {
     // A screen can also come through the swarm: say what this device can decode, and whether the person accepted the notice
     const choice = this.swarmChoice.get(session);
     const encs = s.sharing[session] === 'screen' && s.kind === 'server' && !swarmKilled() && !this.swarmOff.has(session) && choice !== 'direct' && !isCapped(this.quality[session]) ? await this.decodable() : [];
+    if (s.sharing[session] === 'screen' && !this.swarmViews.has(session)) {
+      const why = s.kind !== 'server' ? 'not on a server' : swarmKilled() ? 'switched off with Libertad.swarm = off'
+        : this.swarmOff.has(session) ? this.swarmWhy.get(session) ?? 'it did not work here before'
+        : choice === 'direct' ? 'you chose to watch directly'
+        : isCapped(this.quality[session]) ? 'you asked for a smaller picture, which cannot be shared'
+        : !encs.length ? 'this device cannot decode AV1 or H.264 with WebCodecs' : '';
+      if (why) this.swarmWhy.set(session, why); else if (!this.swarmOff.has(session)) this.swarmWhy.delete(session);
+    }
     const text = encodeCaps({ raw: !!want, enc: encs, swarm: encs.length > 0, consent: encs.length > 0 && choice === 'allow' });
     this.send(s, [session], SHARE.watch, text === '{}' ? undefined : text);
   }
@@ -748,16 +770,81 @@ class ScreenShare {
     this.rawReceivers.get(session)?.close();
     this.rawReceivers.delete(session);
     this.rawOff.delete(session);
+    this.stunTried.delete(session);
+    this.clearNote(session);
     this.endSwarmView(session);
     this.swarmChoice.delete(session);
     this.swarmOff.delete(session);
+    this.swarmWhy.delete(session);
     this.watches = this.watches.filter(w => w.session !== session);
   }
 
   private setWatchState(session: number, state: Watching['state'], stream?: MediaStream): void {
-    if (!this.watchOf(session)) return;
+    const before = this.watchOf(session);
+    if (!before) return;
     if (state !== 'connecting') { clearTimeout(this.watchTimers.get(session)); this.watchTimers.delete(session); }
     this.watches = this.watches.map(w => w.session === session ? { ...w, state, stream: stream ?? w.stream } : w);
+    if (state === 'live') { this.stunTried.delete(session); this.clearNote(session); }
+    // A stream that failed: with backup STUN servers on, rate them and switch (once per stream)
+    if (state === 'failed' && before.state !== 'failed') void this.recoverStun(session);
+  }
+
+  private note(session: number, lines: string[], busy: boolean): void {
+    this.stunNotes = { ...this.stunNotes, [session]: { busy, lines } };
+  }
+  private clearNote(session: number): void {
+    if (!(session in this.stunNotes)) return;
+    const { [session]: _gone, ...rest } = this.stunNotes;
+    this.stunNotes = rest;
+  }
+
+  // A stream would not connect while a STUN server is set and "Try backup STUN servers" is on: every public server is rated on its own.
+  // If the chosen one does not answer here, the fastest one that does is selected and the stream is asked for again. If it answers,
+  // STUN is not what is wrong (a strict router or firewall in between), and that is said instead. Once per stream, so it cannot loop.
+  private async recoverStun(session: number): Promise<void> {
+    const chosen = store.settings.stunServer.trim();
+    if (!chosen || store.settings.stunBackup === false || this.stunTried.has(session)) return;
+    this.stunTried.add(session);
+    const lines: string[] = ['Checking the STUN servers...'];
+    this.note(session, lines, true);
+    const { current, others } = await rateStun(chosen);
+    const w = this.watchOf(session);
+    if (!w) return;
+    const rate = (r: { name: string; ok: boolean; ms?: number }) => r.ok ? `${r.name} ${r.ms} ms` : `${r.name} no answer`;
+    const all = [current, ...others];
+    const good = all.filter(r => r.ok).sort((a, b) => (a.ms ?? 0) - (b.ms ?? 0));
+    const bad = all.filter(r => !r.ok);
+    lines.length = 0;
+    lines.push(`Rated ${all.length} STUN servers: ${good.map(rate).join(', ') || 'none answered'}${bad.length && good.length ? `; no answer: ${bad.map(r => r.name).join(', ')}` : ''}.`);
+    if (current.ok) {
+      lines.push(`${current.name} answers here, so STUN is not the problem. A router or firewall is blocking the direct route; a relay server (Settings, Networking) is needed, or the person sharing may have to fix their STUN.`);
+      this.note(session, lines, false);
+      return;
+    }
+    const best = fastestAnswer(others);
+    if (!best) {
+      lines.push('No STUN server answered, so UDP to STUN is blocked on this network. A relay server (Settings, Networking) is needed.');
+      this.note(session, lines, false);
+      return;
+    }
+    store.settings.stunServer = best.url;
+    store.saveSettings();
+    lines.push(`${current.name} does not answer here. Switched to ${best.name} (${best.ms} ms). Connecting again...`);
+    this.note(session, lines, true);
+    await this.reconnect(w.host, session);
+  }
+
+  // The stream again from the start, with the STUN server now selected (the connection reads it when it is made)
+  private async reconnect(s: Session, session: number): Promise<void> {
+    this.endSwarmView(session);
+    this.watchPcs.get(session)?.close();
+    this.watchPcs.delete(session);
+    this.rawReceivers.get(session)?.close();
+    this.rawReceivers.delete(session);
+    clearTimeout(this.watchTimers.get(session));
+    this.watchTimers.set(session, setTimeout(() => this.setWatchState(session, 'failed'), 20000));
+    this.setWatchState(session, 'connecting');
+    await this.askWatch(s, session);
   }
 
   // All cameras on or off, remembered
@@ -857,6 +944,7 @@ class ScreenShare {
     const current = () => this.watchPcs.get(sharer) === pc;
     // The picture comes over a data channel (a description with an application section) and is put together here with the sound
     const raw = /^m=application /m.test(sdp);
+    if (!raw && this.watchOf(sharer)?.kind === 'screen' && !this.swarmViews.has(sharer) && !this.swarmWhy.has(sharer)) this.swarmWhy.set(sharer, 'the sharer sent the direct stream: its swarm is off or did not start, it is an older version, or it has no room for you');
     // A seed's picture comes from the swarm and its sound from this connection: both go into one stream
     const out = raw ? (this.swarmOuts.get(sharer) ?? new MediaStream()) : null;
     if (out) this.swarmOuts.set(sharer, out);
@@ -919,11 +1007,13 @@ class ScreenShare {
     if (own) {
       const list: { viewer: number | null; rows: Row[] }[] = [...this.rawSenders].map(([viewer, tx]) => ({ viewer, rows: tx.rows() }));
       if (this.swarm) list.push({ viewer: null, rows: this.swarm.rows() });
+      else if (this.kind === 'screen' && this.swarmStatus) list.push({ viewer: null, rows: [['Swarm', this.swarmStatus]] as Row[] });
       return list;
     }
     const rx = session != null ? this.rawReceivers.get(session) : undefined;
     const sw = session != null ? this.swarmViews.get(session) : undefined;
-    return [...(rx ? [{ viewer: null as number | null, rows: rx.rows() }] : []), ...(sw ? [{ viewer: null as number | null, rows: sw.rows() }] : [])];
+    const why = session != null && !sw ? this.swarmWhy.get(session) : undefined;
+    return [...(rx ? [{ viewer: null as number | null, rows: rx.rows() }] : []), ...(sw ? [{ viewer: null as number | null, rows: sw.rows() }] : []), ...(why ? [{ viewer: null as number | null, rows: [['Swarm', why]] as Row[] }] : [])];
   }
 
   // Raw WebRTC statistics for the overlay: of a stream we watch, or one per viewer of ours
@@ -957,30 +1047,54 @@ class ScreenShare {
     })();
   }
 
-  private async startSwarm(s: Session, stream: MediaStream): Promise<void> {
+  private startSwarm(s: Session, stream: MediaStream, order?: Encoding[]): Promise<void> {
+    return this.swarmReady = this.runSwarm(s, stream, order);
+  }
+
+  private async runSwarm(s: Session, stream: MediaStream, given?: Encoding[]): Promise<void> {
     this.stopSwarm();
+    this.swarmStatus = '';
     const track = stream.getVideoTracks()[0];
     // Only a screen on a Mumble server, on a computer (a phone sends its own H.264, a friend call has one viewer)
-    if (!store.settings.shareSwarm || swarmKilled() || s.kind !== 'server' || isAndroid() || !track || this.kind !== 'screen') return;
+    if (this.kind !== 'screen' || !track) return;
+    if (!store.settings.shareSwarm) { this.swarmStatus = 'off: "Share between viewers" is not ticked'; return; }
+    if (swarmKilled()) { this.swarmStatus = 'off: switched off with Libertad.swarm = off'; return; }
+    if (s.kind !== 'server') { this.swarmStatus = 'off: only on a server (not in a call)'; return; }
+    if (isAndroid()) { this.swarmStatus = 'off: not on a phone'; return; }
     const st = track.getSettings();
     const h = Math.min(st.height ?? this.cfg.height, this.cfg.height);
     const w = Math.round(h * (st.width && st.height ? st.width / st.height : 16 / 9));
-    const order: Encoding[] = store.settings.shareAv1 ? ['av1', 'h264'] : ['h264', 'av1'];
+    const order: Encoding[] = given ?? (store.settings.shareAv1 ? ['av1', 'h264'] : ['h264', 'av1']);
     try {
       const host = await SwarmHost.start(track, { width: w, height: h, fps: this.cfg.fps, bitrate: this.cfg.bitrate * 1_000_000, screen: true, mode: this.cfg.mode }, order, {
         uplinkBps: () => this.uplinkBps,
         legacySeats: () => this.peers.size - (this.swarm?.directCount ?? 0),
         maxViewers: () => store.settings.shareMaxViewers,
         sendRoster: (to, text) => { void this.send(s, to, SHARE.swarmRoster, text); },
-        onOverload: () => { console.warn('[share] the encoder cannot keep up, the swarm ends'); this.stopSwarm(); },
+        onOverload: why => {
+          console.warn('[share] the encoder stopped, the swarm ends:', why);
+          const enc = this.swarm?.enc;
+          const live = this.stream === stream && this.host === s;
+          this.stopSwarm();
+          // AV1 that broke while running: the same swarm again with the next codec, instead of leaving everybody on VP8
+          const rest = enc ? order.filter(e => e !== enc) : [];
+          if (live && rest.length) { this.swarmStatus = `${enc!.toUpperCase()} stopped (${why ?? 'unknown'}), starting ${rest[0].toUpperCase()}`; void this.startSwarm(s, stream, rest); }
+          else this.swarmStatus = `stopped: ${why ?? 'the encoder cannot keep up'}`;
+        },
         name: id => s.client?.users.get(id)?.name ?? ''
       });
       // The share may have ended while the encoder was being set up
-      if (!host || this.stream !== stream || this.host !== s) { host?.stop(); return; }
+      if (!host || this.stream !== stream || this.host !== s) {
+        if (!host) this.swarmStatus = `could not start: ${SwarmHost.whyNot || 'no encoder'}`;
+        host?.stop();
+        return;
+      }
       this.swarm = host;
+      this.swarmStatus = '';
       host.setAudio(stream.getAudioTracks()[0] ?? null);
       this.swarmTimer = setInterval(() => void this.swarmTick(s), 2000);
     } catch (e) {
+      this.swarmStatus = `could not start: ${(e as Error).message}`;
       console.warn('[share] the swarm could not start:', e);
     }
   }
@@ -1118,6 +1232,7 @@ class ScreenShare {
     console.warn('[share] the swarm does not work here, using the direct stream:', why);
     this.endSwarmView(sharer);
     this.swarmOff.add(sharer);
+    this.swarmWhy.set(sharer, `the swarm did not work here (${why}), so this is the direct stream`);
     this.watchPcs.get(sharer)?.close();
     this.watchPcs.delete(sharer);
     clearTimeout(this.watchTimers.get(sharer));
@@ -1157,7 +1272,10 @@ class ScreenShare {
           let raw = false;
           try { raw = JSON.parse(msg.text ?? '{}')?.raw === 1; } catch { /* a plain request */ }
           if (raw) this.rawCapable.add(sender); else this.rawCapable.delete(sender);
-          // The swarm takes viewers that can and may; the rest get the direct stream, as always
+          // The swarm takes viewers that can and may; the rest get the direct stream, as always. A request that comes while
+          // the encoder is still being set up waits for it, or the viewer would be sent the direct stream for good.
+          await this.swarmReady;
+          if (this.host !== s || !this.allowed(s, sender)) break;
           if (this.swarmWatch(s, sender, msg.text)) break;
           this.offerTo(s, sender).catch(() => this.dropPeer(sender));
         }
@@ -1209,6 +1327,8 @@ class ScreenShare {
       this.stopSwarm();
       s.setSharing(self, this.kind);
       this.announce(s);
+      // The swarm went with the old connection (its viewers are gone); the share goes on, so it starts again
+      if (this.stream && this.kind === 'screen') void this.startSwarm(s, this.stream);
     }
     this.send(s, this.everyone(s), SHARE.who);
   }

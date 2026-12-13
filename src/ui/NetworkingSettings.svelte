@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { limitFrom, cleanLimit, formatSize } from '../core/file-size.ts';
   import Dropdown from './Dropdown.svelte';
   import Help from './Help.svelte';
   import { onDestroy } from 'svelte';
@@ -10,6 +11,8 @@
   import { SHARE_BITRATES } from '../lib/share.svelte.ts';
   import { parseBootstrap } from '../core/bootstrap.ts';
   import { PUBLIC_STUN } from '../core/ice-diagnose.ts';
+  import { pickStun, rateAllStun } from '../lib/stun-pick.ts';
+  import { fastestAnswer } from '../core/ice-diagnose.ts';
   import { p2p } from '../lib/p2p.svelte.ts';
 
   const s = store.settings;
@@ -19,11 +22,55 @@
   let stunCustom = $state(!!s.stunServer && !STUN_PRESETS.some(p => p.url === s.stunServer));
   const stunChoice = $derived(stunCustom ? 'custom' : s.stunServer);
   function chooseStun(value: string) {
+    if (value === 'auto') { void autoStun(); return; }
     stunCustom = value === 'custom';
     // Keep what was typed when switching to "another server"
     if (!stunCustom) s.stunServer = value;
     else if (STUN_PRESETS.some(p => p.url === s.stunServer)) s.stunServer = '';
     store.saveSettings();
+    if (!stunCustom) void verifyStun();
+    else stunStatus = { kind: 'idle', text: '' };
+  }
+
+  // A chosen server is asked right away. With backups on, one that does not answer is replaced by the fastest public one that does;
+  // with backups off the result is only shown.
+  let stunStatus = $state<{ kind: 'idle' | 'busy' | 'ok' | 'bad'; text: string }>({ kind: 'idle', text: '' });
+  let stunRun = 0;
+  // "Test all servers, choose the fastest": every public server is asked on its own, and the fastest one that answers is selected
+  async function autoStun() {
+    const run = ++stunRun;
+    stunStatus = { kind: 'busy', text: 'Testing all the servers...' };
+    const rows = await rateAllStun();
+    if (run !== stunRun) return;
+    const best = fastestAnswer(rows);
+    if (!best) {
+      stunStatus = { kind: 'bad', text: 'No public STUN server answered, so UDP to STUN may be blocked on this network. Your choice was not changed. A relay server (below) may be needed.' };
+      return;
+    }
+    s.stunServer = best.url;
+    stunCustom = false;
+    store.saveSettings();
+    const good = rows.filter(r => r.ok).sort((a, b) => (a.ms ?? 0) - (b.ms ?? 0));
+    const bad = rows.filter(r => !r.ok);
+    stunStatus = { kind: 'ok', text: `Tested ${rows.length} servers and selected ${best.name} (${best.ms} ms, public address ${best.ip}). All answers: ${good.map(r => `${r.name} ${r.ms} ms`).join(', ')}${bad.length ? `. No answer: ${bad.map(r => r.name).join(', ')}` : ''}.` };
+  }
+  async function verifyStun() {
+    const server = s.stunServer.trim();
+    const run = ++stunRun;
+    if (!server) { stunStatus = { kind: 'idle', text: '' }; return; }
+    stunStatus = { kind: 'busy', text: 'Testing the server...' };
+    const r = await pickStun(server, s.stunBackup !== false);
+    if (run !== stunRun || s.stunServer.trim() !== server) return; // another choice was made meanwhile
+    if (r.switched) {
+      s.stunServer = r.used.url;
+      stunCustom = !STUN_PRESETS.some(p => p.url === r.used.url);
+      store.saveSettings();
+      stunStatus = { kind: 'ok', text: `${r.first.name} did not answer on this network. Switched to ${r.used.name}, the fastest that did (${r.used.ms} ms, public address ${r.used.ip}).` };
+    } else if (r.used.ok) {
+      stunStatus = { kind: 'ok', text: `${r.used.name} returned your public address ${r.used.ip} (${r.used.ms} ms).` };
+    } else {
+      stunStatus = { kind: 'bad', text: `${r.first.name} returned no address: ${r.first.why}.${s.stunBackup !== false ? ' No other public server answered either, so UDP to STUN may be blocked on this network.' : ' Choose another server, or turn on backup servers to have one picked for you.'}` };
+    }
   }
 
   // ─── Relaying: one switch, and one limit for the swarm and the cascade, or one each ───
@@ -62,6 +109,18 @@
     store.saveSettings();
   }
   onDestroy(saveFiles);
+  let maxFileProblem = $state('');
+  function saveMaxFile(e: Event) {
+    const input = e.currentTarget as HTMLInputElement;
+    const r = limitFrom(input.value);
+    if (!r) maxFileProblem = 'Write a size like 500 MB, 100 GB or 300 TB.';
+    else {
+      s.maxFileSize = r.bytes;
+      maxFileProblem = r.clamped ? `Changed to ${formatSize(r.bytes)}: the size must be from 1 MB to 5 PB.` : '';
+      store.saveSettings();
+    }
+    input.value = formatSize(cleanLimit(s.maxFileSize));
+  }
   // How much the kept files take, once the tab is open
   files.measure();
 </script>
@@ -69,17 +128,18 @@
 <h3 class="first">Screen sharing</h3>
 <label for="s-stun">STUN server</label>
 <div class="hfield">
-  <Dropdown id="s-stun" value={stunChoice} options={[{ value: '', label: 'None (same network only)' }, ...STUN_PRESETS.map(p => ({ value: p.url, label: `${p.name} (${p.url})` })), { value: 'custom', label: 'Another server...' }]} onchange={chooseStun} />
+  <Dropdown id="s-stun" value={stunChoice} options={[{ value: '', label: 'None (same network only)' }, { value: 'auto', label: 'Test all servers, choose the fastest' }, ...STUN_PRESETS.map(p => ({ value: p.url, label: `${p.name} (${p.url})` })), { value: 'custom', label: 'Another server...' }]} onchange={chooseStun} />
   <Help>Screen sharing connects you directly to the people watching. Across the internet both sides need a STUN server to find a route; it learns your IP address but never sees the stream. With none, no outside server is contacted and streams only work on the same network. Networks that block direct connections, like many mobile ones, need more than STUN.</Help>
 </div>
 {#if stunChoice === 'custom'}
-  <input class="stun-custom" bind:value={s.stunServer} onchange={() => store.saveSettings()} placeholder="stun.example.com:3478" autocomplete="off" aria-label="STUN server address" />
+  <input class="stun-custom" bind:value={s.stunServer} onchange={() => { store.saveSettings(); void verifyStun(); }} placeholder="stun.example.com:3478" autocomplete="off" aria-label="STUN server address" />
 {/if}
+{#if stunStatus.text}<p class="stun-status {stunStatus.kind}" role="status">{stunStatus.text}</p>{/if}
 <div class="hrow">
   <label class="check" class:off={!s.stunServer.trim()}>
     <input type="checkbox" bind:checked={s.stunBackup} disabled={!s.stunServer.trim()} onchange={() => store.saveSettings()} /> Try backup STUN servers
   </label>
-  <Help>Also asks the other public STUN servers (Cloudflare, Google, Telnyx and more) when the chosen one does not answer, so a network that blocks one of them does not leave you without a route. When on, the other public STUN servers are tried by themselves if the one you chose fails.{s.stunServer.trim() ? '' : ' Choose a STUN server above to use this: with none, no outside server is contacted.'}</Help>
+  <Help>When on, choosing a STUN server tests it right away. If it does not answer on this network, the other public servers (Cloudflare, Google, Telnyx and more) are tried one by one and the fastest one that answers is selected. When off, the test only says whether the server returned an address. Connections always use the one server selected: asking many at once can leave a symmetric NAT router without any public address.{s.stunServer.trim() ? '' : ' Choose a STUN server above to use this: with none, no outside server is contacted.'}</Help>
 </div>
 <label for="s-relay">Relay server <span class="opt">(optional)</span></label>
 <div class="hfield">
@@ -145,6 +205,12 @@
   <Dropdown id="s-auto" value={String(s.autoDownload)} options={[{ value: '0', label: 'Never, only when clicked' }, { value: '5', label: '5 MB' }, { value: '20', label: '20 MB' }, { value: '100', label: '100 MB' }, { value: '500', label: '500 MB' }]} onchange={v => { s.autoDownload = Number(v); saveFiles(); }} />
   <Help>Files of 256 MB and up always wait for a click, then ask where to save. They are written straight to that place and not kept in the app, so they take space only once.</Help>
 </div>
+<label for="s-maxfile">Largest file to send</label>
+<div class="hfield">
+  <input id="s-maxfile" type="text" value={formatSize(cleanLimit(s.maxFileSize))} placeholder="100 GB" autocomplete="off" spellcheck="false" onchange={saveMaxFile} />
+  <Help>The most a file may be when you send it in a server's chat or in a group. Write it with a unit: 500 MB, 100 GB, 300 TB, 2 PB (a number alone means GB). The most that can be set is 5 PB. A server's own message limits and the free space on both computers may stop a very large file before this does.</Help>
+</div>
+{#if maxFileProblem}<p class="help warn">{maxFileProblem}</p>{/if}
 <label for="s-banner">Largest profile picture, banner or card to fetch from other people (Mbit)</label>
 <div class="hfield">
 <input id="s-banner" type="number" min="0" max="1000" step="1" value={s.bannerMaxMbit}
@@ -181,6 +247,9 @@
   h3 { margin: 24px 0 0; font-size: 15px; font-weight: 650; }
   h3.first { margin-top: 8px; }
   .stun-custom { margin-top: 6px; }
+  .stun-status { margin: 6px 0 0; font-size: 13px; color: var(--text-dim); }
+  .stun-status.ok { color: var(--success); }
+  .stun-status.bad { color: var(--warn); }
   .opt { text-transform: none; font-weight: 400; letter-spacing: 0; color: var(--text-faint); }
   .help { margin: 10px 0 0; font-size: 13px; color: var(--text-dim); }
   .warn { color: var(--warn); }

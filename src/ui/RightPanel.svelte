@@ -9,6 +9,7 @@
   import { store } from '../lib/settings.svelte.ts';
   import { menu } from '../lib/menu.svelte.ts';
   import { ui } from '../lib/ui.svelte.ts';
+  import { confirmLinks } from '../lib/confirm-link.ts';
   import { userMenu, changeNamePrompt } from '../lib/actions.ts';
   import { voice } from '../lib/audio/voice.svelte.ts';
   import { renderIncoming } from '../lib/html.ts';
@@ -16,6 +17,7 @@
   import RichEditor from './RichEditor.svelte';
   import { share } from '../lib/share.svelte.ts';
   import { sessions } from '../lib/session.svelte.ts';
+  import { p2p } from '../lib/p2p.svelte.ts';
 
   let { onnavigate, onclose }: { onnavigate: () => void; onclose: () => void } = $props();
 
@@ -27,12 +29,14 @@
   // Description or comment arrive later when they were only announced by hash
   // Re-runs when the hash changes, e.g. right after saving a long description
   $effect(() => { if (channel?.descriptionHash && !channel.description) session.loadDescription(channel.id); });
-  $effect(() => { if (user?.commentHash && !user.comment) session.loadComment(user.session); });
+  $effect(() => { if (!isSelf && user?.commentHash && !user.comment) session.loadComment(user.session); });
 
   const description = $derived(channel?.description ? renderIncoming(channel.description, store.trustedHosts).html : '');
-  const comment = $derived(user?.comment ? renderIncoming(stripBanner(user.comment), store.trustedHosts).html : '');
+  // Yours is the one kept on this device; others' come from the server
+  const descText = $derived(isSelf ? p2p.description : user?.comment ?? '');
+  const comment = $derived(descText ? renderIncoming(stripBanner(descText), store.trustedHosts).html : '');
   const pendingDescription = $derived(!!channel?.descriptionHash && !channel.description);
-  const pendingComment = $derived(!!user?.commentHash && !user.comment);
+  const pendingComment = $derived(!isSelf && !!user?.commentHash && !user.comment);
 
   // User-resizable width, remembered between sessions
   const MIN_W = 240, DEFAULT_W = 300;
@@ -45,13 +49,13 @@
   $effect(() => { void panel; editing = false; });
 
   function startEdit() {
-    draft = stripBanner(user?.comment ?? '');
+    draft = stripBanner(descText);
     editing = true;
     // The description is still on its way: start with it once it is here, never with an empty one
     awaitingText = pendingComment;
   }
   let awaitingText = $state(false);
-  $effect(() => { if (awaitingText && editing && !pendingComment) { draft = stripBanner(user?.comment ?? ''); awaitingText = false; } });
+  $effect(() => { if (awaitingText && editing && !pendingComment) { draft = stripBanner(descText); awaitingText = false; } });
 
   // After the reset above, so a request from the toolbar survives the panel switching to the profile
   $effect(() => {
@@ -157,7 +161,7 @@
         </div>
       {:else}
         {#if comment}
-          <div class="html">{@html comment}</div>
+          <div class="html" use:confirmLinks>{@html comment}</div>
         {:else if pendingComment}
           <p class="dim">Loading description...</p>
         {:else}

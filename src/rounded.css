@@ -48,7 +48,8 @@
 :root[data-rounded] .card .pic { overflow: hidden; }
 
 /* People in a voice channel */
-:root[data-rounded] .stage .tile { border-radius: var(--r-menu) !important; }
+:root[data-rounded] .stage .tile,
+:root[data-rounded] .usercard { border-radius: var(--r-menu) !important; }
 
 /* The server bar: server icons (with their pictures), add, browse and settings */
 :root[data-rounded] .rail .tile,

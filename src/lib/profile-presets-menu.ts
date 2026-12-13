@@ -7,12 +7,12 @@ import { profilePresets, type ProfilePreset } from './profile-presets.svelte.ts'
 
 // A dialog says what went wrong. Called after the prompt that started it has closed (a prompt closes itself
 // right after its answer, and would take a dialog opened at the same moment with it).
-function problem(text: string): void {
+export function problem(text: string): void {
   if (!text) return;
   ui.prompt = { title: 'Profile presets', label: '', confirm: 'OK', input: 'none', text, onsubmit: () => {} };
 }
 
-function saveCurrent(): void {
+export function saveCurrent(): void {
   ui.prompt = {
     title: 'Save profile preset', label: 'Name', confirm: 'Save', input: 'text', initial: profilePresets.suggestName(),
     text: 'Saves your avatar, banner, profile card background and user card as they are now.',
@@ -20,11 +20,11 @@ function saveCurrent(): void {
   };
 }
 
-function rename(p: ProfilePreset): void {
+export function rename(p: ProfilePreset): void {
   ui.prompt = { title: 'Rename profile preset', label: 'Name', confirm: 'Rename', input: 'text', initial: p.name, onsubmit: name => profilePresets.rename(p.id, name) };
 }
 
-function replace(p: ProfilePreset): void {
+export function replace(p: ProfilePreset): void {
   ui.prompt = {
     title: 'Replace profile preset', label: '', confirm: 'Replace', input: 'none',
     text: `Replace "${p.name}" with your profile as it is now?`,
@@ -32,7 +32,7 @@ function replace(p: ProfilePreset): void {
   };
 }
 
-function remove(p: ProfilePreset): void {
+export function remove(p: ProfilePreset): void {
   ui.prompt = {
     title: 'Delete profile preset', label: '', confirm: 'Delete', danger: true, input: 'none',
     text: `Delete "${p.name}"? Your current profile stays as it is.`,

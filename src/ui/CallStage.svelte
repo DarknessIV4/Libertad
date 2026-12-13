@@ -10,6 +10,7 @@
   import WatchPlayer from './WatchPlayer.svelte';
   import WatchTogetherBar from './WatchTogetherBar.svelte';
   import StreamHud from './StreamHud.svelte';
+  import StunNote from './StunNote.svelte';
   import { share } from '../lib/share.svelte.ts';
   import { watchTogether } from '../lib/watch-together.svelte.ts';
   import { callMedia } from '../lib/call-media.svelte.ts';
@@ -648,9 +649,9 @@
               <video bind:this={videos[w.session]} use:media={w.stream} autoplay playsinline></video>
               {#if group}<span class="label who">{nameOf(w.session)}{w.kind === 'camera' ? ' (camera)' : ''}</span>{/if}
               {#if w.state !== 'live'}
-                <p class="pending" class:bad={w.state === 'failed'}>{w.state === 'failed'
+                <p class="pending" class:bad={w.state === 'failed'}><span>{w.state === 'failed'
                   ? 'Could not connect to the stream. Across the internet both of you need a STUN server; networks that block direct connections need a relay. Both are in Settings, Voice.'
-                  : 'Connecting to the stream...'}</p>
+                  : 'Connecting to the stream...'}<StunNote session={w.session} /></span></p>
               {/if}
               <StreamHud video={videos[w.session] ?? null} cap={{ get: () => share.qualityOf(w.session), set: c => { if (s) share.setQuality(s, w.session, c); } }} speed={false} fullscreen={fs} onfullscreen={() => fullscreen(part)} popped={false} onpopout={() => { if (isAndroid()) pipOnPhone('theirs', w.session); else void videos[w.session]?.requestPictureInPicture?.().catch(() => {}); }} />
             </div>

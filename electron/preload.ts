@@ -92,6 +92,7 @@ contextBridge.exposeInMainWorld('libertadNative', {
   update: {
     setSource: (link: string) => ipcRenderer.invoke('update:setSource', String(link)),
     check: () => ipcRenderer.invoke('update:check'),
+    notes: () => ipcRenderer.invoke('update:notes'),
     install: () => ipcRenderer.invoke('update:install'),
     onProgress: (fn: (done: number, total: number) => void) => {
       const on = (_e: unknown, done: number, total: number) => fn(done, total);
@@ -242,7 +243,9 @@ contextBridge.exposeInMainWorld('libertadNative', {
       return () => { ipcRenderer.removeListener('identities:pairLine', l); };
     },
     exportBundle: (id: string, withCards: boolean, withRemoved?: boolean) => ipcRenderer.invoke('identities:exportBundle', id, withCards, withRemoved),
-    importBundle: (id: string, bundle: string) => ipcRenderer.invoke('identities:importBundle', id, bundle)
+    importBundle: (id: string, bundle: string) => ipcRenderer.invoke('identities:importBundle', id, bundle),
+    exportGroups: (id: string, withRemoved?: boolean) => ipcRenderer.invoke('identities:exportGroups', id, withRemoved),
+    importGroups: (id: string, text: string) => ipcRenderer.invoke('identities:importGroups', id, text)
   },
   // Friends and calls over HyperDHT (no Mumble server)
   p2p: {
@@ -269,10 +272,25 @@ contextBridge.exposeInMainWorld('libertadNative', {
     sgShare: (on: boolean, messages: boolean, images: boolean) => ipcRenderer.invoke('p2p:sgShare', on, messages, images),
     sgSendImage: (id: string, bytes: Uint8Array, text: string, re?: string) => ipcRenderer.invoke('p2p:sgSendImage', id, bytes, text, re),
     sgImage: (id: string, h: string) => ipcRenderer.invoke('p2p:sgImage', id, h),
+    sgFileBegin: (id: string, name: string, size: number, mime: string) => ipcRenderer.invoke('p2p:sgFileBegin', id, name, size, mime),
+    sgFilePiece: (up: string, offset: number, bytes: Uint8Array) => ipcRenderer.invoke('p2p:sgFilePiece', up, offset, bytes),
+    sgFileEnd: (up: string, text: string, re?: string) => ipcRenderer.invoke('p2p:sgFileEnd', up, text, re),
+    sgFileAbort: (up: string) => ipcRenderer.invoke('p2p:sgFileAbort', up),
+    sgFileGet: (id: string, h: string) => ipcRenderer.invoke('p2p:sgFileGet', id, h),
+    sgFileCancel: (id: string, h: string) => ipcRenderer.invoke('p2p:sgFileCancel', id, h),
+    sgFileRead: (id: string, h: string, off: number, len: number) => ipcRenderer.invoke('p2p:sgFileRead', id, h, off, len),
+    sgFileSave: (id: string, h: string) => ipcRenderer.invoke('p2p:sgFileSave', id, h),
+    sgFileReveal: (id: string, h: string) => ipcRenderer.invoke('p2p:sgFileReveal', id, h),
+    onSgFile: (fn: (e: unknown) => void) => {
+      const l = (_e: unknown, ev: unknown) => fn(ev);
+      ipcRenderer.on('p2p:sgFile', l);
+      return () => { ipcRenderer.removeListener('p2p:sgFile', l); };
+    },
     sgRename: (id: string, name: string) => ipcRenderer.invoke('p2p:sgRename', id, name),
     sgCall: (id: string, ring?: boolean) => ipcRenderer.invoke('p2p:sgCall', id, ring),
     sgJoin: (id: string) => ipcRenderer.invoke('p2p:sgJoin', id),
     sgInvite: (id: string, who: { members?: string[]; friends?: string[] }) => ipcRenderer.invoke('p2p:sgInvite', id, who),
+    sgChannel: (id: string, kind: string, ch: string) => ipcRenderer.invoke('p2p:sgChannel', id, kind, ch),
     sgRoles: (id: string, act: unknown) => ipcRenderer.invoke('p2p:sgRoles', id, act),
     sgMod: (id: string, member: string, op: string) => ipcRenderer.invoke('p2p:sgMod', id, member, op),
     sgFriendRequest: (id: string, callKey: string) => ipcRenderer.invoke('p2p:sgFriendRequest', id, callKey),
@@ -305,6 +323,7 @@ contextBridge.exposeInMainWorld('libertadNative', {
     setBootstrap: (text: string) => ipcRenderer.invoke('p2p:setBootstrap', text),
     networkChanged: () => ipcRenderer.invoke('p2p:networkChanged'),
     setProfile: (profile: unknown) => ipcRenderer.invoke('p2p:setProfile', profile),
+    setProfileText: (text: string) => ipcRenderer.invoke('p2p:setProfileText', text),
     setPictureLimit: (bytes: number) => ipcRenderer.invoke('p2p:setPictureLimit', bytes),
     profile: (key: string) => ipcRenderer.invoke('p2p:profile', key),
     onProfile: (fn: (key: string) => void) => {

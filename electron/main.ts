@@ -25,7 +25,7 @@ import { udpChannel } from './udp-voice.ts';
 import { registerYoutubeAccount } from './youtube-account.ts';
 import { registerOpensubtitlesAccount } from './opensubtitles-account.ts';
 import { setYoutubeQuality, setYoutubeRate, getYoutubeVideoSize, getYoutubeFrame, hideYoutubeIndicator } from './yt-quality.ts';
-import { checkForUpdate, installUpdate, checkOnStartup, setUpdateSource } from './updater.ts';
+import { checkForUpdate, installUpdate, checkOnStartup, setUpdateSource, currentReleaseNotes } from './updater.ts';
 import { cleanUpdateUrl } from '../src/core/addons.ts';
 import { ShareAudio, pipewireAvailable, descendsFrom, VIRTUAL_MIC_LABEL, type AudioTarget } from './pipewire.ts';
 import { WindowsShareAudio, windowsExcludeSupported } from './win-audio.ts';
@@ -457,6 +457,7 @@ ipcMain.handle('system:setAutoUpdate', async (_e, on: boolean) => {
 const updateProgress = (done: number, total: number) => mainWindow?.webContents.send('update:progress', done, total);
 ipcMain.handle('update:setSource', (_e, link: unknown) => setUpdateSource(cleanUpdateUrl(link)));
 ipcMain.handle('update:check', () => checkForUpdate());
+ipcMain.handle('update:notes', () => currentReleaseNotes());
 ipcMain.handle('update:install', () => installUpdate(updateProgress));
 ipcMain.handle('system:relaunch', () => { relaunchApp(); });
 ipcMain.handle('system:quit', () => { tray.quitApp(); });
@@ -502,7 +503,7 @@ registerFileStore();
 registerProfiles();
 const torrentEngine = registerTorrent(hardwareAcceleration);
 // A call with a friend (no Mumble connection) still needs the page: see applyHidden and armSleep
-const p2pCall = registerP2p(identities, () => { log('friend call', p2pCall.inCall() ? 'active' : 'ended'); applyHidden('friend call'); });
+const p2pCall = registerP2p(identities, () => { log('friend call', p2pCall.inCall() ? 'active' : 'ended'); applyHidden('friend call'); }, line => log('group', line));
 registerDevices();
 // Settings > Developer: logs, device and graphics details, test helpers
 registerDeveloper({

@@ -1,6 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { BACKUP_STUN, normalizeStun, stunList, parseCandidate, countCandidates, judge, diagnoseFailure } from '../src/core/ice-diagnose.ts';
+import { fastestAnswer, BACKUP_STUN, normalizeStun, stunList, parseCandidate, countCandidates, judge, diagnoseFailure } from '../src/core/ice-diagnose.ts';
 
 test('a server name starting with "stun" is still given the stun: scheme', () => {
   assert.equal(normalizeStun('stun.l.google.com:19302'), 'stun:stun.l.google.com:19302');
@@ -45,6 +45,12 @@ test('no answer at all is blocked; two public addresses are a VPN', () => {
   assert.equal(judge([p('a', 'x:1', '1.1.1.1:5'), p('b', 'y:2', '2.2.2.2:6')], [], 0, 2).kind, 'multi-ip');
 });
 
+test('an IPv4 and an IPv6 address are a dual-stack phone, not a VPN', () => {
+  const v = judge([p('a', '10.0.0.2:5000', '1.2.3.4:6000'), p('b', '[fd00::2]:5001', '2a02:ce0:1002:ae62::1:6001')], [], 0, 2);
+  assert.notEqual(v.kind, 'multi-ip');
+  assert.equal(judge([p('a', '[fd00::2]:5001', '2a02::1:6001'), p('b', '[fd00::2]:5001', '2a02::2:6001')], [], 0, 2).kind, 'multi-ip');
+});
+
 test('a failure says what was missing', () => {
   const none = { host: 2, srflx: 0, relay: 0, hidden: false, ipv6: false };
   const some = { host: 1, srflx: 1, relay: 0, hidden: false, ipv6: false };
@@ -52,4 +58,10 @@ test('a failure says what was missing', () => {
   assert.match(diagnoseFailure(some, none), /they offered no public address/);
   assert.match(diagnoseFailure(some, some, { pairs: 4, sent: 40, received: 0 }), /none was answered/);
   assert.match(diagnoseFailure(some, some, { pairs: 0, sent: 0, received: 0 }), /no address pair/);
+});
+
+test('the fastest server that answered is picked, and none when nothing answered', () => {
+  assert.deepEqual(fastestAnswer([{ ok: false }, { ok: true, ms: 120 }, { ok: true, ms: 31 }, { ok: false, ms: 5 }]), { ok: true, ms: 31 });
+  assert.equal(fastestAnswer([{ ok: false }, { ok: false }]), undefined);
+  assert.equal(fastestAnswer([]), undefined);
 });

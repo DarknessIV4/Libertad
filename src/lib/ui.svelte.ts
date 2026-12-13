@@ -38,12 +38,14 @@ class Ui {
   quickAudio = $state<{ kind: 'input' | 'output'; x: number; y: number } | null>(null);
   // Sound of the screen share, from right-clicking (or holding, on a phone) the screen button while sharing
   shareSound = $state<{ x: number; y: number } | null>(null);
-  settingsTab = $state<'quick' | 'voice' | 'groups' | 'sounds' | 'appearance' | 'accessibility' | 'files' | 'addons' | 'system' | 'developer' | 'devices' | 'identities' | 'voice-input' | 'themes' | 'interface' | 'shortcuts' | 'networking' | 'accounts'>('quick');
+  settingsTab = $state<'quick' | 'voice' | 'groups' | 'sounds' | 'appearance' | 'accessibility' | 'files' | 'addons' | 'system' | 'developer' | 'devices' | 'identities' | 'voice-input' | 'themes' | 'interface' | 'shortcuts' | 'networking' | 'accounts' | 'customization'>('quick');
   publicServers = $state(false);
   // The New group window
   newGroup = $state(false);
   // The choice between Call Everyone and Start Call for a saved group (its id)
   callChoice = $state<string | null>(null);
+  // The voice channel that choice is for ('' is the group's own Call)
+  callChoiceCh = $state('');
   // The group whose Roles window is open (its id)
   groupRoles = $state<string | null>(null);
   // A group whose Invite picker is to be opened (from the group's menu); the member list takes it and clears it

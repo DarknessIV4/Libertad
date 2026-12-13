@@ -4,8 +4,8 @@
 
   // Formatting controls shared by the description editor and the message input.
   // Buttons keep the text selection (mousedown is suppressed) and act through the callbacks.
-  let { exec, onlink, onimage, source = false, ontogglesource }:
-    { exec: (cmd: string, arg?: string) => void; onlink: () => void; onimage: () => void; source?: boolean; ontogglesource?: () => void } = $props();
+  let { exec, onlink, onimage, source = false, ontogglesource, align = false }:
+    { exec: (cmd: string, arg?: string) => void; onlink: () => void; onimage: () => void; source?: boolean; ontogglesource?: () => void; align?: boolean } = $props();
 
   let color = $state('#e8b23c');
   const keep = (e: MouseEvent) => e.preventDefault();
@@ -38,6 +38,12 @@
     <span class="swatch" style:background={color}></span>
   </button>
   <span class="sep"></span>
+  {#if align}
+    <button class="tool" title="Align left" aria-label="Align left" disabled={source} onmousedown={keep} onclick={() => exec('justifyLeft')}>&#8676;</button>
+    <button class="tool" title="Center" aria-label="Center" disabled={source} onmousedown={keep} onclick={() => exec('justifyCenter')}>&#8596;</button>
+    <button class="tool" title="Align right" aria-label="Align right" disabled={source} onmousedown={keep} onclick={() => exec('justifyRight')}>&#8677;</button>
+    <span class="sep"></span>
+  {/if}
   <button class="tool" title="Bulleted list" aria-label="Bulleted list" disabled={source} onmousedown={keep} onclick={() => exec('insertUnorderedList')}><Icon name="list" size={16} /></button>
   <button class="tool" title="Numbered list" aria-label="Numbered list" disabled={source} onmousedown={keep} onclick={() => exec('insertOrderedList')}><Icon name="list-ordered" size={16} /></button>
   <button class="tool" title="Link" aria-label="Link" disabled={source} onmousedown={keep} onclick={onlink}><Icon name="link" size={16} /></button>

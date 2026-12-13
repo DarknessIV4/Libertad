@@ -96,6 +96,8 @@
       received = await receiveExtra(code, result.id, s => (extraNote = s), p => (extraProgress = p));
       // The other device synced its add-ons, so this one takes part in that from now on too
       if (received.addons) devices.setOption('addons', true);
+      // The same for the saved servers and groups
+      if (received.servers !== null || received.groups !== null) devices.setOption('servers', true);
       // The friend list and their pictures are shown now, not after the next start of the app
       void p2p.refresh();
       step = 'done';
@@ -115,6 +117,8 @@
     if (r.friends !== null) items.push(`${r.friends} new friend${r.friends === 1 ? '' : 's'}`);
     if (r.pictures) items.push(`${r.pictures} friend picture${r.pictures === 1 ? '' : 's'}`);
     if (r.addons) items.push('your add-ons');
+    if (r.servers) items.push(`${r.servers} server${r.servers === 1 ? '' : 's'}`);
+    if (r.groups) items.push(`${r.groups} group${r.groups === 1 ? '' : 's'}`);
     return items.join(' and ');
   });
 

@@ -3,11 +3,13 @@ import { p2p } from './p2p.svelte.ts';
 import { groups } from './groups.svelte.ts';
 import { ui } from './ui.svelte.ts';
 import { menu, type MenuItem } from './menu.svelte.ts';
-import { myCallIn, mayDo, above, canOpenRoles } from './group-helpers.ts';
+import { myCallIn, mayDo, above, canOpenRoles, callInChannel, chatUnder, mainVoice } from './group-helpers.ts';
+import { wireChannel, isHome } from '../core/group-roles.ts';
 import { store } from './settings.svelte.ts';
 import { session } from './session.svelte.ts';
 import { voice } from './audio/voice.svelte.ts';
 import { openProfile, cardBackgroundMenu } from './actions.ts';
+import { anchorOf, type CardAnchor } from './anchored-card.ts';
 import { bgPause } from './still.svelte.ts';
 import { hiddenCards } from './hidden-cards.svelte.ts';
 import { OFFLINE_SESSION } from './offline-self.ts';
@@ -25,21 +27,25 @@ export function setCallDefault(mode: CallMode | ''): void {
   store.saveSettings();
 }
 // Right-clicking a Start call button: the choice, with the switches for the default (nothing to choose once a call is on)
-export function askCall(e: MouseEvent, g: P2pSavedGroup): void {
-  if (g.call || inGroupCall(g)) return;
+export function askCall(e: MouseEvent, g: P2pSavedGroup, ch = ''): void {
+  ch = ch || mainVoice(g);
+  if (callInChannel(g, ch) || inGroupCall(g)) return;
   e.preventDefault();
   e.stopPropagation();
+  ui.callChoiceCh = ch;
   ui.callChoice = g.id;
 }
 // The hint of a Start call button
-export function callTitle(g: P2pSavedGroup): string {
-  if (g.call || inGroupCall(g)) return '';
+export function callTitle(g: P2pSavedGroup, ch = ''): string {
+  ch = ch || mainVoice(g);
+  if (callInChannel(g, ch) || inGroupCall(g)) return '';
   const d = callDefault();
   return d === 'everyone' ? 'Start call and ring everyone (right-click to change)' : d === 'alone' ? 'Start call with only you in it (right-click to change)' : 'Choose how to start the call';
 }
 
 // Starts the group's call, or joins the one that is on. A new call is started the way asked (mode), else the default, else the choice is shown.
-export async function callOrJoin(g: P2pSavedGroup, mode?: CallMode): Promise<void> {
+// ch: the voice channel ('' is the group's own Call); without it, the group's own Call, or the channel of the call that is on when that is the only one
+export async function callOrJoin(g: P2pSavedGroup, mode?: CallMode, channel?: string): Promise<void> {
   if (inGroupCall(g)) return;
   if (!p2p.state.running) {
     ui.prompt = {
@@ -49,13 +55,73 @@ export async function callOrJoin(g: P2pSavedGroup, mode?: CallMode): Promise<voi
     };
     return;
   }
-  if (g.call) { await p2p.joinGroupCall(g.id); return; }
+  // The group's own Call (or, when it was removed, the first voice channel that is left)
+  const ch = channel ?? (callInChannel(g, mainVoice(g)) ? mainVoice(g) : (g.call?.ch || mainVoice(g)));
+  if (callInChannel(g, ch)) { await p2p.joinGroupCall(g.id, ch); return; }
   const how = mode ?? callDefault();
-  if (!how) { ui.callChoice = g.id; return; }
-  await p2p.callGroup(g.id, how === 'everyone');
+  if (!how) { ui.callChoiceCh = ch; ui.callChoice = g.id; return; }
+  await p2p.callGroup(g.id, how === 'everyone', ch);
 }
 
-export const callLabel = (g: P2pSavedGroup): string => (inGroupCall(g) ? 'In the call' : g.call ? 'Join call' : 'Start call');
+// ch: the label of that voice channel's button; without it, of the group as a whole (any call)
+export const callLabel = (g: P2pSavedGroup, ch?: string): string => {
+  const mine = myCallIn(g);
+  if (ch === undefined) return mine ? 'In the call' : g.call ? 'Join call' : 'Start call';
+  return mine && (mine.channel ?? '') === ch ? 'In the call' : callInChannel(g, ch) ? 'Join call' : 'Start call';
+};
+
+// Right-click on a channel, the group's own Call and Chat included: add its chat (a voice channel), rename or delete it (for those who may).
+// id: the id the group's rules know the channel by (GroupChannel.id)
+export function channelMenu(e: MouseEvent, g: P2pSavedGroup, ch: { id: string; name: string; kind: 'text' | 'voice' }): void {
+  const edit = mayDo(g, 'editChannels');
+  const items: MenuItem[] = [];
+  // A chat channel under a voice channel: the chat shown in the middle while in that call (one for each voice channel)
+  if (ch.kind === 'voice' && mayDo(g, 'createChannels') && !chatUnder(g, wireChannel(ch.id))) items.push({ label: 'Add a chat channel', action: () => addChannel(g, 'text', ch.id) });
+  if (edit) {
+    const fail = (err: string) => { if (err) ui.prompt = { title: 'Could not change the channel', label: '', input: 'none', confirm: 'OK', text: err, onsubmit: () => {} }; };
+    items.push(
+      { label: 'Rename channel', action: () => { ui.prompt = { title: 'Rename channel', label: 'Channel name', confirm: 'Save', maxlength: 24, initial: ch.name, onsubmit: v => { if (v.trim() && v.trim() !== ch.name) void p2p.groupRoles(g.id, { t: 'renameChannel', id: ch.id, name: v.trim() }).then(fail); } }; } },
+      { label: 'Delete channel', danger: true, action: () => {
+        ui.prompt = {
+          title: 'Delete channel', label: '', input: 'none', confirm: 'Delete', danger: true,
+          text: `Delete ${ch.kind === 'voice' ? 'the voice channel' : '#'}${ch.name}? It is removed for everyone in the group${ch.kind === 'text' ? ', and what was written in it goes from every computer that gets the news' : ''}.${isHome(ch.id) ? ' It can not be made again, but you can add other channels.' : ''}`,
+          onsubmit: () => { void p2p.groupRoles(g.id, { t: 'delChannel', id: ch.id }).then(fail); }
+        };
+      } }
+    );
+  }
+  if (!items.length) return;
+  e.preventDefault();
+  e.stopPropagation();
+  menu.show(e, items);
+}
+
+// Puts a channel before or after another one of the same kind (a drag in the channel list): the whole list goes out in the new order
+export function moveChannel(g: P2pSavedGroup, from: string, to: string, after: boolean): void {
+  if (!mayDo(g, 'editChannels') || from === to) return;
+  // Every channel that is there, the group's own Call and Chat among them, in the order shown
+  const all = g.roles?.order ?? [];
+  const rest = all.filter(x => x !== from);
+  const at = rest.indexOf(to);
+  if (at < 0 || !all.includes(from)) return;
+  rest.splice(after ? at + 1 : at, 0, from);
+  void p2p.groupRoles(g.id, { t: 'orderChannels', ids: rest });
+}
+
+// Adds a channel (a chat or a voice one): asks its name, then makes it through the group's rules (answers why not, when it is not allowed)
+// parent: the voice channel a chat channel goes under (the chat of that call)
+export function addChannel(g: P2pSavedGroup, kind: 'text' | 'voice', parent = ''): void {
+  ui.prompt = {
+    title: kind === 'voice' ? 'New voice channel' : parent ? 'New chat channel for the call' : 'New chat channel', label: 'Channel name', confirm: 'Create', maxlength: 24,
+    onsubmit: v => {
+      const name = v.trim();
+      if (!name) return;
+      void p2p.groupRoles(g.id, { t: 'channel', name, kind, ...(parent && { parent }) }).then(err => {
+        if (err) ui.prompt = { title: 'Could not add the channel', label: '', input: 'none', confirm: 'OK', text: err, onsubmit: () => {} };
+      });
+    }
+  };
+}
 
 export function renameGroup(g: P2pSavedGroup): void {
   ui.prompt = { title: 'Rename group', label: 'Name', confirm: 'Save', initial: g.name, onsubmit: v => { if (v.trim()) void p2p.renameGroup(g.id, v.trim()); } };
@@ -100,18 +166,21 @@ export interface GroupPerson { key: string; name: string; self: boolean; friend?
 // My own card in the call (the background I chose, which only I see: the others' are not sent in a group)
 export const SELF_BG = { hash: 'group-self', name: 'self' };
 
+// Opens the card of a person in a group: where it was clicked (the card opens beside it, as a server's does), when that is known
+export type ShowCard = (p: GroupPerson, at?: CardAnchor) => void;
+
 // Click on a person: my own card as in the servers; anyone else's is the card of the group (showCard opens it): a friend's profile, or for
 // someone who is not a friend yet their name and the Add Friend button (see GroupMemberCard)
-export function openPersonProfile(p: GroupPerson, at: Element | { x: number; y: number }, showCard: (p: GroupPerson) => void): void {
+export function openPersonProfile(p: GroupPerson, at: Element | { x: number; y: number }, showCard: ShowCard): void {
   if (p.self) openProfile(session.self ? session.self.session : OFFLINE_SESSION, at);
-  else showCard(p);
+  else showCard(p, anchorOf(at));
 }
 
 // The menu of a person, as the one of a person in a server, but only what exists in a group. Left out, because a group has no server:
 // Server mute, Server deafen, Priority speaker, Register, Make admin, Ban, Move to my channel, Change name, Set nickname, Deafen for me,
 // Pause Background of others (their card backgrounds are not sent) and Information. The one rule of a group that works like the
 // server's admin rules: whoever started the call (its admin) can remove people from it, and nobody else sees that entry.
-export function groupMemberItems(g: P2pSavedGroup, p: GroupPerson, showCard: (p: GroupPerson) => void): MenuItem[] {
+export function groupMemberItems(g: P2pSavedGroup, p: GroupPerson, showCard: ShowCard): MenuItem[] {
   const call = myCallIn(g);
   const inCall = p.id != null && !!call?.members.some(m => m.id === p.id);
   const items: MenuItem[] = [{ header: true, label: p.name }];
@@ -189,6 +258,6 @@ export function groupMemberItems(g: P2pSavedGroup, p: GroupPerson, showCard: (p:
   return items;
 }
 
-export function groupMemberMenu(e: MouseEvent, g: P2pSavedGroup, p: GroupPerson, showCard: (p: GroupPerson) => void): void {
+export function groupMemberMenu(e: MouseEvent, g: P2pSavedGroup, p: GroupPerson, showCard: ShowCard): void {
   menu.show(e, groupMemberItems(g, p, showCard));
 }

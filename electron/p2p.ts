@@ -1,11 +1,13 @@
 // Friends and calls over HyperDHT: the Electron side. The logic is in p2p-core.ts.
-import { app, BrowserWindow, ipcMain } from 'electron';
+import { app, BrowserWindow, dialog, ipcMain, shell } from 'electron';
+import { promises as fsp } from 'node:fs';
 import path from 'node:path';
 import type { IdentityStore } from './identity-store.ts';
 import { GroupStore, setGroupHistory, setGroupShare, flushGroupStores } from './group-store.ts';
 import { idleGroups, idleMessages, idleDelete, idleClear } from './group-hub.ts';
 import { P2p, FriendStore, ProfileStore, keySeed, callKeySeed, mlsSignSeed, noteSent, applyRequest, applyAnswer, friendHashes, sentHashes, sentCallKeys, type Dht, type Saved, type ServerResult } from './p2p-core.ts';
 import { createPairing, exportBundleText, importBundleText } from './pair-core.ts';
+import { exportGroupsText, importGroupsText } from './group-sync.ts';
 import { emptyP2pState, parseFriendCode, type P2pState, type FriendProfileData } from '../src/core/p2p-wire.ts';
 import { parseBootstrap } from '../src/core/bootstrap.ts';
 import { dhtOptions, setNamedBootstrap, warmUp } from '../src/core/dht-net.ts';
@@ -23,7 +25,7 @@ const okKey = (v: unknown): string => {
 
 // inCall(): a call with a friend is active. The main process must know: a friend call has no Mumble connection, yet the page holds its
 // microphone, speakers and Opus codec, so the page may not be hidden, throttled or put to sleep while one is on.
-export function registerP2p(identities: () => IdentityStore, onCallChange?: () => void): { inCall: () => boolean } {
+export function registerP2p(identities: () => IdentityStore, onCallChange?: () => void, onLog?: (line: string) => void): { inCall: () => boolean } {
   let node: P2p | null = null;
   let callOn = false;
   let dht: Dht | null = null;
@@ -103,6 +105,21 @@ export function registerP2p(identities: () => IdentityStore, onCallChange?: () =
     return r;
   });
 
+  // The saved groups of an identity, for another of the person's devices (electron/group-sync.ts)
+  ipcMain.handle('identities:exportGroups', async (_e, id: unknown, withRemoved: unknown) => {
+    const i = await known(id);
+    return exportGroupsText(await groupsOf(i.id), !!withRemoved);
+  });
+  ipcMain.handle('identities:importGroups', async (_e, id: unknown, text: unknown) => {
+    const i = await known(id);
+    const store = await groupsOf(i.id);
+    const live = node && identityId === i.id ? node : null;
+    const r = await importGroupsText(store, String(text ?? ''), live ? gid => live.forgetSavedGroup(gid) : undefined);
+    if (live) await live.adoptSavedGroups();
+    else broadcast('p2p:state', await idle());
+    return { added: r.added, removed: r.removed };
+  });
+
   async function shutdown(): Promise<void> {
     const n = node, d = dht;
     node = null; dht = null; identityId = '';
@@ -133,6 +150,7 @@ export function registerP2p(identities: () => IdentityStore, onCallChange?: () =
       groupStore: await groupsOf(id.id),
       onGroupChat: (gid, m) => broadcast('p2p:sgChat', gid, m),
       onGroupTyping: (gid, keys) => broadcast('p2p:sgTyping', gid, keys),
+      onGroupFile: e => broadcast('p2p:sgFile', e),
       onProfile: key => broadcast('p2p:profile', key),
       onState: s => {
         // A call with a friend, or a group call, that is active: the page holds the microphone and speakers
@@ -143,7 +161,8 @@ export function registerP2p(identities: () => IdentityStore, onCallChange?: () =
       onAudio: (key, frame, isLast, opus) => broadcast('p2p:audio', key, frame, isLast, opus),
       onGroupAudio: (id, frame, isLast, opus) => broadcast('p2p:groupAudio', id, frame, isLast, opus),
       onSignal: (key, channel, packet) => broadcast('p2p:signal', key, channel, packet),
-      onGroupSignal: (id, channel, packet) => broadcast('p2p:groupSignal', id, channel, packet)
+      onGroupSignal: (id, channel, packet) => broadcast('p2p:groupSignal', id, channel, packet),
+      onLog
     });
     if (ownProfile) node.setProfile(ownProfile);
     node.setPictureLimit(pictureLimit);
@@ -158,7 +177,15 @@ export function registerP2p(identities: () => IdentityStore, onCallChange?: () =
     // Saved groups know me by my call key (see group-hub.ts), not my friend key
     const groupKey = Buffer.from(DHT.keyPair(callKeySeed(id.keyPem)).publicKey).toString('hex');
     const d = (await book(id.id)).data;
-    return { ...emptyP2pState(), self: { key, name: id.name }, friendHashes: friendHashes(d), sentHashes: sentHashes(d), sentCallKeys: sentCallKeys(d), groups: idleGroups(await groupsOf(id.id), groupKey) };
+    // The saved friends are listed too (nobody online): their names, pictures and cards are kept here, and a saved group knows which of its members are friends
+    const owners = new Map(d.friends.flatMap(f => (f.callKey ? [[f.callKey, f.key] as const] : [])));
+    const named = (k: string) => d.friends.find(f => f.key === k)?.name || `${k.slice(0, 8)}…`;
+    return {
+      ...emptyP2pState(), self: { key, name: id.name },
+      friends: d.friends.map(f => ({ key: f.key, name: f.name, status: f.status, online: false, ...(f.hash && { hash: f.hash }) })),
+      friendHashes: friendHashes(d), sentHashes: sentHashes(d), sentCallKeys: sentCallKeys(d),
+      groups: idleGroups(await groupsOf(id.id), groupKey, k => owners.get(k), named, d.friends)
+    };
   }
 
   // A friend request, or the answer to one, that came through a Mumble server. It only changes the saved list: the
@@ -212,6 +239,11 @@ export function registerP2p(identities: () => IdentityStore, onCallChange?: () =
   // My profile, for friends: text, colors and the bytes of pictures. Sent to them when it differs from the last one.
   ipcMain.handle('p2p:setPictureLimit', (_e, bytes: unknown) => { const n = Number(bytes); pictureLimit = Number.isFinite(n) && n > 0 ? Math.floor(n) : 0; node?.setPictureLimit(pictureLimit); });
   ipcMain.handle('p2p:setProfile', (_e, input: unknown) => { ownProfile = input; node?.setProfile(input); });
+  // Just the description (used while a call is on, when pictures are held back)
+  ipcMain.handle('p2p:setProfileText', (_e, text: unknown) => {
+    ownProfile = { ...((ownProfile as object | null) ?? { slots: {} }), text: typeof text === 'string' ? text : '' };
+    node?.setProfileText(text);
+  });
   // A friend's profile as kept on this computer (nothing needs the network for this)
   ipcMain.handle('p2p:profile', async (_e, key: unknown): Promise<FriendProfileData | null> => {
     if (typeof key !== 'string' || !/^[0-9a-f]{64}$/.test(key)) return null;
@@ -245,11 +277,32 @@ export function registerP2p(identities: () => IdentityStore, onCallChange?: () =
   // Share history with others (Settings > Groups): whether, and which kinds; the ones linked are told what is held now
   ipcMain.handle('p2p:sgShare', (_e, on: unknown, messages: unknown, images: unknown) => { setGroupShare(on, messages, images); node?.savedGroupShareChanged(); });
   ipcMain.handle('p2p:sgSendImage', (_e, id: unknown, bytes: unknown, text: unknown, re: unknown) => node?.sendSavedGroupImage(id, bytes, text, re) ?? false);
+  // Files of any kind in a group: the page hands a file over in pieces, asks for one, and saves it where the person picks (paths never come from the page)
+  ipcMain.handle('p2p:sgFileBegin', (_e, id: unknown, name: unknown, size: unknown, mime: unknown) => node?.beginGroupFile(id, name, size, mime) ?? null);
+  ipcMain.handle('p2p:sgFilePiece', (_e, up: unknown, offset: unknown, bytes: unknown) => node?.groupFilePiece(up, offset, bytes) ?? false);
+  ipcMain.handle('p2p:sgFileEnd', (_e, up: unknown, text: unknown, re: unknown) => node?.endGroupFile(up, text, re) ?? false);
+  ipcMain.handle('p2p:sgFileAbort', (_e, up: unknown) => { node?.abortGroupFile(up); });
+  ipcMain.handle('p2p:sgFileGet', (_e, id: unknown, h: unknown) => node?.getGroupFile(id, h) ?? false);
+  ipcMain.handle('p2p:sgFileCancel', (_e, id: unknown, h: unknown) => node?.cancelGroupFile(id, h) ?? false);
+  ipcMain.handle('p2p:sgFileRead', (_e, id: unknown, h: unknown, off: unknown, len: unknown) => node?.readGroupFile(id, h, off, len) ?? null);
+  ipcMain.handle('p2p:sgFileSave', async (e, id: unknown, h: unknown) => {
+    const info = node?.groupFileInfo(id, h);
+    if (!info) return null;
+    const name = info.name.replace(/[\\/:*?"<>|\u0000-\u001f]/g, '_') || 'file';
+    const win = BrowserWindow.fromWebContents(e.sender);
+    const opts = { defaultPath: path.join(app.getPath('downloads'), name) };
+    const r = win ? await dialog.showSaveDialog(win, opts) : await dialog.showSaveDialog(opts);
+    if (r.canceled || !r.filePath) return null;
+    await fsp.copyFile(info.path, r.filePath);
+    return r.filePath;
+  });
+  ipcMain.handle('p2p:sgFileReveal', (_e, id: unknown, h: unknown) => { const info = node?.groupFileInfo(id, h); if (info) shell.showItemInFolder(info.path); return !!info; });
   ipcMain.handle('p2p:sgImage', (_e, id: unknown, h: unknown) => node?.savedGroupImage(id, h) ?? null);
   ipcMain.handle('p2p:sgRename', (_e, id: unknown, name: unknown) => node?.renameSavedGroup(id, name) ?? false);
   ipcMain.handle('p2p:sgCall', (_e, id: unknown, ring: unknown) => node?.callSavedGroup(id, ring) ?? false);
   ipcMain.handle('p2p:sgJoin', (_e, id: unknown) => node?.joinSavedGroup(id) ?? false);
   ipcMain.handle('p2p:sgInvite', (_e, id: unknown, who: unknown) => node?.inviteSavedGroup(id, who) ?? 0);
+  ipcMain.handle('p2p:sgChannel', (_e, id: unknown, kind: unknown, ch: unknown) => node?.useGroupChannel(id, kind, ch) ?? false);
   ipcMain.handle('p2p:sgRoles', (_e, id: unknown, act: unknown) => node?.groupRoles(id, act) ?? 'You are offline. Go online in Friends.');
   ipcMain.handle('p2p:sgMod', (_e, id: unknown, member: unknown, op: unknown) => node?.groupMod(id, member, op) ?? 'You are offline. Go online in Friends.');
   ipcMain.handle('p2p:sgFriendRequest', (_e, id: unknown, callKey: unknown) => node?.requestGroupFriend(id, callKey) ?? 'You are offline. Go online in Friends.');
