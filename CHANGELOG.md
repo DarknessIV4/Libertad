@@ -8,7 +8,7 @@ All notable changes to Libertad.
 
 - in servers & Calls, Disconnecting whenever a network change happens, now tries to reconnect by itself.
 - Screenshare stopping on any network change or freezing.
-- HyperDHT not wokring on linux because of the firewall, now prompts you to allow the ports in firewall.
+- HyperDHT not working on linux because of the firewall, now prompts you to allow the ports in firewall.
 - File sharing, stooping or stuttering or lagging.
 - Other app and UI fixes.
 
@@ -18,7 +18,7 @@ All notable changes to Libertad.
 - File sharing: network changes in sharing, to insure more stability and faster sharing.
 - Screen sharing: edits to the capture and share algorithm, to insure more stability.
 - Screen sharing: better detection for supported codecs, and usage.
-- Developer Menu: Added testings for file sharing, better screen sharing tests, and testing for youtube player.
+- Developer Menu: Added tests for file sharing, better screen sharing tests, and testing for youtube player.
 - How some other stuff work
 
 ### Added:
