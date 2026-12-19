@@ -554,7 +554,10 @@ export class P2p {
       // long time, or never. Calling friends does not need the announcement, so they are tried after a short wait, and the
       // announcement carries on in the background (a failure of it is shown as the error, not as a node that never starts).
       const listening = server.listen(this.o.keyPair);
-      listening.catch(e => { if (this.server === server && !this.stopped) { this.error = (e as Error).message || 'Could not announce on the network'; this.push(); } });
+      // A failed announcement is shown, and tried again with a growing wait while this node is on (before, a node whose first announcement
+      // failed stayed unreachable until the person went offline and online again)
+      listening.catch(e => { if (this.server === server && !this.stopped) { this.error = (e as Error).message || 'Could not announce on the network'; this.push(); this.reannounce(server, 0); } });
+      listening.then(() => { if (this.server === server && this.error) { this.error = ''; this.push(); } }, () => {});
       await Promise.race([listening.catch(() => {}), new Promise<void>(r => setTimeout(r, LISTEN_WAIT_MS))]);
       if (this.stopped) return;
       for (const f of this.data.friends) this.reach(f.key, 0);
@@ -570,6 +573,22 @@ export class P2p {
       this.starting = false;
       this.push();
     }
+  }
+
+  private reannounce(old: DhtServer, step: number): void {
+    const wait = [5000, 15000, 45000, 120000][Math.min(step, 3)];
+    const timer = setTimeout(() => {
+      if (this.stopped || this.server !== old) return;
+      let next: DhtServer;
+      try { next = this.o.dht.createServer({ firewall: pk => !this.allowed(hex(pk)) }, socket => this.attach(socket, false)); } catch { return this.reannounce(old, step + 1); }
+      this.server = next;
+      void old.close().catch(() => {});
+      const again = next.listen(this.o.keyPair);
+      again.then(() => { if (this.server === next && this.error) { this.error = ''; this.push(); } }, e => {
+        if (this.server === next && !this.stopped) { this.error = (e as Error).message || 'Could not announce on the network'; this.push(); this.reannounce(next, step + 1); }
+      });
+    }, wait);
+    (timer as { unref?: () => void }).unref?.();
   }
 
   async stop(): Promise<void> {
@@ -814,6 +833,9 @@ export class P2p {
         break;
       case P2P.invite:
         if (f.status !== 'friend' || !conn.greeted) break;
+        // A call with this very friend that is being held while the link was down: they are ringing again, so it is over on their side.
+        // Answering "busy" to the person I am in a call with (who is no longer in it) is what made every redial fail for up to 40 s.
+        if (this.call?.key === key && (this.call.reconnecting || this.call.state === 'ringing')) this.finishCall('lost', true);
         if (this.call || this.groups?.busy()) { this.sendTo(key, encodeJson(P2P.decline, { busy: true })); break; }
         this.call = { key, dir: 'in', state: 'ringing', muted: false, deafened: false };
         this.lastEnd = null;
@@ -1177,6 +1199,8 @@ export class P2p {
 
   callFriend(key: string): boolean {
     const c = this.peers.get(key);
+    // Calling the friend whose call is being held (the link dropped): the old call is let go, this is a new one
+    if (this.call?.key === key && this.call.reconnecting) this.finishCall('lost', true);
     if (this.call || this.groups?.busy() || !c?.greeted || this.friend(key)?.status !== 'friend') return false;
     this.call = { key, dir: 'out', state: 'ringing', muted: false, deafened: false };
     this.lastEnd = null;

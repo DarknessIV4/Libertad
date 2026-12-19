@@ -93,6 +93,8 @@
   let portBusy = $state('');
   let portMsg = $state('');
   let portRestart = $state(false);
+  // A saved port that a running part does not have yet is applied by a restart, also after this page was closed and opened again
+  const needsRestart = $derived(portRestart || ports.some(p => p.editable && p.bound > 0 && p.bound !== p.port));
   async function readPorts() {
     const rows = await desktop?.net?.ports().catch(() => null);
     if (!rows) return;
@@ -326,7 +328,7 @@
 <div class="row buttons">
   <button class="btn" disabled={!!portBusy || !ports.some(p => picked[p.id] && p.scope !== 'local')} onclick={grantPicked}>{portBusy === 'grant' ? 'Waiting for permission...' : 'Grant permission'}</button>
   <button class="btn" disabled={!!portBusy} title="On Linux with ufw this asks for your password once and reads the firewall as administrator, so the statuses are real" onclick={checkAccess}>{portBusy === 'check' ? 'Waiting for permission...' : 'Check Access'}</button>
-  {#if portRestart}<button class="btn" onclick={() => desktop!.system.relaunch()}>Restart to use the new port</button>{/if}
+  {#if needsRestart}<button class="btn" onclick={() => desktop!.system.relaunch()}>Restart to use the new port</button>{/if}
 </div>
 {#if portMsg}<p class="help">{portMsg}</p>{/if}
 {/if}

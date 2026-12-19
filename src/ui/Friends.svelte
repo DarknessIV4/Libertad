@@ -141,7 +141,7 @@
     <div class="toggle">
       <span class="dot" class:on={s.running} title={s.running ? 'You are online for friends. They can see you and call you.' : 'You are offline. Friends cannot see or call you.'}></span>
       {#if s.running}
-        <button class="btn" disabled={p2p.busy || inCall} onclick={() => p2p.disable()}>Go offline</button>
+        <button class="btn" title={inCall ? "This also ends the call" : ""} onclick={() => p2p.disable()}>Go offline</button>
       {:else}
         <button class="btn primary" disabled={p2p.busy || s.starting} onclick={() => p2p.enable()}>{s.starting ? 'Joining…' : 'Go online'}</button>
       {/if}

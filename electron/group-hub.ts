@@ -26,6 +26,10 @@ import {
 const hex = (b: Uint8Array) => Buffer.from(b).toString('hex');
 const unref = (t: ReturnType<typeof setTimeout>) => { t.unref?.(); return t; };
 const HELLO_MS = 5000;
+// How long start() waits for the doors to be announced on the network; a slow network does not hold the rest back (the announcement goes on)
+const DOOR_WAIT_MS = 1500;
+const DOOR_RETRY = [5000, 15000, 45000, 120000];
+const DOOR_STUCK_MS = 60_000;
 const MAX_DIALS = 6;
 const HANDOVER_MS = 5000;
 const BACKOFF = [5000, 15000, 45000, 120000, 300000];
@@ -81,7 +85,7 @@ const LOAD_BLOCK = 4 * 1024 * 1024;
 const MAX_SENDS = 4;
 const UPLOAD_IDLE_MS = 10 * 60 * 1000;
 
-interface Live { typers: TypingTracker; typeTimer?: ReturnType<typeof setTimeout>; mine: { on: boolean; at: number }; expect?: { old: string; until: number }; rec: GroupRecord; st: RolesState; pending: RoleEntry[]; secret: Uint8Array; door?: DhtServer; links: Map<string, Link>; dialing: Map<string, { step: number; next: number; busy: boolean }>; sentCall: string;
+interface Live { typers: TypingTracker; typeTimer?: ReturnType<typeof setTimeout>; mine: { on: boolean; at: number }; expect?: { old: string; until: number }; rec: GroupRecord; st: RolesState; pending: RoleEntry[]; secret: Uint8Array; door?: DhtServer; doorUp?: boolean; doorBusy?: boolean; doorSince?: number; doorStep?: number; doorNext?: number; links: Map<string, Link>; dialing: Map<string, { step: number; next: number; busy: boolean }>; sentCall: string;
   // The channels the page is in: where my next message goes (a chat channel; '' is the group's own Chat) and where the next call I start or join is (a voice channel; '' is the group's own Call). Set by the page (use), not kept.
   // The group's own Call or Chat may have been removed: then '' stands for the first channel of its kind that is left (see chOf).
   sendCh: string; callCh: string }
@@ -130,7 +134,11 @@ export class GroupHub {
   async start(): Promise<void> {
     if (this.running) return;
     this.running = true;
-    for (const rec of this.o.store.groups.values()) await this.open(rec);
+    // All doors at once, and not for longer than DOOR_WAIT_MS: announcing a door answers only when the network has answered, which on
+    // a slow or blocked network takes very long or never. Going online used to wait for each door in turn, so with a few saved groups
+    // it hung, the timer below never started and no member was ever dialed.
+    await Promise.all([...this.o.store.groups.values()].map(rec => this.open(rec)));
+    if (!this.running) return;
     this.timer = unref(setInterval(() => this.tick(), this.o.tickMs ?? 15000));
     this.tick();
   }
@@ -138,7 +146,7 @@ export class GroupHub {
   // Groups that were put in the store from outside (a sync with another of the person's devices) start working like the others
   async adopt(): Promise<void> {
     if (!this.running) return;
-    for (const rec of this.o.store.groups.values()) await this.open(rec);
+    await Promise.all([...this.o.store.groups.values()].map(rec => this.open(rec)));
     this.tick();
     this.o.changed();
   }
@@ -169,10 +177,37 @@ export class GroupHub {
     this.live.set(rec.id, g);
     // I am one of my group's people, seen now
     this.mergeIn(g, { members: [{ key: this.selfKey, name: this.o.name(), at: this.now() }], gone: [] });
+    await this.listenDoor(g, DOOR_WAIT_MS);
+  }
+
+  // Announces the door of a group. Waits at most `waitMs` for the answer; the announcement goes on after that, and a door that failed is
+  // tried again by tick() with a growing wait (before, a failed door stayed dead until the app was restarted).
+  private async listenDoor(g: Live, waitMs: number): Promise<void> {
+    if (g.doorUp || g.doorBusy || this.live.get(g.rec.id) !== g) return;
+    g.doorBusy = true;
+    g.doorSince = this.now();
+    let server: DhtServer | undefined;
     try {
-      g.door = this.o.dht.createServer({ firewall: pk => hex(pk) === this.selfKey }, socket => this.onDoor(g, socket));
-      await g.door.listen(doorKeyPair(secret, this.selfKey));
-    } catch { /* the door is retried when the network is back (stop and start) */ }
+      server = this.o.dht.createServer({ firewall: pk => hex(pk) === this.selfKey }, socket => this.onDoor(g, socket));
+      g.door = server;
+      const mine = server;
+      const listening = mine.listen(doorKeyPair(g.secret, this.selfKey)).then(() => {
+        if (g.door === mine) { g.doorUp = true; g.doorStep = 0; }
+      }, () => {
+        // Failed: the door is closed and tried again later
+        if (g.door === mine) g.door = undefined;
+        g.doorStep = Math.min((g.doorStep ?? 0) + 1, DOOR_RETRY.length);
+        g.doorNext = this.now() + DOOR_RETRY[g.doorStep - 1];
+        void mine.close().catch(() => {});
+      }).finally(() => { if (g.door === mine || !g.door) g.doorBusy = false; });
+      let timer: ReturnType<typeof setTimeout> | undefined;
+      try { await Promise.race([listening, new Promise<void>(r => { timer = unref(setTimeout(r, waitMs)); })]); } finally { clearTimeout(timer); }
+    } catch {
+      g.door = undefined; g.doorBusy = false;
+      g.doorStep = Math.min((g.doorStep ?? 0) + 1, DOOR_RETRY.length);
+      g.doorNext = this.now() + DOOR_RETRY[g.doorStep - 1];
+      void server?.close().catch(() => {});
+    }
   }
 
   // ─── Making, joining and leaving groups ─────────────────────────────────────
@@ -268,6 +303,15 @@ export class GroupHub {
     for (const g of this.live.values()) for (const d of g.dialing.values()) if (d.busy) busy++;
     const now = this.now();
     for (const g of this.live.values()) {
+      // A door that is not up (it failed, or is still being announced) is tried again, so others can reach me
+      if (!g.door && !g.doorBusy && now >= (g.doorNext ?? 0)) void this.listenDoor(g, 0);
+      // An announcement that has not been answered for a minute is let go and made again
+      else if (g.door && !g.doorUp && g.doorBusy && now - (g.doorSince ?? now) > DOOR_STUCK_MS) {
+        const stuck = g.door;
+        g.door = undefined; g.doorBusy = false;
+        void stuck.close().catch(() => {});
+        void this.listenDoor(g, 0);
+      }
       for (const m of g.rec.people.members) {
         if (m.key === this.selfKey || busy >= MAX_DIALS || g.st.banned.has(m.key)) continue;
         const l = g.links.get(m.key);

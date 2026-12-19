@@ -155,7 +155,7 @@
       <div class="online">
         {#if s.running}
           <p>You are online. Friends can see you and call you.</p>
-          <button class="btn" disabled={p2p.busy || inCall} onclick={() => p2p.disable()}>Go offline</button>
+          <button class="btn" title={inCall ? "This also ends the call" : ""} onclick={() => p2p.disable()}>Go offline</button>
         {:else}
           <p>Go online so friends can see you and call you. This keeps Libertad running in the background.</p>
           <button class="btn primary" disabled={p2p.busy || s.starting} onclick={() => p2p.enable()}>{s.starting ? 'Joining…' : 'Go online'}</button>

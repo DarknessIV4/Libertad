@@ -352,6 +352,9 @@ const SUMMARY_MS = 5000;
 const unref = (t: ReturnType<typeof setTimeout>) => { t.unref?.(); return t; };
 const sleep = (ms: number) => new Promise<void>(r => unref(setTimeout(r, ms)));
 
+// How long a call waits for its announcement on the network before it goes on (the announcement itself is not cancelled)
+const LISTEN_WAIT_MS = 10_000;
+
 export class GroupCalls {
   private o: GroupOptions;
   private s: Session | null = null;
@@ -433,7 +436,13 @@ export class GroupCalls {
       await s.mls.createGroup(unhex(s.callId));
       await this.newEpoch(s);
       s.server = this.o.dht.createServer({ firewall: pk => !(s.group || s.admitted.has(hex(pk))) }, socket => this.onLink(s, socket));
-      await s.server.listen(this.o.keyPair);
+      // listen() announces the server on the network and only answers when that is done, which on a slow or blocked network takes very
+      // long or never. Waiting for it for ever left "starting" set, so every later call and every ring said "busy" until the app was
+      // restarted. A failure still ends the start; a slow announcement carries on in the background.
+      const listening = s.server.listen(this.o.keyPair);
+      listening.catch(() => {});
+      let timer: ReturnType<typeof setTimeout> | undefined;
+      try { await Promise.race([listening, new Promise<void>(r => { timer = setTimeout(r, LISTEN_WAIT_MS); })]); } finally { clearTimeout(timer); }
     } catch {
       await s.server?.close().catch(() => {});
       this.wipe(s);

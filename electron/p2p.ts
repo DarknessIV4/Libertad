@@ -154,7 +154,9 @@ export function registerP2p(identities: () => IdentityStore, onCallChange?: () =
     // A stable UDP port (electron/firewall.ts), so one firewall rule keeps working; 0 = the system chooses
     const port = await chooseUdpPort();
     if (gen !== generation) throw new Error(STOPPED);
-    dht = withRelay(new DHT(nodeOptions(port ? { port } : undefined)));
+    // [port, port + 1] is the range HyperDHT tries to bind: a single number would let it settle on one of the next five ports when the
+    // first is taken, which the firewall rule is not for (the Developer tab then showed a port other than the one that was set)
+    dht = withRelay(new DHT(nodeOptions(port ? { port: [port, port + 1] } : undefined)));
     const mine = dht;
     // Friends saved, joined, nobody online and the node firewalled: offer once to open the firewall for this app
     setTimeout(() => {
@@ -231,9 +233,13 @@ export function registerP2p(identities: () => IdentityStore, onCallChange?: () =
 
   // Settings > Developer > Network Ports: the port the friend node really took, and whether it is reachable
   portReader('friends', () => {
-    const d = dht as unknown as { port?: number; firewalled?: boolean; bootstrapped?: boolean } | null;
+    const d = dht as unknown as { localAddress?: () => { port: number } | null; firewalled?: boolean; bootstrapped?: boolean } | null;
+    // The port the node's own UDP socket is bound to. (dht.port is the port the OTHER nodes see, which a router may have changed and which
+    // is 0 until they have been asked: it made the Developer tab say "using a different port" when the right one was open.)
+    let local = 0;
+    try { local = d?.localAddress?.()?.port ?? 0; } catch { local = 0; }
     // Firewalled is what HyperDHT says until it has joined and tested itself: not an answer before that
-    return d ? { bound: d.port ?? 0, reachable: d.bootstrapped ? d.firewalled === false : undefined, starting: !d.bootstrapped } : { bound: 0 };
+    return d ? { bound: local, reachable: d.bootstrapped ? d.firewalled === false : undefined, starting: !d.bootstrapped } : { bound: 0 };
   });
   // Settings > Developer: is the DHT up, and can other computers reach this one directly (hole punching)
   ipcMain.handle('p2p:dhtInfo', () => {

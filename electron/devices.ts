@@ -22,7 +22,7 @@ export function registerDevices(): { stop: () => Promise<void> } {
     defaultName: os.hostname() || 'Computer',
     platform: process.platform,
     // Its own saved port (electron/firewall.ts; Settings > Developer > Network Ports)
-    dhtOptions: async () => { const port = await claimDevicePort(); reportPort('devices', port); return port ? { port } : undefined; },
+    dhtOptions: async () => { const port = await claimDevicePort(); reportPort('devices', port); return port ? { port: [port, port + 1] } : undefined; },
     onState: s => broadcast('devices:state', s),
     onLine: (key, line) => broadcast('devices:line', key, line)
   });

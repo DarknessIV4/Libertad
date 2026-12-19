@@ -88,7 +88,12 @@ export async function claimPort(id: PortId): Promise<number> {
   await assignPorts();
   const d = defOf(id), p = using[id] ?? 0;
   if (!d || !p || d.fixed) return p;
-  if (await portFree(p, d.protos)) return p;
+  // Just after "Restart to use the new port" the old copy may still be closing and holding the port for a moment. Taking another one at
+  // once is what made the new port "never work": it waits a few seconds for the chosen one before it gives up on it.
+  for (let i = 0; i < 14; i++) {
+    if (await portFree(p, d.protos)) return p;
+    await new Promise(r => setTimeout(r, 300));
+  }
   for (let i = 0; i < 30; i++) {
     const q = rand();
     if (Object.values(using).includes(q) || !(await portFree(q, d.protos))) continue;
