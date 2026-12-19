@@ -1,0 +1,10 @@
+/* While a screen is shared or watched (src/lib/stream-lite.svelte.ts sets data-stream-lite on the root element, unless Settings >
+   Appearance > "Simplify the look while streaming" is off), nothing is blurred behind anything. A blurred see-through panel is drawn
+   again every time what is behind it changes, and behind a stream that is every frame, on the same graphics chip that decodes the
+   stream. The blur settings are not touched: the look comes back when the stream ends. Moving backgrounds are frozen in CustomBg.svelte.
+   Loaded after glass.css and the components' own styles; !important so it also wins over a component that sets its own blur. */
+:root[data-stream-lite] *,
+:root[data-stream-lite] *::before,
+:root[data-stream-lite] *::after {
+  backdrop-filter: none !important;
+}

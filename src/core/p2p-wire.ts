@@ -25,8 +25,11 @@ export const P2P = {
 } as const;
 export type P2pType = typeof P2P[keyof typeof P2P];
 
-export const MAX_FRAME = 64 * 1024;
+// Room for a 64 KB group chunk (FILE_CHUNK / IMG_CHUNK in group-wire.ts) plus its header. A client with the old 64 KB limit cuts the link on
+// a frame bigger than that, so a group that still has such a client in it needs it updated before it can take files from this one.
+export const MAX_FRAME = 128 * 1024;
 export const MAX_NAME = 64;
+const SLAB = 2 * 1024 * 1024;
 export const MAX_CHAT = 2000;
 export const MAX_CHAT_KEPT = 200;
 
@@ -38,12 +41,15 @@ export function encodeFrame(type: P2pType, payload: Uint8Array = new Uint8Array(
   return out;
 }
 
+const ENC = new TextEncoder();
+const DEC = new TextDecoder();
+
 export const encodeJson = (type: P2pType, value: unknown): Uint8Array =>
-  encodeFrame(type, new TextEncoder().encode(JSON.stringify(value)));
+  encodeFrame(type, ENC.encode(JSON.stringify(value)));
 
 export function decodeJson(payload: Uint8Array): Record<string, unknown> | null {
   try {
-    const v = JSON.parse(new TextDecoder().decode(payload));
+    const v = JSON.parse(DEC.decode(payload));
     return v && typeof v === 'object' && !Array.isArray(v) ? v as Record<string, unknown> : null;
   } catch {
     return null;
@@ -91,25 +97,70 @@ export function decodeAudio(payload: Uint8Array): { frame: number; last: boolean
 // Puts the stream's chunks back into frames. A peer that sends an oversized or empty frame is cut off
 // by the caller (push returns null).
 export class FrameReader {
-  private buf: Uint8Array = new Uint8Array(0);
+  // The chunks as they came, not joined: a frame that is cut across reads is copied once, when it is whole, and what is left over is
+  // never copied again. `skip` is how many bytes of the first chunk are used up already.
+  private parts: Uint8Array[] = [];
+  private skip = 0;
+  private have = 0;
+  // slab: big payloads (a file chunk) are cut from shared blocks of memory instead of each getting an allocation of its own. For readers whose
+  // payloads are used and let go soon (electron/group-hub.ts); the other kind of payload is a copy of its own, as before.
+  private slab: Uint8Array | null = null;
+  private slabAt = 0;
+  private useSlab: boolean;
+  constructor(opts: { slab?: boolean } = {}) { this.useSlab = !!opts.slab; }
 
   push(chunk: Uint8Array): { type: number; payload: Uint8Array }[] | null {
-    if (this.buf.length) {
-      const joined = new Uint8Array(this.buf.length + chunk.length);
-      joined.set(this.buf);
-      joined.set(chunk, this.buf.length);
-      this.buf = joined;
-    } else this.buf = chunk;
+    if (chunk.length) { this.parts.push(chunk); this.have += chunk.length; }
     const out: { type: number; payload: Uint8Array }[] = [];
-    let at = 0;
-    while (this.buf.length - at >= 4) {
-      const len = new DataView(this.buf.buffer, this.buf.byteOffset + at, 4).getUint32(0);
+    while (this.have >= 4) {
+      const len = this.peek4();
       if (len < 1 || len > MAX_FRAME) return null;
-      if (this.buf.length - at - 4 < len) break;
-      out.push({ type: this.buf[at + 4], payload: this.buf.slice(at + 5, at + 4 + len) });
-      at += 4 + len;
+      if (this.have < 4 + len) break;
+      this.drop(4);
+      const type = this.take(1)[0];
+      out.push({ type, payload: this.take(len - 1) });
     }
-    this.buf = this.buf.slice(at);
+    return out;
+  }
+
+  // The first four bytes as a number, without taking them
+  private peek4(): number {
+    let v = 0, need = 4, k = 0, at = this.skip;
+    while (need) {
+      const p = this.parts[k];
+      while (need && at < p.length) { v = v * 256 + p[at++]; need--; }
+      k++; at = 0;
+    }
+    return v;
+  }
+
+  private drop(n: number): void {
+    this.have -= n;
+    while (n) {
+      const p = this.parts[0];
+      const here = Math.min(n, p.length - this.skip);
+      this.skip += here; n -= here;
+      if (this.skip === p.length) { this.parts.shift(); this.skip = 0; }
+    }
+  }
+
+  // n bytes as a new array of their own
+  private take(n: number): Uint8Array {
+    let out: Uint8Array;
+    if (this.useSlab && n >= 4096 && n <= SLAB / 4) {
+      if (!this.slab || this.slabAt + n > this.slab.length) { this.slab = new Uint8Array(SLAB); this.slabAt = 0; }
+      out = this.slab.subarray(this.slabAt, this.slabAt + n);
+      this.slabAt += n;
+    } else out = new Uint8Array(n);
+    let at = 0;
+    this.have -= n;
+    while (at < n) {
+      const p = this.parts[0];
+      const here = Math.min(n - at, p.length - this.skip);
+      out.set(p.subarray(this.skip, this.skip + here), at);
+      at += here; this.skip += here;
+      if (this.skip === p.length) { this.parts.shift(); this.skip = 0; }
+    }
     return out;
   }
 }
@@ -154,6 +205,8 @@ export interface P2pCall {
   // The other person's mute and deafen, for the call bar
   muted: boolean;
   deafened: boolean;
+  // The link to them was lost and is being made again; the call is held for a while meanwhile
+  reconnecting?: boolean;
 }
 // ─── Group calls (see core/group-wire.ts for the wire, electron/group-core.ts for the logic) ──────────────
 export interface P2pGroupMember {
@@ -258,7 +311,7 @@ export interface P2pGroupImage { h: string; mime: string; n: number; have: boole
 // deleted: the message was deleted (by its author, or here) and is to be taken off the page; the rest of it is not to be shown
 // file: a file of any kind sent with it (have: all of it is on this computer; got: how much, while it is coming)
 export interface P2pGroupFile { h: string; n: number; name: string; mime: string; have: boolean; got?: number }
-export interface P2pGroupMessage { id: string; author: string; name: string; text: string; at: number; mine: boolean; ch?: string; img?: P2pGroupImage; file?: P2pGroupFile; edited?: number; re?: string; deleted?: boolean }
+export interface P2pGroupMessage { id: string; author: string; name: string; text: string; at: number; mine: boolean; ch?: string; img?: P2pGroupImage; file?: P2pGroupFile; edited?: number; re?: string; deleted?: boolean; poll?: { opts: string[]; multi: boolean; hide: boolean; end?: number }; vote?: number[] }
 // How a file of a group is coming (from the hub, see electron/group-hub.ts): looking for it, coming, here, or why it did not
 export type P2pGroupFileState = 'asking' | 'loading' | 'done' | 'failed';
 export interface P2pGroupFileEvent { id: string; h: string; state: P2pGroupFileState; got: number; total: number; error?: string }

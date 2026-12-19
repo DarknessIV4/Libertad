@@ -152,3 +152,16 @@ test('a warm-up that fails does not stop the node from working', async () => {
   await until('the first try', () => stats.connects >= 1);
   await node.stop();
 });
+
+test('every link gets the silence limit, and a probe shortens it for a moment', async () => {
+  const { withRelay, probeLink, LINK_TIMEOUT_MS, PROBE_TIMEOUT_MS } = await import('../src/core/dht-net.ts');
+  const limits: number[] = [];
+  const mk = () => ({ destroyed: false, setTimeout(ms: number) { limits.push(ms); }, on() {}, once() {} });
+  const dht = withRelay({ connect: () => mk(), createServer: (_o: object, cb: (s: ReturnType<typeof mk>) => void) => { cb(mk()); return {}; } });
+  (dht as { connect(k: Uint8Array): unknown }).connect(new Uint8Array(32));
+  (dht as { createServer(o: object, cb: (s: unknown) => void): unknown }).createServer({}, () => {});
+  assert.deepEqual(limits, [LINK_TIMEOUT_MS, LINK_TIMEOUT_MS], 'a link made and one received');
+  limits.length = 0;
+  probeLink(mk());
+  assert.deepEqual(limits, [PROBE_TIMEOUT_MS]);
+});

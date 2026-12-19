@@ -155,7 +155,7 @@ export async function apply(projectRoot = path.resolve(here, '..', '..')) {
     }
   }
 
-  // 1d1. The app's version on the phone is the one in package.json (0.7.1), not Capacitor's default 1.0
+  // 1d1. The app's version on the phone is the one in package.json (0.7.2), not Capacitor's default 1.0
   {
     const current = await read(gradlePath);
     const pkg = JSON.parse(await readFile(path.join(projectRoot, 'package.json'), 'utf8'));

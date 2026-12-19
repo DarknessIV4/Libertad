@@ -87,7 +87,7 @@ async function until(what: string, cond: () => boolean, ms = 20000): Promise<voi
 async function handOver(node: P2p, id: string, name: string, bytes: Uint8Array, text = ''): Promise<boolean> {
   const up = node.beginGroupFile(id, name, bytes.length, 'application/octet-stream');
   assert.ok(up);
-  for (let off = 0; off < bytes.length; off += 100_000) assert.ok(node.groupFilePiece(up, off, bytes.subarray(off, off + 100_000)));
+  for (let off = 0; off < bytes.length; off += 100_000) assert.ok(await node.groupFilePiece(up, off, bytes.subarray(off, off + 100_000)));
   return node.endGroupFile(up, text);
 }
 
@@ -145,8 +145,8 @@ test('a file of any kind goes from one member to another, whole and checked', ne
   assert.equal(b.node.getGroupFile(id, 'cd'.repeat(32)), false);
   // pieces handed over out of order, or too many, are refused
   const up = a.node.beginGroupFile(id, 'bad.bin', 10, '')!;
-  assert.ok(!a.node.groupFilePiece(up, 5, new Uint8Array(5)));
-  assert.ok(!a.node.groupFilePiece(up, 0, new Uint8Array(11)));
+  assert.ok(!await a.node.groupFilePiece(up, 5, new Uint8Array(5)));
+  assert.ok(!await a.node.groupFilePiece(up, 0, new Uint8Array(11)));
   a.node.abortGroupFile(up);
   assert.equal(await a.node.endGroupFile(up, ''), false);
 });

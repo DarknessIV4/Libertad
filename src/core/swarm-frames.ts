@@ -8,6 +8,11 @@
 
 export const SWARM_LABEL = 'lv-swarm';
 export const VERSION = 1;
+// A manifest that names its own piece size is version 2 (a version 1 manifest always means PIECE_PAYLOAD). Only manifests have a
+// version 2; every other message stays at VERSION. A client that only knows version 1 ignores a version 2 manifest without a
+// strike (messageType gives null for it), and the sharer never sends one to a viewer that did not say it can read it
+// (WatchCaps.small, core/swarm-caps.ts), so old and new clients never have to understand each other's streams.
+export const VERSION_SIZED = 2;
 
 export const T_MANIFEST = 1;
 export const T_PIECE = 2;
@@ -18,19 +23,28 @@ export const T_KEYREQ = 6;
 export const T_REPORT = 7;
 export const T_BYE = 8;
 
-// Same size as the Android channel, so every browser accepts it
+// The size of a piece in a version 1 stream, and the most a piece can ever carry (every browser accepts it as one message)
 export const PIECE_PAYLOAD = 16000;
+// What the sharer cuts a frame into now. One piece plus its 19-byte header is one SCTP packet (about 1160 bytes of payload fit
+// in a datagram on the usual 1200-byte path): the channel is unreliable (maxRetransmits 0), so a message of 16000 bytes that is
+// cut into 14 packets is lost when ANY of them is, and 1% packet loss became about 13% piece loss. With one packet per piece the
+// piece loss is the packet loss, and the XOR parity and the repair requests of the node can keep up with it.
+export const SMALL_PIECE = 1100;
+// The smallest piece size a manifest may name: below it a frame would have more pieces than the node can number
+export const MIN_PIECE = 512;
 export const HASH_LEN = 16;
 export const SIG_LEN = 64;
 // Limits that make a claimed length harmless
 export const MAX_FRAME_BYTES = 8 * 1024 * 1024;
-export const MAX_PIECES = Math.ceil(MAX_FRAME_BYTES / PIECE_PAYLOAD);
+export const MAX_PIECES = Math.ceil(MAX_FRAME_BYTES / MIN_PIECE);
 export const MAX_LAYERS = 4;
 export const MAX_REQ = 64;
 export const MAX_HAVE = 32;
 export const PIECE_HEADER = 19;
 export const PARITY_HEADER = 8;
 export const MANIFEST_FIXED = 2 + 8 + 4 + 4 + 1 + 1 + 4 + 4 + 2 + 4; // 34, then hashes, then the signature
+// Version 2 has the piece size (2 bytes) after the dependency
+export const MANIFEST_FIXED_SIZED = MANIFEST_FIXED + 2;
 // A keyframe depends on nothing
 export const NO_DEP = 0xffffffff;
 
@@ -49,23 +63,34 @@ export interface Manifest {
   // The frame this one is predicted from (NO_DEP for a keyframe). A viewer that only takes the lower layers can tell a
   // frame that was left out for its layer from one that was lost: it needs its dependency, not every id.
   dep: number;
+  // The bytes of every piece but the last (PIECE_PAYLOAD for a version 1 manifest)
+  pieceSize: number;
   hashes: Uint8Array[]; // HASH_LEN bytes each, one per piece
 }
 
-export const pieceCountOf = (length: number): number => Math.max(1, Math.ceil(length / PIECE_PAYLOAD));
+export const pieceCountOf = (length: number, pieceSize: number = PIECE_PAYLOAD): number => Math.max(1, Math.ceil(length / pieceSize));
 
-// The bytes a signature covers (everything but the signature)
+// The length of piece `index` of a frame of `length` bytes cut into `count` pieces of `pieceSize`
+export const pieceLengthOf = (length: number, index: number, count: number, pieceSize: number): number => (index < count - 1 ? pieceSize : length - index * pieceSize);
+
+export const validPieceSize = (n: number): boolean => Number.isInteger(n) && n >= MIN_PIECE && n <= PIECE_PAYLOAD;
+
+// The bytes a signature covers (everything but the signature). The version byte is inside it, so a version 2 manifest cannot be
+// passed off as version 1 (or the other way round) with the signature kept.
 export function manifestBody(m: Manifest): Uint8Array {
-  const out = new Uint8Array(MANIFEST_FIXED + m.hashes.length * HASH_LEN);
+  const sized = m.pieceSize !== PIECE_PAYLOAD;
+  const fixed = sized ? MANIFEST_FIXED_SIZED : MANIFEST_FIXED;
+  const out = new Uint8Array(fixed + m.hashes.length * HASH_LEN);
   const v = new DataView(out.buffer);
-  v.setUint8(0, T_MANIFEST); v.setUint8(1, VERSION);
+  v.setUint8(0, T_MANIFEST); v.setUint8(1, sized ? VERSION_SIZED : VERSION);
   out.set(m.streamId, 2);
   v.setUint32(10, m.epoch >>> 0); v.setUint32(14, m.frameId >>> 0);
   v.setUint8(18, m.layer); v.setUint8(19, m.flags);
   v.setUint32(20, m.ts >>> 0); v.setUint32(24, m.length >>> 0);
   v.setUint16(28, m.hashes.length);
   v.setUint32(30, m.dep >>> 0);
-  m.hashes.forEach((h, i) => out.set(h, MANIFEST_FIXED + i * HASH_LEN));
+  if (sized) v.setUint16(34, m.pieceSize);
+  m.hashes.forEach((h, i) => out.set(h, fixed + i * HASH_LEN));
   return out;
 }
 
@@ -78,19 +103,24 @@ export function encodeManifest(m: Manifest, signature: Uint8Array): Uint8Array {
 }
 
 export function parseManifest(b: Uint8Array): { manifest: Manifest; body: Uint8Array; signature: Uint8Array } | null {
-  if (b.length < MANIFEST_FIXED + SIG_LEN || b[0] !== T_MANIFEST || b[1] !== VERSION) return null;
+  if (b.length < MANIFEST_FIXED + SIG_LEN || b[0] !== T_MANIFEST || (b[1] !== VERSION && b[1] !== VERSION_SIZED)) return null;
+  const sized = b[1] === VERSION_SIZED;
+  const fixed = sized ? MANIFEST_FIXED_SIZED : MANIFEST_FIXED;
+  if (b.length < fixed + SIG_LEN) return null;
   const v = new DataView(b.buffer, b.byteOffset, b.length);
   const length = v.getUint32(24);
   const count = v.getUint16(28);
   const layer = v.getUint8(18);
+  const pieceSize = sized ? v.getUint16(34) : PIECE_PAYLOAD;
+  if (!validPieceSize(pieceSize)) return null;
   // The piece count must match the length, and both must be inside the caps, before anything is sliced
-  if (length > MAX_FRAME_BYTES || count < 1 || count > MAX_PIECES || count !== pieceCountOf(length) || layer >= MAX_LAYERS) return null;
-  const bodyLen = MANIFEST_FIXED + count * HASH_LEN;
+  if (length > MAX_FRAME_BYTES || count < 1 || count > MAX_PIECES || count !== pieceCountOf(length, pieceSize) || layer >= MAX_LAYERS) return null;
+  const bodyLen = fixed + count * HASH_LEN;
   if (b.length !== bodyLen + SIG_LEN) return null;
   const hashes: Uint8Array[] = [];
-  for (let i = 0; i < count; i++) hashes.push(b.slice(MANIFEST_FIXED + i * HASH_LEN, MANIFEST_FIXED + (i + 1) * HASH_LEN));
+  for (let i = 0; i < count; i++) hashes.push(b.slice(fixed + i * HASH_LEN, fixed + (i + 1) * HASH_LEN));
   return {
-    manifest: { streamId: b.slice(2, 10), epoch: v.getUint32(10), frameId: v.getUint32(14), layer, flags: v.getUint8(19), ts: v.getUint32(20), length, dep: v.getUint32(30), hashes },
+    manifest: { streamId: b.slice(2, 10), epoch: v.getUint32(10), frameId: v.getUint32(14), layer, flags: v.getUint8(19), ts: v.getUint32(20), length, dep: v.getUint32(30), pieceSize, hashes },
     body: b.slice(0, bodyLen),
     signature: b.slice(bodyLen)
   };
@@ -113,9 +143,9 @@ export function parsePiece(b: Uint8Array): Piece | null {
   const v = new DataView(b.buffer, b.byteOffset, b.length);
   const index = v.getUint16(14), count = v.getUint16(16), layer = v.getUint8(18);
   if (count < 1 || count > MAX_PIECES || index >= count || layer >= MAX_LAYERS) return null;
-  // Every piece but the last is full
-  const size = b.length - PIECE_HEADER;
-  if (index < count - 1 && size !== PIECE_PAYLOAD) return null;
+  // That every piece but the last is exactly the manifest's piece size is checked against the manifest (it is not known here);
+  // a piece that is not the last cannot be smaller than the smallest size a manifest may name
+  if (index < count - 1 && b.length - PIECE_HEADER < MIN_PIECE) return null;
   return { streamId: b.slice(2, 10), frameId: v.getUint32(10), index, count, layer, data: b.slice(PIECE_HEADER) };
 }
 
@@ -135,6 +165,10 @@ export function parseParity(b: Uint8Array): Parity | null {
 
 // XOR parity: one piece per group of `group` pieces. A single lost piece in a group is rebuilt from the rest.
 export const PARITY_GROUP = 8;
+// How many pieces one parity piece covers. The parity piece is as big as a piece, so a group of 8 pieces of 1100 bytes would cost
+// 12.5% of the stream for losses that a request also repairs; 16 costs 6%, and one lost piece in 16 is still the likely case.
+// It follows from the piece size, so a manifest needs nothing more (and a version 1 stream keeps 8).
+export const parityGroupOf = (pieceSize: number): number => (pieceSize >= PIECE_PAYLOAD ? PARITY_GROUP : PARITY_GROUP * 2);
 export function xorParity(pieces: Uint8Array[]): Uint8Array {
   const n = pieces.reduce((m, p) => Math.max(m, p.length), 0);
   const out = new Uint8Array(n);
@@ -209,5 +243,6 @@ export function parseReport(b: Uint8Array): Report | null {
 }
 
 export function messageType(b: Uint8Array): number | null {
-  return b.length >= 2 && b[1] === VERSION ? b[0] : null;
+  if (b.length < 2) return null;
+  return b[1] === VERSION || (b[0] === T_MANIFEST && b[1] === VERSION_SIZED) ? b[0] : null;
 }

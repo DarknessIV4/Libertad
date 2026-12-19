@@ -3,6 +3,8 @@ import { app, BrowserWindow, ipcMain } from 'electron';
 import os from 'node:os';
 import path from 'node:path';
 import { DeviceLinks } from './devices-core.ts';
+import { claimDevicePort } from './firewall.ts';
+import { reportPort } from './port-state.ts';
 import type { PairDht } from './pair-core.ts';
 
 export function registerDevices(): { stop: () => Promise<void> } {
@@ -19,6 +21,8 @@ export function registerDevices(): { stop: () => Promise<void> } {
     load,
     defaultName: os.hostname() || 'Computer',
     platform: process.platform,
+    // Its own saved port (electron/firewall.ts; Settings > Developer > Network Ports)
+    dhtOptions: async () => { const port = await claimDevicePort(); reportPort('devices', port); return port ? { port } : undefined; },
     onState: s => broadcast('devices:state', s),
     onLine: (key, line) => broadcast('devices:line', key, line)
   });
@@ -31,7 +35,7 @@ export function registerDevices(): { stop: () => Promise<void> } {
   ipcMain.handle('devices:rename', (_e, name: unknown) => links.rename(String(name ?? '')));
   ipcMain.handle('devices:send', (_e, key: unknown, line: unknown) => links.send(String(key ?? ''), String(line ?? '')));
 
-  const stop = () => links.stop();
+  const stop = () => { reportPort('devices', 0); return links.stop(); };
   app.on('will-quit', () => { void stop(); });
   return { stop };
 }

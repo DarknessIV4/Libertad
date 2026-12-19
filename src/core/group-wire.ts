@@ -45,8 +45,9 @@ export function encodeGroupFrame(type: GroupType, payload: Uint8Array = new Uint
   return out;
 }
 
+const GROUP_ENC = new TextEncoder();
 export const encodeGroupJson = (type: GroupType, value: unknown): Uint8Array =>
-  encodeGroupFrame(type, new TextEncoder().encode(JSON.stringify(value)));
+  encodeGroupFrame(type, GROUP_ENC.encode(JSON.stringify(value)));
 
 // ─── MLS (type 8) ─────────────────────────────────────────────────────────────
 
@@ -452,13 +453,13 @@ export const HAVE_IDS = 200;
 export const SYNC_MAX = 100;
 // A picture in a message: the most it may be, how it is cut into frames, and the kinds that are taken
 export const MAX_GROUP_IMG = 384 * 1024;
-export const IMG_CHUNK = 48 * 1024;
+export const IMG_CHUNK = 64 * 1024;
 export const IMG_MIMES = ['image/jpeg', 'image/png', 'image/gif', 'image/webp'] as const;
 export type ImgMime = typeof IMG_MIMES[number];
 // A file of any kind in a message: the most it may be, and how it is cut into frames. The bytes never go through the message: they are asked for
 // (fileWant) and come as pieces (fileData), are written to disk as they arrive, and are taken only when they are the file the message names.
 export const MAX_GROUP_FILE = 5 * 1024 ** 5;
-export const FILE_CHUNK = 48 * 1024;
+export const FILE_CHUNK = 64 * 1024;
 export const MAX_FILE_NAME = 200;
 export const MAX_FILE_MIME = 100;
 
@@ -521,7 +522,18 @@ export interface GroupImg { h: string; mime: ImgMime; n: number }
 // says it is (only used to show it; it is never trusted to run anything). Signed with the message, so a file can not be swapped for another.
 export interface GroupFile { h: string; n: number; name: string; mime: string }
 // ch: the chat channel it was written in (absent: the group's own Chat)
-export interface GroupMsg { id: string; author: string; name: string; text: string; at: number; sig: string; img?: GroupImg; file?: GroupFile; edited?: number; re?: string; ch?: string }
+// A poll is a message: its text is the question, and opts are the answers (2 to MAX_POLL_OPTS). multi: more than one answer may be picked. hide: the page
+// does not show who picked what (the votes are still signed messages that every member holds, so this is how the app shows it, not a secret).
+// end: the moment (UTC) after which a vote no longer counts; absent: the poll stays open.
+export interface GroupPoll { opts: string[]; multi: boolean; hide: boolean; end?: number }
+// A vote is a message too, hidden from the chat: re is the id of the poll, vote the indexes of the answers picked (none: the vote was taken back).
+// Its id is made from the poll and the voter (voteId in electron/group-hub.ts), so a member has one vote per poll, and a new vote is an edit of it.
+export interface GroupMsg { id: string; author: string; name: string; text: string; at: number; sig: string; img?: GroupImg; file?: GroupFile; edited?: number; re?: string; ch?: string; poll?: GroupPoll; vote?: number[] }
+export const MIN_POLL_OPTS = 2;
+export const MAX_POLL_OPTS = 12;
+export const MAX_POLL_OPT = 100;
+// The longest a poll may be open (a year)
+export const MAX_POLL_SPAN = 366 * 86400000;
 
 const MSG_ID = HEX(8);
 const IMG_HASH = HEX(32);
@@ -532,6 +544,8 @@ export const cleanImgHash = (v: unknown): string => typeof v === 'string' && IMG
 // first layout (v1), so messages signed before pictures existed still verify; one with a picture has its own (v2) with the picture in it.
 // An edited message has its own layout (v3) with the time of the edit and the picture (if any) in it, signed again by the author.
 export function msgBytes(groupId: string, m: Omit<GroupMsg, 'sig'>): Uint8Array {
+  // A poll or a vote (v7): the layout of a message in a channel, with the poll or the vote at the end
+  if (m.poll || m.vote) return new TextEncoder().encode(`libertad/group/chat/v7\n${JSON.stringify([groupId, m.id, m.author, m.name, m.at, m.text, m.edited ?? 0, m.re ?? null, m.ch ?? null, m.poll ? [m.poll.opts, m.poll.multi, m.poll.hide, m.poll.end ?? 0] : null, m.vote ?? null])}`);
   // In a channel (v6): everything of a file message (the file may be absent), with the channel at the end. A message of the group's own Chat keeps the layout it always had.
   if (m.ch) return new TextEncoder().encode(`libertad/group/chat/v6\n${JSON.stringify([groupId, m.id, m.author, m.name, m.at, m.text, m.edited ?? 0, m.img ? [m.img.h, m.img.mime, m.img.n] : null, m.re ?? null, m.file ? [m.file.h, m.file.n, m.file.name, m.file.mime] : null, m.ch])}`);
   // A file (v5): everything of an edited reply, with the file at the end
@@ -559,6 +573,16 @@ export function parseGroupMsg(o: Record<string, unknown> | null): GroupMsg | nul
   // The channel it was written in, when it was not the group's own chat: a channel id
   if (o.ch !== undefined && !/^[0-9a-f]{8}$/.test(String(o.ch))) return null;
   const e = { ...(edit ? { edited: edit } : {}), ...(o.re !== undefined ? { re: o.re as string } : {}), ...(o.ch !== undefined ? { ch: o.ch as string } : {}) };
+  // A poll (its question is the text) or a vote (it answers a poll and has no words): neither carries a picture or a file
+  if (o.poll !== undefined || o.vote !== undefined) {
+    if (o.img !== undefined || o.file !== undefined || (o.poll !== undefined && o.vote !== undefined)) return null;
+    if (o.poll !== undefined) {
+      const poll = parsePoll(o.poll);
+      return poll && o.text && o.re === undefined ? { id, author, name: o.name, text: o.text, at, ...e, sig, poll } : null;
+    }
+    const vote = parseVote(o.vote);
+    return vote && o.re !== undefined && !o.text ? { id, author, name: o.name, text: '', at, ...e, sig, vote } : null;
+  }
   // A message carries a picture or a file, not both
   if (o.file !== undefined) {
     const f = parseGroupFile(o.file);
@@ -569,6 +593,50 @@ export function parseGroupMsg(o: Record<string, unknown> | null): GroupMsg | nul
   const h = cleanImgHash(i?.h), n = i?.n;
   if (!i || typeof i !== 'object' || !h || !(IMG_MIMES as readonly unknown[]).includes(i.mime) || typeof n !== 'number' || !Number.isInteger(n) || n < 1 || n > MAX_GROUP_IMG) return null;
   return { id, author, name: o.name, text: o.text, at, ...e, sig, img: { h, mime: i.mime as ImgMime, n } };
+}
+
+// An answer of a poll: one line, no control characters
+// eslint-disable-next-line no-control-regex
+export const cleanPollOpt = (v: unknown): string => typeof v === 'string' ? v.replace(/[\u0000-\u001f\u007f]/g, ' ').replace(/\s+/g, ' ').trim().slice(0, MAX_POLL_OPT) : '';
+export function parsePoll(v: unknown): GroupPoll | null {
+  const p = v as Record<string, unknown> | null;
+  if (!p || typeof p !== 'object' || !Array.isArray(p.opts) || p.opts.length < MIN_POLL_OPTS || p.opts.length > MAX_POLL_OPTS) return null;
+  const opts = (p.opts as unknown[]).map(cleanPollOpt);
+  if (opts.some((x, i) => !x || x !== (p.opts as unknown[])[i])) return null;
+  if (typeof p.multi !== 'boolean' || typeof p.hide !== 'boolean') return null;
+  const end = p.end === undefined ? 0 : cleanAt(p.end);
+  if (p.end !== undefined && !end) return null;
+  return { opts, multi: p.multi, hide: p.hide, ...(end ? { end } : {}) };
+}
+// The answers picked: whole numbers, none twice, at most MAX_POLL_OPTS (an empty list is a vote taken back)
+export function parseVote(v: unknown): number[] | null {
+  if (!Array.isArray(v) || v.length > MAX_POLL_OPTS) return null;
+  const out: number[] = [];
+  for (const x of v) {
+    if (typeof x !== 'number' || !Number.isInteger(x) || x < 0 || x >= MAX_POLL_OPTS || out.includes(x)) return null;
+    out.push(x);
+  }
+  return out;
+}
+
+// What a poll stands at: for each answer how many picked it (and who), from the votes held. A member's vote counts once; a vote made after the poll
+// ended does not count; a poll that takes one answer counts the first of a vote that lists more. A vote for an answer that does not exist is left out.
+export interface PollVote { author: string; at: number; edited?: number; vote?: number[] }
+export interface PollTally { counts: number[]; voters: string[][]; total: number }
+export function tallyPoll(poll: GroupPoll, votes: readonly PollVote[]): PollTally {
+  const counts = poll.opts.map(() => 0);
+  const voters: string[][] = poll.opts.map(() => []);
+  const seen = new Set<string>();
+  let total = 0;
+  for (const v of votes) {
+    if (!v.vote || seen.has(v.author) || (poll.end && (v.edited ?? v.at) > poll.end)) continue;
+    seen.add(v.author);
+    const picks = (poll.multi ? v.vote : v.vote.slice(0, 1)).filter(i => i < poll.opts.length);
+    if (!picks.length) continue;
+    total++;
+    for (const i of picks) { counts[i]++; voters[i].push(v.author); }
+  }
+  return { counts, voters, total };
 }
 
 // No path, no control characters: a name is only a label (the person picks where a file is saved)

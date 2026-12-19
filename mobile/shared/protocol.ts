@@ -98,6 +98,8 @@ export type P2pCall =
   | 'p2p.sgHistory'
   | 'p2p.sgShare'
   | 'p2p.sgSendImage'
+  | 'p2p.sgPoll'
+  | 'p2p.sgVote'
   | 'p2p.sgImage'
   | 'p2p.sgFileBegin'
   | 'p2p.sgFilePiece'

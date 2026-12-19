@@ -649,7 +649,9 @@
               <video bind:this={videos[w.session]} use:media={w.stream} autoplay playsinline></video>
               {#if group}<span class="label who">{nameOf(w.session)}{w.kind === 'camera' ? ' (camera)' : ''}</span>{/if}
               {#if w.state !== 'live'}
-                <p class="pending" class:bad={w.state === 'failed'}><span>{w.state === 'failed'
+                <p class="pending" class:bad={w.state === 'failed' && !share.dropped[w.session]}><span>{share.dropped[w.session]
+                  ? 'The connection to the stream was lost. Reconnecting...'
+                  : w.state === 'failed'
                   ? 'Could not connect to the stream. Across the internet both of you need a STUN server; networks that block direct connections need a relay. Both are in Settings, Voice.'
                   : 'Connecting to the stream...'}<StunNote session={w.session} /></span></p>
               {/if}

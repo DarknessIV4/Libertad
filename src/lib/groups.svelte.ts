@@ -112,6 +112,8 @@ class GroupsStore {
     }
     // A message that was missing (an older one the others had) goes in where its time puts it, among the newer ones
     this.logs[id] = [...log, m].sort(byTime).slice(-KEPT);
+    // A vote is counted in its poll; it is not a message to hear, to be called by, to fetch or to read
+    if (m.vote) return;
     this.ping(id, m);
     this.sound(m);
     groupFiles.offered(id, m);

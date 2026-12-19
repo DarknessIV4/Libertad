@@ -7,7 +7,9 @@ import { MAX_GROUP_IMG, MAX_GROUP_FILE } from '../core/group-wire.ts';
 import { cleanLimit, formatSize } from '../core/file-size.ts';
 import type { P2pGroupFile, P2pGroupFileEvent, P2pGroupMessage } from '../core/p2p-wire.ts';
 
-const PIECE = 256 * 1024;
+// The desktop takes big pieces and keeps two on their way; the phone's bridge carries text (base64), so it stays with small ones, one at a time
+const PIECE = desktop ? 1024 * 1024 : 256 * 1024;
+const IN_FLIGHT = desktop ? 2 : 1;
 const PREVIEW_MAX = 20 * 1024 * 1024;
 const key = (id: string, h: string) => `${id}:${h}`;
 
@@ -89,11 +91,29 @@ class GroupFiles {
     this.sending[id] = [...(this.sending[id] ?? []), { name, sent: 0, total: file.size }];
     const item = this.sending[id].at(-1)!;
     try {
-      for (let off = 0; off < file.size; off += PIECE) {
-        const bytes = new Uint8Array(await file.slice(off, off + PIECE).arrayBuffer());
-        if (!(await p2pApi.sgFilePiece(up, off, bytes))) throw new Error('piece');
-        item.sent = off + bytes.length;
+      // The next slice is read from disk while the last ones are handed over, so reading, the hand-over and the write all overlap.
+      // The pieces still go in order (each call is made in turn, and the other side takes them in the order they arrive).
+      // On the desktop a file that has a path on disk is read by the main process, with no copy through this page; the rest goes in pieces
+      let loaded: boolean | null = null;
+      if (desktop && p2pApi.sgFileLoad) {
+        const tick = setInterval(() => { void p2pApi.sgFileProgress?.(up).then(n => { if (n >= 0) item.sent = Math.max(item.sent, n); }, () => {}); }, 250);
+        try { loaded = await p2pApi.sgFileLoad(up, file); } finally { clearInterval(tick); }
+        if (loaded === false) throw new Error('load');
+        if (loaded) item.sent = file.size;
       }
+      const read = (off: number) => file.slice(off, off + PIECE).arrayBuffer().then(b => new Uint8Array(b));
+      let reading: Promise<Uint8Array> | null = loaded === null ? read(0) : null;
+      const flying: Promise<void>[] = [];
+      let bad = false;
+      for (let off = 0; loaded === null && off < file.size && !bad; off += PIECE) {
+        const bytes = await reading!;
+        reading = off + PIECE < file.size ? read(off + PIECE) : null;
+        flying.push(p2pApi.sgFilePiece(up, off, bytes).then(ok => { if (!ok) bad = true; else item.sent = Math.max(item.sent, off + bytes.length); }, () => { bad = true; }));
+        if (flying.length >= IN_FLIGHT) await flying.shift();
+      }
+      await Promise.all(flying);
+      await reading?.catch(() => {});
+      if (bad) throw new Error('piece');
       await p2pApi.sgChannel?.(id, 'text', this.channelOf(id)).catch(() => {});
       return await p2pApi.sgFileEnd(up, text, re);
     } catch {
@@ -149,7 +169,7 @@ class GroupFiles {
 
   // A small picture that came as a file is shown from its bytes
   async preview(id: string, f: P2pGroupFile): Promise<string> {
-    if (!p2pApi || f.n > PREVIEW_MAX || !/^image\/(jpeg|png|gif|webp|avif|bmp)$/.test(f.mime)) return '';
+    if (!p2pApi || f.n > PREVIEW_MAX || !/^(image\/(jpeg|png|gif|webp|avif|bmp)|audio\/(webm|ogg|mp4|mpeg|wav|aac|x-m4a))$/.test(f.mime)) return '';
     const parts: BlobPart[] = [];
     for (let off = 0; off < f.n;) {
       const b = await p2pApi.sgFileRead(id, f.h, off, 1024 * 1024);

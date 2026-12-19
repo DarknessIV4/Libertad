@@ -192,7 +192,8 @@ let staticSlug = ''; // a search the window could not do: it continues through t
 // Page 0 is the search itself; each next page is more GIFs, until `more` is false
 export async function searchGiphy(query: string, page = 0, parent?: BrowserWindow | null): Promise<{ gifs: GiphyGif[]; more: boolean }> {
   const q = query.trim().toLowerCase().slice(0, 100);
-  const slug = q.replace(/[^\p{L}\p{N}]+/gu, '-').replace(/^-+|-+$/g, '');
+  // no property escapes: this file is in the Android backend, whose Node has no ICU
+  const slug = q.replace(/[^a-zA-Z0-9\u00aa\u00b5\u00ba\u00c0-\u00d6\u00d8-\u00f6\u00f8-\u024f\u0370-\u060b\u060d-\u061a\u0620-\u06d3\u06d5-\u1fff\u2c00-\u2dff\u3040-\ud7ff\uf900-\ufdcf\ufdf0-\ufdfb\uff10-\uff19\uff21-\uff3a\uff41-\uff5a\uff66-\uffdc]+/gu, '-').replace(/^-+|-+$/g, '');
   if (!slug) return { gifs: [], more: false };
   const n = Math.max(0, Math.min(50, Math.floor(Number(page)) || 0));
   if (staticSlug === slug && n > 0) return staticSearch(slug, n);

@@ -374,6 +374,8 @@ export function createP2pApi(backend: AndroidBackend): P2pApi {
     sgForget: async id => { await call('p2p.sgForget', id); },
     sgHistory: async (keep, limit) => { await call('p2p.sgHistory', keep, limit); },
     sgShare: async (on, messages, images) => { await call('p2p.sgShare', on, messages, images); },
+    sgPoll: async (id, question, opts, multi, hide, end) => (await call('p2p.sgPoll', id, question, opts, multi, hide, end)) === true,
+    sgVote: async (id, pollId, picks) => (await call('p2p.sgVote', id, pollId, picks)) === true,
     sgSendImage: async (id, bytes, text, re) => {
       let bin = '';
       for (let i = 0; i < bytes.length; i += 8192) bin += String.fromCharCode(...bytes.subarray(i, i + 8192));

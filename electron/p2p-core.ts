@@ -20,7 +20,7 @@ import {
   type ProfileSlot, type ProfileItem, type ProfileManifest, type FriendProfileData, type P2pGroupMessage, type P2pGroupFileEvent
 } from '../src/core/p2p-wire.ts';
 import { cleanCallKey } from '../src/core/group-wire.ts';
-import { refreshNode } from '../src/core/dht-net.ts';
+import { refreshNode, probeLink } from '../src/core/dht-net.ts';
 import { GroupCalls, type DeviceFacts, type GroupTune } from './group-core.ts';
 import { GroupHub } from './group-hub.ts';
 import { GroupStore } from './group-store.ts';
@@ -50,7 +50,12 @@ export function mlsSignSeed(keyPem: string): Uint8Array {
 export interface DhtSocket extends Duplex {
   remotePublicKey: Uint8Array;
   writableLength: number;
+  // Closes the link when nothing arrives for this long (see core/dht-net.ts)
+  setTimeout?(ms: number): void;
 }
+// How long a call is held while the link to the other person is made again
+const CALL_GRACE_MS = 40_000;
+
 export interface DhtServer {
   listen(keyPair: { publicKey: Uint8Array; secretKey: Uint8Array }): Promise<void>;
   close(): Promise<void>;
@@ -401,6 +406,9 @@ interface Conn {
   pumping: boolean;
 }
 
+// How long start() waits for the announcement, and stop() for the network to answer that the node is gone
+const LISTEN_WAIT_MS = 8000, CLOSE_WAIT_MS = 3000;
+
 export interface P2pOptions {
   dht: Dht;
   keyPair: { publicKey: Uint8Array; secretKey: Uint8Array };
@@ -414,6 +422,8 @@ export interface P2pOptions {
   onSignal?: (key: string, channel: number, packet: Uint8Array) => void;
   // Waits before trying again to reach a friend who is not online, doubling up to the last one
   retryMs?: number[];
+  // How long a call is held while the link to the other person is made again (tests make it short)
+  callGraceMs?: number;
   // Resolves when the node knows enough of the network to punch through a router (dht-net.ts warmUp). Friends are tried at once, and the
   // ones who did not answer are tried again as soon as this resolves. Without it (tests) nothing is waited for.
   warm?: () => Promise<void>;
@@ -540,7 +550,12 @@ export class P2p {
     try {
       const server = this.o.dht.createServer({ firewall: pk => !this.allowed(hex(pk)) }, socket => this.attach(socket, false));
       this.server = server;
-      await server.listen(this.o.keyPair);
+      // listen() announces this node to the network and only answers when that is done: on a slow or blocked network that takes a
+      // long time, or never. Calling friends does not need the announcement, so they are tried after a short wait, and the
+      // announcement carries on in the background (a failure of it is shown as the error, not as a node that never starts).
+      const listening = server.listen(this.o.keyPair);
+      listening.catch(e => { if (this.server === server && !this.stopped) { this.error = (e as Error).message || 'Could not announce on the network'; this.push(); } });
+      await Promise.race([listening.catch(() => {}), new Promise<void>(r => setTimeout(r, LISTEN_WAIT_MS))]);
       if (this.stopped) return;
       for (const f of this.data.friends) this.reach(f.key, 0);
       // A node that has just started cannot tell what its router does, so a hole punch to a friend over the internet is given up at once
@@ -572,7 +587,8 @@ export class P2p {
     this.connecting.clear();
     const server = this.server;
     this.server = null;
-    await server?.close().catch(() => {});
+    // close() tells the network to forget this node and waits for the answers, which never come on a bad network: not waited for long
+    await Promise.race([server?.close().catch(() => {}), new Promise<void>(r => setTimeout(r, CLOSE_WAIT_MS))]);
     this.push();
   }
 
@@ -612,6 +628,7 @@ export class P2p {
     }
     this.peers.set(key, conn);
     this.retries.delete(key);
+    if (this.call?.key === key) this.callBack();
     socket.write(encodeJson(P2P.hello, { name: this.o.name, ...(this.o.hash && { hash: this.o.hash }), ...(this.groups && { callKey: this.groups.callKey }) }));
     const f = this.friend(key)!;
     socket.write(f.status === 'pending' ? encodeJson(P2P.request, { name: this.o.name }) : f.answer ? encodeJson(P2P.accept, { nonce: f.answer }) : encodeFrame(P2P.accept));
@@ -624,9 +641,29 @@ export class P2p {
     this.strangers.delete(conn);
     if (this.peers.get(conn.key) !== conn) return;
     this.peers.delete(conn.key);
-    if (this.call?.key === conn.key) this.finishCall('lost', false);
+    // A call in progress is held while the link is made again (a network change, a VPN, a Wi-Fi that dropped), not ended
+    const held = this.call?.key === conn.key && this.call.state === 'active' && !this.stopped;
+    if (this.call?.key === conn.key && !held) this.finishCall('lost', false);
+    if (held) this.holdCall();
     this.push();
-    if (!this.stopped) this.reach(conn.key, 0, 1500);
+    if (!this.stopped) this.reach(conn.key, 0, held ? 0 : 1500);
+  }
+
+  private callGrace: ReturnType<typeof setTimeout> | undefined;
+  private holdCall(): void {
+    if (!this.call) return;
+    this.call = { ...this.call, reconnecting: true };
+    if (this.callGrace) return;
+    this.callGrace = setTimeout(() => {
+      this.callGrace = undefined;
+      if (this.call?.reconnecting) this.finishCall('lost', false);
+    }, this.o.callGraceMs ?? CALL_GRACE_MS);
+    this.callGrace.unref?.();
+  }
+  private callBack(): void {
+    clearTimeout(this.callGrace);
+    this.callGrace = undefined;
+    if (this.call?.reconnecting) { this.call = { ...this.call, reconnecting: false }; this.push(); }
   }
 
   // Tries to reach a friend now or after a delay, and again later while they are away
@@ -652,6 +689,11 @@ export class P2p {
     if (this.stopped) return;
     refreshNode(this.o.dht, this.server ? [this.server] : []);
     this.reachMissing(500);
+    // The links that are up are held to a shorter silence for a moment: one that died with the old network closes within seconds
+    // (and is dialed again, with the call held meanwhile), one that still works answers with its next keepalive and goes on
+    for (const c of this.peers.values()) probeLink(c.socket);
+    this.groups?.probeLinks();
+    this.hub?.probeLinks();
   }
 
   private connect(key: string, step: number): void {
@@ -794,7 +836,9 @@ export class P2p {
         if (this.call?.key === key) this.finishCall('hangup', false);
         break;
       case P2P.state: {
-        if (this.call?.key !== key) break;
+        // They hold a call that is over here (the link was down while it ended): they are told, so that it ends there as well
+        if (!this.call) { this.sendTo(key, encodeFrame(P2P.hangup)); break; }
+        if (this.call.key !== key) break;
         const s = decodeJson(payload);
         this.call = { ...this.call, muted: s?.muted === true, deafened: s?.deafened === true };
         this.push();
@@ -1260,6 +1304,9 @@ export class P2p {
   // The page's channel in a saved group: a chat channel (where my messages go) or a voice channel (where the call I start or join is). See GroupHub.use.
   useGroupChannel(id: unknown, kind: unknown, ch: unknown): boolean { return typeof id === 'string' && !!this.hub?.use(id, kind, ch); }
   sendSavedGroup(id: unknown, text: unknown, re?: unknown): boolean { return typeof id === 'string' && typeof text === 'string' && !!this.hub?.send(id, text, re); }
+  // A poll (question, answers, whether more than one may be picked, whether names are hidden, when voting ends or nothing), and my vote in one
+  sendSavedGroupPoll(id: unknown, question: unknown, opts: unknown, multi: unknown, hide: unknown, end?: unknown): boolean { return typeof id === 'string' && !!this.hub?.sendPoll(id, question, opts, multi, hide, end); }
+  voteSavedGroup(id: unknown, pollId: unknown, picks: unknown): boolean { return typeof id === 'string' && !!this.hub?.vote(id, pollId, picks); }
   // A picture, as its bytes (a Uint8Array over IPC), with a few words
   sendSavedGroupImage(id: unknown, bytes: unknown, text: unknown, re?: unknown): boolean {
     const b = bytes instanceof Uint8Array ? bytes : bytes && typeof bytes === 'object' && 'byteLength' in bytes ? new Uint8Array(bytes as ArrayBuffer) : null;
@@ -1272,11 +1319,15 @@ export class P2p {
   savedGroupImage(id: unknown, h: unknown): Uint8Array | null { return typeof id === 'string' ? this.hub?.image(id, h) ?? null : null; }
   // Files of any kind in a group: handed over in pieces by the page, asked for from the others, and read back for saving (electron/group-hub.ts)
   beginGroupFile(id: unknown, name: unknown, size: unknown, mime: unknown): string | null { return typeof id === 'string' ? this.hub?.beginUpload(id, name, size, mime) ?? null : null; }
-  groupFilePiece(up: unknown, offset: unknown, bytes: unknown): boolean {
+  // Answers once the piece is taken (queued for the disk); later than that only when the disk is far behind
+  groupFilePiece(up: unknown, offset: unknown, bytes: unknown): Promise<boolean> {
     const b = bytes instanceof Uint8Array ? bytes : bytes && typeof bytes === 'object' && 'byteLength' in bytes ? new Uint8Array(bytes as ArrayBuffer) : null;
-    return !!this.hub?.uploadPiece(up, offset, b);
+    return this.hub ? this.hub.uploadPiece(up, offset, b) : Promise.resolve(false);
   }
   endGroupFile(up: unknown, text: unknown, re?: unknown): Promise<boolean> { return this.hub ? this.hub.endUpload(up, typeof text === 'string' ? text : '', re) : Promise.resolve(false); }
+  groupLinkStats() { return this.hub?.linkStats() ?? []; }
+  loadGroupFile(up: unknown, file: unknown): Promise<boolean> { return this.hub ? this.hub.loadUpload(up, file) : Promise.resolve(false); }
+  groupFileProgress(up: unknown): number { return this.hub?.uploadProgress(up) ?? -1; }
   abortGroupFile(up: unknown): void { if (typeof up === 'string') this.hub?.abortUpload(up); }
   getGroupFile(id: unknown, h: unknown): boolean { return typeof id === 'string' && !!this.hub?.getFile(id, h); }
   cancelGroupFile(id: unknown, h: unknown): boolean { return typeof id === 'string' && !!this.hub?.cancelFile(id, h); }
@@ -1367,6 +1418,8 @@ export class P2p {
   private finishCall(reason: NonNullable<P2pState['lastEnd']>['reason'], quiet: boolean): void {
     const c = this.call;
     clearTimeout(this.ringTimer);
+    clearTimeout(this.callGrace);
+    this.callGrace = undefined;
     this.call = null;
     // What was typed during a call goes with it
     this.chat = [];

@@ -10,7 +10,9 @@ import { createPairing, exportBundleText, importBundleText } from './pair-core.t
 import { exportGroupsText, importGroupsText } from './group-sync.ts';
 import { emptyP2pState, parseFriendCode, type P2pState, type FriendProfileData } from '../src/core/p2p-wire.ts';
 import { parseBootstrap } from '../src/core/bootstrap.ts';
-import { dhtOptions, setNamedBootstrap, warmUp } from '../src/core/dht-net.ts';
+import { nodeOptions, setNamedBootstrap, warmUp, withRelay } from '../src/core/dht-net.ts';
+import { chooseUdpPort, offerFirewall } from './firewall.ts';
+import { portReader, reportPort } from './port-state.ts';
 
 interface DhtModule {
   new (opts?: object): Dht;
@@ -81,7 +83,7 @@ export function registerP2p(identities: () => IdentityStore, onCallChange?: () =
   };
 
   // Handing an identity's friends and pictures to another device (see pair-core.ts): the meeting point for the WebRTC setup, and the bundle
-  const pairing = createPairing({ load, emit: line => broadcast('identities:pairLine', line) });
+  const pairing = createPairing({ load, emit: line => broadcast('identities:pairLine', line), onLan: port => reportPort('pair', port) });
   const known = async (id: unknown) => {
     const sid = String(id ?? '');
     if (!(await identities().list()).identities.some(i => i.id === sid)) throw new Error('Identity not found.');
@@ -120,24 +122,47 @@ export function registerP2p(identities: () => IdentityStore, onCallChange?: () =
     return { added: r.added, removed: r.removed };
   });
 
+  // Going offline must always finish: stopping waits for the network in several places, and a bad network never answers.
+  // Whatever is still waiting after these limits is let go (force: the sockets close without telling the network).
+  const within = (ms: number, p: Promise<unknown> | undefined) => Promise.race([p?.catch(() => {}), new Promise<void>(r => setTimeout(r, ms))]);
+  // Raised by every shutdown: a node that was being made when the person went offline must not come online afterwards
+  let generation = 0;
   async function shutdown(): Promise<void> {
     const n = node, d = dht;
+    generation++;
     node = null; dht = null; identityId = '';
     if (callOn) { callOn = false; try { onCallChange?.(); } catch { /* not ready */ } }
-    await n?.stop();
-    await d?.destroy().catch(() => {});
+    await within(6000, n?.stop());
+    await within(3000, (d as unknown as { destroy(o?: { force?: boolean }): Promise<void> } | null)?.destroy({ force: true }));
   }
 
   // The node for the identity that is the default now; a different default replaces it
-  async function ensure(): Promise<P2p> {
+  // One at a time: two callers (the page starting, a group being made) must not each make a node
+  let ensuring: Promise<P2p> | null = null;
+  const ensure = (): Promise<P2p> => (ensuring ??= ensureNow().finally(() => { ensuring = null; }));
+  const STOPPED = 'Stopped';
+  async function ensureNow(): Promise<P2p> {
     const id = await identities().get();
     if (node && identityId === id.id) return node;
     await shutdown();
+    const gen = generation;
     const DHT = await load();
     const keyPair = DHT.keyPair(keySeed(id.keyPem));
     const store = await book(id.id);
-    dht = new DHT(dhtOptions());
+    const groupsHere = await groupsOf(id.id);
+    if (gen !== generation) throw new Error(STOPPED);
+    // A stable UDP port (electron/firewall.ts), so one firewall rule keeps working; 0 = the system chooses
+    const port = await chooseUdpPort();
+    if (gen !== generation) throw new Error(STOPPED);
+    dht = withRelay(new DHT(nodeOptions(port ? { port } : undefined)));
     const mine = dht;
+    // Friends saved, joined, nobody online and the node firewalled: offer once to open the firewall for this app
+    setTimeout(() => {
+      if (dht !== mine) return;
+      const f = (mine as unknown as { firewalled?: boolean }).firewalled !== false;
+      const sn = node?.snapshot();
+      if (f && sn && sn.friends.length > 0 && !sn.friends.some(x => x.online)) void offerFirewall(BrowserWindow.getAllWindows()[0] ?? null).catch(() => {});
+    }, 30_000);
     // A dropped connection reports itself here; nobody needs to hear about it
     (dht as unknown as { on?: (ev: string, fn: () => void) => void }).on?.('error', () => {});
     identityId = id.id;
@@ -147,7 +172,7 @@ export function registerP2p(identities: () => IdentityStore, onCallChange?: () =
       callKeyPair: DHT.keyPair(callKeySeed(id.keyPem)),
       mlsSeed: mlsSignSeed(id.keyPem),
       profiles: profilesOf(id.id),
-      groupStore: await groupsOf(id.id),
+      groupStore: groupsHere,
       onGroupChat: (gid, m) => broadcast('p2p:sgChat', gid, m),
       onGroupTyping: (gid, keys) => broadcast('p2p:sgTyping', gid, keys),
       onGroupFile: e => broadcast('p2p:sgFile', e),
@@ -204,6 +229,12 @@ export function registerP2p(identities: () => IdentityStore, onCallChange?: () =
     return result;
   }
 
+  // Settings > Developer > Network Ports: the port the friend node really took, and whether it is reachable
+  portReader('friends', () => {
+    const d = dht as unknown as { port?: number; firewalled?: boolean; bootstrapped?: boolean } | null;
+    // Firewalled is what HyperDHT says until it has joined and tested itself: not an answer before that
+    return d ? { bound: d.port ?? 0, reachable: d.bootstrapped ? d.firewalled === false : undefined, starting: !d.bootstrapped } : { bound: 0 };
+  });
   // Settings > Developer: is the DHT up, and can other computers reach this one directly (hole punching)
   ipcMain.handle('p2p:dhtInfo', () => {
     const d = dht as unknown as { bootstrapped?: boolean; host?: string | null; port?: number; firewalled?: boolean; randomized?: boolean } | null;
@@ -212,8 +243,12 @@ export function registerP2p(identities: () => IdentityStore, onCallChange?: () =
     return { running: true, bootstrapped: !!d.bootstrapped, host: d.host ?? '', port: d.port ?? 0, firewalled: d.firewalled !== false, randomized: !!d.randomized,
       online: s?.friends.filter(f => f.online).length ?? 0, friends: s?.friends.length ?? 0 };
   });
+  ipcMain.handle('p2p:linkStats', () => node?.groupLinkStats() ?? []);
   ipcMain.handle('p2p:state', async () => (node ? node.snapshot() : idle()));
-  ipcMain.handle('p2p:start', async () => { const n = await ensure(); await n.start(); return n.snapshot(); });
+  ipcMain.handle('p2p:start', async () => {
+    try { const n = await ensure(); await n.start(); return n.snapshot(); }
+    catch (e) { if ((e as Error).message === STOPPED) return idle(); throw e; }
+  });
   ipcMain.handle('p2p:stop', async () => { await shutdown(); return idle(); });
 
   ipcMain.handle('p2p:addFriend', async (_e, code: unknown, name: unknown) => {
@@ -276,10 +311,14 @@ export function registerP2p(identities: () => IdentityStore, onCallChange?: () =
   ipcMain.handle('p2p:sgHistory', (_e, keep: unknown, limit: unknown) => { setGroupHistory(keep, limit); });
   // Share history with others (Settings > Groups): whether, and which kinds; the ones linked are told what is held now
   ipcMain.handle('p2p:sgShare', (_e, on: unknown, messages: unknown, images: unknown) => { setGroupShare(on, messages, images); node?.savedGroupShareChanged(); });
+  ipcMain.handle('p2p:sgPoll', (_e, id: unknown, question: unknown, opts: unknown, multi: unknown, hide: unknown, end: unknown) => node?.sendSavedGroupPoll(id, question, opts, multi, hide, end) ?? false);
+  ipcMain.handle('p2p:sgVote', (_e, id: unknown, pollId: unknown, picks: unknown) => node?.voteSavedGroup(id, pollId, picks) ?? false);
   ipcMain.handle('p2p:sgSendImage', (_e, id: unknown, bytes: unknown, text: unknown, re: unknown) => node?.sendSavedGroupImage(id, bytes, text, re) ?? false);
   // Files of any kind in a group: the page hands a file over in pieces, asks for one, and saves it where the person picks (paths never come from the page)
   ipcMain.handle('p2p:sgFileBegin', (_e, id: unknown, name: unknown, size: unknown, mime: unknown) => node?.beginGroupFile(id, name, size, mime) ?? null);
   ipcMain.handle('p2p:sgFilePiece', (_e, up: unknown, offset: unknown, bytes: unknown) => node?.groupFilePiece(up, offset, bytes) ?? false);
+  ipcMain.handle('p2p:sgFileLoad', (_e, up: unknown, file: unknown) => node?.loadGroupFile(up, file) ?? false);
+  ipcMain.handle('p2p:sgFileProgress', (_e, up: unknown) => node?.groupFileProgress(up) ?? -1);
   ipcMain.handle('p2p:sgFileEnd', (_e, up: unknown, text: unknown, re: unknown) => node?.endGroupFile(up, text, re) ?? false);
   ipcMain.handle('p2p:sgFileAbort', (_e, up: unknown) => { node?.abortGroupFile(up); });
   ipcMain.handle('p2p:sgFileGet', (_e, id: unknown, h: unknown) => node?.getGroupFile(id, h) ?? false);

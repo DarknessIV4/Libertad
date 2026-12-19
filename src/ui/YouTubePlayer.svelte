@@ -8,7 +8,7 @@
   import { desktop } from '../lib/native.ts';
   import { spotState, spotAction } from '../lib/spot-state.svelte.ts';
   import FsMuteDeafen from './FsMuteDeafen.svelte';
-  import { youtubeHost } from '../lib/youtube-account.svelte.ts';
+  import { youtubeHost, youtubeSignedInHost } from '../lib/youtube-account.svelte.ts';
   import { RATES, rateLabel, qualityLabel, IDLE_MS, DEFAULT_QUALITIES } from '../lib/yt-controls.ts';
   import { menuClosed, menuJustClosed, swallowClick } from '../lib/overlay.ts';
   import { touchOnlyRevealed } from '../lib/touch-reveal.ts';
@@ -268,7 +268,8 @@
     if (origin.startsWith('http')) p.set('origin', origin);
     // Makes a reload a different address, so the frame really loads again
     if (nonce) p.set('reload', String(nonce));
-    return `${youtubeHost()}/embed/${id}?${p}`;
+    // After a fix that did not help the other address is tried: YouTube answers the two differently (the cookie-free one ignores a sign-in)
+    return `${otherHost ? youtubeSignedInHost() : youtubeHost()}/embed/${id}?${p}`;
   }
 
   function sendRaw(msg: object) {
@@ -340,6 +341,8 @@
       aspect = 16 / 9;
       aspectKnown = false;
       reloads = 0;
+      pictureFixes = 0; lastFixAt = 0; holdQuality = false; otherHost = false;
+      resetPictureWatch();
       srcStartMs = startMs;
       src = buildSrc(id, startMs, now.playing);
     });
@@ -395,6 +398,9 @@
     applyCaptions();
     enforceCaptionsSoon();
     if (quality !== 'auto') applyQuality();
+    else if (holdQuality && typeof desktop?.youtubeQuality === 'function') {
+      desktop.youtubeQuality(HOLD_QUALITY).then(r => log('quality held', HOLD_QUALITY, '->', r.method, r.quality ?? '', r.error ?? '')).catch(() => { /* stays automatic */ });
+    }
     watchTogether.syncPlayer();
   }
 
@@ -447,6 +453,7 @@
       case 'onError':
         // 2 bad request, 5 html5 error, 100 not found, 101/150 embedding not allowed, 153 no referrer
         console.warn('[yt] the player reported an error:', data.info);
+        pictureLog(`the player reported error ${JSON.stringify(data.info)}`);
         break;
     }
   }
@@ -467,6 +474,93 @@
     }
   }
 
+  // The picture watch. The player can go on playing, with sound and a running clock, while the picture is gone: black, or frozen on
+  // one frame (the decoder stopped handing pictures over, usually after the player switched to a bigger or different stream, which
+  // it does a minute or two into a video). The player's own state says "playing" all the time, so nothing above notices. Inside the
+  // frame (desktop app) the video element is read every PICTURE_EVERY_MS: its clock, the number of pictures decoded and a tiny copy
+  // of what it shows. Three things count as a lost picture: the clock runs but no new pictures arrive, the copy stays black, or the
+  // page hides the element. The way back goes from the gentle to the sure: draw again (a seek to where it is), load the frame again
+  // where the session is now, and load it again with the quality held at 720p so it cannot switch streams midway.
+  const PICTURE_EVERY_MS = 2000;
+  const FROZEN_AFTER_MS = 5000, DARK_AFTER_MS = 10000, HIDDEN_AFTER_MS = 4000;
+  const STALLED_AFTER_MS = 6000;
+  const MAX_PICTURE_FIXES = 3;
+  const HOLD_QUALITY = 'hd720';
+  let pictureTimer: number | null = null;
+  let pictureBusy = false;
+  let pictureFixes = 0;
+  let lastFixAt = 0;
+  let otherHost = false;   // from the second fix on: the other YouTube address
+  let holdQuality = false; // after the second fix: the quality stays where it is for this video
+  let seenFrames = -1, seenTime = -1, frozenSince = 0, darkSince = 0, hiddenSince = 0, stalledAt = 0, pausedSince = 0;
+  const pictureLog = (text: string) => {
+    log('picture', text);
+    try { void desktop?.youtubeLog?.(text); } catch { /* no log file */ }
+  };
+  function resetPictureWatch() {
+    seenFrames = -1; seenTime = -1; frozenSince = 0; darkSince = 0; hiddenSince = 0; stalledAt = 0; pausedSince = 0;
+  }
+
+  async function checkPicture() {
+    if (pictureBusy || !connected || typeof desktop?.youtubePicture !== 'function') return;
+    // Only while the session plays and the player says it does (paused or loading is no reason to look)
+    // (Not tied to the player's own state: a stalled player says "buffering" or even "playing" while nothing moves)
+    if (!watchTogether.isWatching || !watchTogether.expectedPlayback().playing) { resetPictureWatch(); return; }
+    pictureBusy = true;
+    try {
+      const p = await desktop.youtubePicture();
+      const now = Date.now();
+      if (!p || !p.video || p.ended || typeof p.time !== 'number') { resetPictureWatch(); return; }
+      // The element was told to play (the session does) but it sits paused: the player gave up (an error, or a stream it could not go on with)
+      if (p.paused) { if (!pausedSince) pausedSince = Date.now(); } else pausedSince = 0;
+      const clockRuns = seenTime >= 0 && p.time - seenTime > 0.3;
+      // The clock itself stands still while the session plays: picture and sound both stop
+      if (seenTime >= 0 && !p.paused && !p.seeking && Math.abs(p.time - seenTime) < 0.05) { if (!stalledAt) stalledAt = Date.now(); } else stalledAt = 0;
+      const framesCame = (p.frames ?? -1) < 0 || p.frames !== seenFrames;
+      if (clockRuns && !framesCame) { if (!frozenSince) frozenSince = now; } else if (framesCame) frozenSince = 0;
+      if (clockRuns && typeof p.luma === 'number' && p.luma >= 0 && p.luma < 2) { if (!darkSince) darkSince = now; } else if (typeof p.luma === 'number' && p.luma >= 2) darkSince = 0;
+      if (p.shown === false) { if (!hiddenSince) hiddenSince = now; } else hiddenSince = 0;
+      const was = { frames: seenFrames, time: seenTime };
+      seenFrames = p.frames ?? -1;
+      seenTime = p.time;
+      const lost = (stalledAt && now - stalledAt >= STALLED_AFTER_MS) ? 'the clock stopped (picture and sound with it)'
+        : (pausedSince && now - pausedSince >= STALLED_AFTER_MS) ? 'the player paused itself'
+        : (frozenSince && now - frozenSince >= FROZEN_AFTER_MS) ? 'no new pictures while the clock runs'
+        : (darkSince && now - darkSince >= DARK_AFTER_MS) ? 'the picture is black'
+        : (hiddenSince && now - hiddenSince >= HIDDEN_AFTER_MS) ? 'the page hides the video'
+        : '';
+      if (!lost) return;
+      // The same trouble is not fixed again before the last fix had time to work
+      if (now - lastFixAt < 8000) return;
+      const detail = `${lost} at ${p.time.toFixed(1)}s (frames ${was.frames}->${p.frames}, dropped ${p.dropped}, brightness ${p.luma?.toFixed?.(1)}, buffered to ${p.buffered?.toFixed?.(1)}s, paused ${p.paused}, `
+        + `${p.width}x${p.height}, quality ${p.quality || '?'}, ready ${p.ready}, error ${p.error}, shown ${p.shown})`;
+      if (pictureFixes >= MAX_PICTURE_FIXES) { if (pictureFixes === MAX_PICTURE_FIXES) { pictureFixes++; pictureLog(`${detail}; no fixes left for this video`); } return; }
+      pictureFixes++;
+      lastFixAt = now;
+      resetPictureWatch();
+      if (pictureFixes === 1) {
+        pictureLog(`${detail}; fix 1: drawing it again`);
+        const to = Math.round(tracker.position() * 1000);
+        tracker.seek(to);
+        command('seekTo', [to / 1000, true]);
+        command('playVideo');
+      } else {
+        holdQuality = pictureFixes >= 3;
+        otherHost = !otherHost;
+        pictureLog(`${detail}; fix ${pictureFixes}: loading the player again from the ${otherHost ? 'other' : 'usual'} YouTube address${holdQuality ? ', quality held at 720p' : ''}`);
+        if (!currentVideoId) return;
+        const where = watchTogether.expectedPlayback();
+        resetConnection();
+        srcStartMs = where.positionMs;
+        src = buildSrc(currentVideoId, where.positionMs, where.playing, 100 + pictureFixes);
+      }
+    } catch (err) {
+      console.warn('[yt] looking at the picture failed:', err);
+    } finally {
+      pictureBusy = false;
+    }
+  }
+
   // The session plays but the player never gets going (it does not start, or sits paused although
   // it was told to play over and over): load it again, where the session is now
   function watchdog() {
@@ -480,6 +574,7 @@
     if (!stalledSince) stalledSince = now;
     if (now - stalledSince < STALL_RELOAD_MS || reloads >= MAX_RELOADS) return;
     reloads++;
+    if (reloads === 2) otherHost = !otherHost; // the second try comes from the other address
     console.warn('[yt] the player has not started for', Math.round((now - stalledSince) / 1000), 's; loading it again, attempt', reloads);
     const where = watchTogether.expectedPlayback();
     resetConnection();
@@ -492,6 +587,7 @@
     watchTogether.setYoutubePlayer(playerAPI);
     window.addEventListener('message', handleMessage);
     watchdogTimer = window.setInterval(watchdog, 1000);
+    pictureTimer = window.setInterval(checkPicture, PICTURE_EVERY_MS);
     const tick = () => {
       pos = watchTogether.sharedPosition();
       playingNow = watchTogether.sharedPlaying();
@@ -504,6 +600,7 @@
     console.log('[YouTubePlayer] Destroyed');
     stopHandshake();
     if (watchdogTimer !== null) { clearInterval(watchdogTimer); watchdogTimer = null; }
+    if (pictureTimer !== null) { clearInterval(pictureTimer); pictureTimer = null; }
     if (barTimer !== null) { clearInterval(barTimer); barTimer = null; }
     if (idleTimer !== null) { clearTimeout(idleTimer); idleTimer = null; }
     captionTimers.forEach(clearTimeout);

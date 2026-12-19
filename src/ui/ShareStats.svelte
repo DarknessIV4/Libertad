@@ -3,6 +3,7 @@
   import { share } from '../lib/share.svelte.ts';
   import { session as shownSession, type Session } from '../lib/session.svelte.ts';
   import { store } from '../lib/settings.svelte.ts';
+  import { limitRows } from '../core/stream-limit.ts';
 
   // "Stats for nerds" over the stream: codecs, picture, bitrate and the network path, read
   // from the WebRTC connection once a second. own: our stream (one block per viewer).
@@ -46,7 +47,9 @@
       if (own) {
         if (video.encoderImplementation) rows.push(['Encoder', video.encoderImplementation]);
         if (video.powerEfficientEncoder != null) rows.push(['Graphics card encoder', video.powerEfficientEncoder ? 'yes' : 'no (processor)']);
-        if (video.qualityLimitationReason && video.qualityLimitationReason !== 'none') rows.push(['Held back by', video.qualityLimitationReason]);
+        if (video.targetBitrate) rows.push(['Encoder target', `${Math.round(video.targetBitrate / 1000)} kbit/s`]);
+        // Why the browser lowered the picture, now and since the stream began (core/stream-limit.ts)
+        rows.push(...limitRows({ reason: video.qualityLimitationReason, durations: video.qualityLimitationDurations, resolutionChanges: video.qualityLimitationResolutionChanges }));
       } else {
         if (video.decoderImplementation) rows.push(['Decoder', video.decoderImplementation]);
         if (video.powerEfficientDecoder != null) rows.push(['Graphics card decoder', video.powerEfficientDecoder ? 'yes' : 'no (processor)']);

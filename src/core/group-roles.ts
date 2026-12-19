@@ -15,6 +15,9 @@
 //   A chat channel can be made under a voice channel (parent): it is the chat shown in the middle while in that call
 //   renameChannel / delChannel  change or remove a channel; they need the power "editChannels". A removed channel stays removed (its id is not made again)
 //   channel adds a channel (a chat or a voice one) to the group; it needs the power "createChannels".
+//   channelRules sets the rules of one channel (src/core/channel-rules.ts): private to some roles, what is allowed in it, the time between messages.
+//   It needs the power "editChannels". The owner, and everyone who may edit channels, always see every channel and are not bound by its rules.
+//   A chat made under a voice channel follows the rules of its voice channel (it has none of its own).
 //   The group's own Call and Chat are channels like the others: they have ids of their own (HOME_VOICE, HOME_TEXT) that renameChannel, delChannel,
 //   orderChannels and a chat's parent can name, and they need the same powers. On the wire and on disk their messages and calls still carry no
 //   channel ('' as it always was), so nothing made before this changes. A group always keeps at least one voice channel and one chat channel.
@@ -33,6 +36,8 @@
 //
 // A group that has no owner (made before roles) works as it always did: any member can invite; nobody can mute, deafen, kick or ban.
 import { cleanCallKey, cleanMemberName, decodeJson } from './group-wire.ts';
+import { cleanDeny, cleanSlow, defaultRules, isDefaultRules, mayEnter, refusalOf, type ChannelRules, type MsgShape, type Refusal, type Standing } from './channel-rules.ts';
+export type { ChannelRules } from './channel-rules.ts';
 
 export const PERMS = ['invite', 'muteDeafen', 'kick', 'ban', 'createRoles', 'editRoles', 'mentionRoles', 'createChannels', 'editChannels'] as const;
 export type GroupPerm = typeof PERMS[number];
@@ -69,7 +74,8 @@ export type RoleBody =
   | { k: 'channel'; id: string; name: string; kind: ChannelKind; parent?: string }
   | { k: 'orderChannels'; ids: string[] }
   | { k: 'renameChannel'; id: string; name: string }
-  | { k: 'delChannel'; id: string };
+  | { k: 'delChannel'; id: string }
+  | { k: 'channelRules'; id: string; priv: boolean; roles: string[]; deny: ChannelRules['deny']; slow: number };
 export type ChannelKind = 'text' | 'voice';
 export const CHANNEL_KINDS: readonly ChannelKind[] = ['text', 'voice'];
 // A channel of the group, apart from the always-there Call and Chat (whose id is '')
@@ -113,6 +119,7 @@ export function entryBytes(groupId: string, e: RoleUnsigned): Uint8Array {
     case 'orderChannels': rest = [e.ids]; break;
     case 'renameChannel': rest = [e.id, e.name]; break;
     case 'delChannel': rest = [e.id]; break;
+    case 'channelRules': rest = [e.id, e.priv, e.roles, e.deny, e.slow]; break;
   }
   return new TextEncoder().encode(`libertad/group/roles/v1\n${JSON.stringify([groupId, e.k, e.by, e.at, ...rest])}`);
 }
@@ -152,6 +159,18 @@ export function parseEntry(o: unknown): RoleEntry | null {
     }
     case 'renameChannel': { const id = cleanChannelId(r.id), name = cleanChannelName(r.name); return id && name ? { k: 'renameChannel', id, name, ...head } : null; }
     case 'delChannel': { const id = cleanChannelId(r.id); return id ? { k: 'delChannel', id, ...head } : null; }
+    case 'channelRules': {
+      const id = cleanChannelId(r.id), slow = cleanSlow(r.slow);
+      if (!id || slow === null || typeof r.priv !== 'boolean') return null;
+      if (!Array.isArray(r.roles) || r.roles.length > MAX_ROLES + 1) return null;
+      const roles = r.roles.map(cleanRoleId);
+      if (!roles.every(Boolean) || new Set(roles).size !== roles.length) return null;
+      if (!Array.isArray(r.deny)) return null;
+      const deny = cleanDeny(r.deny);
+      // Only what is known, each once: anything else is refused, not tidied up behind the signature
+      if (deny.length !== r.deny.length) return null;
+      return { k: 'channelRules', id, priv: r.priv, roles, deny, slow, ...head };
+    }
     case 'channel': {
       const id = cleanChannelId(r.id), name = cleanChannelName(r.name);
       const parent = r.parent === undefined ? '' : cleanChannelId(r.parent);
@@ -193,12 +212,14 @@ export interface RolesState {
   order: string[];
   // The names the group's own Call and Chat were given (by their ids); one that was never renamed is not in it. A removed one is in goneChannels.
   homeNames: Map<string, string>;
+  // The rules of the channels that have any (a channel with none is not in it), by the id of the channel they belong to (a voice channel's cover its chat too: see rulesKey)
+  rules: Map<string, ChannelRules>;
   // The entries that counted
   ok: Set<string>;
 }
 
 const everyoneRole = (): GroupRole => ({ id: EVERYONE, name: 'everyone', color: '#99aab5', perms: [], pos: Infinity, mentionable: false });
-export const emptyRoles = (): RolesState => ({ owner: '', roles: new Map([[EVERYONE, everyoneRole()]]), assign: new Map(), banned: new Map(), kicked: new Map(), channels: new Map(), goneChannels: new Set(), order: [], homeNames: new Map(), ok: new Set() });
+export const emptyRoles = (): RolesState => ({ owner: '', roles: new Map([[EVERYONE, everyoneRole()]]), assign: new Map(), banned: new Map(), kicked: new Map(), channels: new Map(), goneChannels: new Set(), order: [], homeNames: new Map(), rules: new Map(), ok: new Set() });
 
 // The group's own Call or Chat, while it is there
 export const homeAlive = (st: RolesState, id: string): boolean => isHome(id) && !st.goneChannels.has(id);
@@ -210,6 +231,34 @@ export function kindOf(st: RolesState, id: string): ChannelKind | null {
 // How many channels of this kind are there, the group's own included (a chat made for a voice channel counts: it can be written in as well)
 export const standing = (st: RolesState, kind: ChannelKind): number =>
   (homeAlive(st, homeId(kind)) ? 1 : 0) + [...st.channels.values()].filter(c => c.kind === kind).length;
+
+// ─── The rules of a channel (src/core/channel-rules.ts) ───────────────────────
+
+// The voice channel a chat channel hangs under, while that channel is there ('' for any other channel)
+export const parentOf = (st: RolesState, id: string): string => {
+  const p = st.channels.get(id)?.parent;
+  return p && kindOf(st, p) === 'voice' ? p : '';
+};
+// The channel whose rules govern this one: a chat under a voice channel follows it, any other channel stands on its own
+export const rulesKey = (st: RolesState, id: string): string => parentOf(st, id) || id;
+export const rulesOf = (st: RolesState, id: string): ChannelRules => st.rules.get(rulesKey(st, id)) ?? defaultRules();
+
+// The owner, and whoever may edit channels: they see every channel and the rules of a channel do not bind them (a group with no owner has no rules at all)
+export const managesChannels = (st: RolesState, key: string): boolean => !!st.owner && (key === st.owner || can(st, key, 'editChannels'));
+
+// Where this person stands in this channel (the rules that govern it, whether they manage channels, the roles they hold)
+export const standingIn = (st: RolesState, key: string, id: string): Standing => ({ rules: rulesOf(st, id), manager: managesChannels(st, key), held: st.assign.get(key) ?? [] });
+// May this person see this channel (and, for a voice channel, join its call)?
+export const mayEnterChannel = (st: RolesState, key: string, id: string): boolean => { const s = standingIn(st, key, id); return mayEnter(s.rules, s.manager, s.held); };
+
+// Why a message of this person may not be in its channel (null: it may). The channel is the one the message names ('' is the group's own Chat).
+// prevAt: when this person last wrote in this channel before it (for slow mode)
+export function messageRefusal(st: RolesState, m: MsgShape & { author: string; at: number; ch?: string }, opts: { edit?: boolean; prevAt?: number | null } = {}): Refusal | null {
+  if (!st.owner) return null;
+  const id = channelKey(m.ch, 'text');
+  if (kindOf(st, id) === null) return null;
+  return refusalOf(standingIn(st, m.author, id), m, opts);
+}
 
 // What a person may do. The owner may do everything; in a group with no owner only the old rule stands (any member can invite).
 export function permsOf(st: RolesState, key: string): Set<GroupPerm> {
@@ -284,6 +333,8 @@ function apply(st: RolesState, e: RoleEntry): boolean {
       if (!old || !me.has('editRoles') || !below(old.pos)) return false;
       st.roles.delete(e.role);
       for (const [k, list] of st.assign) { const rest = list.filter(x => x !== e.role); if (rest.length) st.assign.set(k, rest); else st.assign.delete(k); }
+      // A channel that was for this role among others is for the rest; one that was for it alone stays private, for the people who manage channels
+      for (const [k, r] of st.rules) if (r.roles.includes(e.role)) st.rules.set(k, { ...r, roles: r.roles.filter(x => x !== e.role) });
       return true;
     }
     case 'assign': {
@@ -333,17 +384,32 @@ function apply(st: RolesState, e: RoleEntry): boolean {
       if (!kind || !me.has('editChannels')) return false;
       // The last channel of a kind stays
       if (standing(st, kind) < 2) return false;
+      // A chat under a voice channel that goes stays, as a chat channel of its own, and keeps the rules it had (a private call's chat does not open up to everybody)
+      const orphan = (k: string, c: GroupChannel) => {
+        st.channels.set(k, { id: c.id, name: c.name, kind: c.kind, at: c.at });
+        const had = st.rules.get(e.id);
+        if (had) st.rules.set(k, { ...had, roles: [...had.roles], deny: [...had.deny] });
+      };
       if (isHome(e.id)) {
         st.homeNames.delete(e.id);
         st.goneChannels.add(e.id);
         st.order = st.order.filter(x => x !== e.id);
-        for (const [k, c] of st.channels) if (c.parent === e.id) st.channels.set(k, { id: c.id, name: c.name, kind: c.kind, at: c.at });
+        for (const [k, c] of [...st.channels]) if (c.parent === e.id) orphan(k, c);
+        st.rules.delete(e.id);
         return true;
       }
       st.channels.delete(e.id);
       st.goneChannels.add(e.id);
-      // A chat under a voice channel that goes stays, as a chat channel of its own
-      for (const [k, c] of st.channels) if (c.parent === e.id) st.channels.set(k, { id: c.id, name: c.name, kind: c.kind, at: c.at });
+      for (const [k, c] of [...st.channels]) if (c.parent === e.id) orphan(k, c);
+      st.rules.delete(e.id);
+      return true;
+    }
+    case 'channelRules': {
+      // A channel that is there, and not a chat that follows its voice channel; and only roles that exist
+      if (!me.has('editChannels') || kindOf(st, e.id) === null || parentOf(st, e.id)) return false;
+      if (e.roles.some(r => !st.roles.has(r))) return false;
+      const next: ChannelRules = { private: e.priv, roles: [...e.roles], deny: [...e.deny], slow: e.slow };
+      if (isDefaultRules(next)) st.rules.delete(e.id); else st.rules.set(e.id, next);
       return true;
     }
     case 'unban': {
@@ -359,8 +425,8 @@ function apply(st: RolesState, e: RoleEntry): boolean {
 // The same list the page draws, with the group's own Call and Chat among the others. Pure (no imports of the page), so the stores can use it.
 // The channels that stand on their own, of one kind, in the order shown; a chat under a voice channel is not among them (see chatOf).
 export function viewRows(v: GroupRolesView | undefined, kind: ChannelKind): GroupChannel[] {
-  const home = v ? v.home[kind] : { name: HOME_NAMES[kind], gone: false };
-  const own: GroupChannel[] = home.gone ? [] : [{ id: homeId(kind), name: home.name, kind, at: 0, home: true }];
+  const home = v ? v.home[kind] : { name: HOME_NAMES[kind], gone: false, hidden: false };
+  const own: GroupChannel[] = home.gone || home.hidden ? [] : [{ id: homeId(kind), name: home.name, kind, at: 0, home: true }];
   const rows = [...own, ...(v?.channels ?? []).filter(c => c.kind === kind && !c.parent)];
   const at = (id: string): number => { const i = v?.order.indexOf(id) ?? -1; return i < 0 ? Number.MAX_SAFE_INTEGER : i; };
   return rows.sort((a, b) => at(a.id) - at(b.id));
@@ -383,6 +449,23 @@ export const viewFallback = (v: GroupRolesView | undefined, kind: ChannelKind): 
 // The chat that belongs to a voice channel (the voice channel as a message or a call names it)
 export const viewChatUnder = (v: GroupRolesView | undefined, voiceWire: string): GroupChannel | undefined =>
   v?.channels.find(c => c.kind === 'text' && c.parent === channelKey(voiceWire, 'voice'));
+
+// ─── The rules of a channel, as the page holds them ───────────────────────────
+
+// The id of the channel whose rules govern this one (a chat under a voice channel follows the voice channel)
+export function viewRulesKey(v: GroupRolesView | undefined, id: string): string {
+  const parent = v?.channels.find(c => c.id === id)?.parent;
+  return parent && (isHome(parent) ? !v!.home.voice.gone : v!.channels.some(c => c.id === parent && c.kind === 'voice')) ? parent : id;
+}
+export const viewRules = (v: GroupRolesView | undefined, id: string): ChannelRules => v?.rules[viewRulesKey(v, id)] ?? defaultRules();
+// Does this person own the group or may edit channels (the rules of a channel do not bind them)?
+export const viewManages = (v: GroupRolesView | undefined, key: string): boolean => !!v?.owner && (key === v.owner || viewPerms(v, key).has('editChannels'));
+// Why a message of this person may not go into its channel (null: it may). The channel is as a message names it ('' is the group's own Chat).
+export function viewRefusal(v: GroupRolesView | undefined, key: string, m: MsgShape & { at: number; ch?: string }, opts: { edit?: boolean; prevAt?: number | null } = {}): Refusal | null {
+  if (!v?.owner) return null;
+  const rules = viewRules(v, channelKey(m.ch, 'text'));
+  return refusalOf({ rules, manager: viewManages(v, key), held: v.assign[key] ?? [] }, m, opts);
+}
 
 // ─── Mentions ─────────────────────────────────────────────────────────────────
 
@@ -481,8 +564,10 @@ export interface GroupRolesView {
   ranks: Record<string, number>;
   // The channels made, in the order they were made (not the group's own Call and Chat: see home)
   channels: GroupChannel[];
-  // The group's own Call and Chat: the name each goes by now, and whether it was removed
-  home: { voice: { name: string; gone: boolean }; text: { name: string; gone: boolean } };
+  // The group's own Call and Chat: the name each goes by now, whether it was removed, and whether it is private to roles I do not hold (then it is left out of every list)
+  home: { voice: { name: string; gone: boolean; hidden: boolean }; text: { name: string; gone: boolean; hidden: boolean } };
+  // The rules of the channels I can see that have any (a voice channel's cover its chat too: see viewRules)
+  rules: Record<string, ChannelRules>;
   // Every channel that is there, the group's own Call and Chat among them, in the order they are shown (ids)
   order: string[];
 }
@@ -503,6 +588,8 @@ const rankAny = (st: RolesState, id: string): number => {
 };
 
 export function rolesView(st: RolesState, self: string): GroupRolesView {
+  // A channel private to roles I do not hold is not in what the page gets at all
+  const seen = (id: string): boolean => mayEnterChannel(st, self, id);
   const custom = [...st.roles.values()].filter(r => r.id !== EVERYONE).sort((a, b) => a.pos - b.pos);
   const ranks: Record<string, number> = {};
   for (const key of st.assign.keys()) { const r = rankOf(st, key); if (r !== Infinity) ranks[key] = r; }
@@ -514,12 +601,13 @@ export function rolesView(st: RolesState, self: string): GroupRolesView {
     banned: [...st.banned].map(([key, b]) => ({ key, ...b })).sort((a, b) => b.at - a.at),
     me: { owner: !!st.owner && st.owner === self, perms: [...permsOf(st, self)], rank: rankOut(rankOf(st, self)) },
     ranks,
-    channels: [...st.channels.values()].sort((a, b) => rankCh(st, a) - rankCh(st, b) || a.at - b.at || (a.id < b.id ? -1 : 1)),
+    channels: [...st.channels.values()].filter(c => seen(c.id)).sort((a, b) => rankCh(st, a) - rankCh(st, b) || a.at - b.at || (a.id < b.id ? -1 : 1)),
     home: {
-      voice: { name: st.homeNames.get(HOME_VOICE) || HOME_NAMES.voice, gone: st.goneChannels.has(HOME_VOICE) },
-      text: { name: st.homeNames.get(HOME_TEXT) || HOME_NAMES.text, gone: st.goneChannels.has(HOME_TEXT) }
+      voice: { name: st.homeNames.get(HOME_VOICE) || HOME_NAMES.voice, gone: st.goneChannels.has(HOME_VOICE), hidden: homeAlive(st, HOME_VOICE) && !seen(HOME_VOICE) },
+      text: { name: st.homeNames.get(HOME_TEXT) || HOME_NAMES.text, gone: st.goneChannels.has(HOME_TEXT), hidden: homeAlive(st, HOME_TEXT) && !seen(HOME_TEXT) }
     },
-    order: [...[HOME_VOICE, HOME_TEXT].filter(id => homeAlive(st, id)), ...st.channels.keys()]
+    rules: Object.fromEntries([...st.rules].filter(([id]) => seen(id)).map(([id, r]) => [id, { private: r.private, roles: [...r.roles], deny: [...r.deny], slow: r.slow }])),
+    order: [...[HOME_VOICE, HOME_TEXT].filter(id => homeAlive(st, id)), ...st.channels.keys()].filter(seen)
       .sort((a, b) => rankAny(st, a) - rankAny(st, b) || ((st.channels.get(a)?.at ?? 0) - (st.channels.get(b)?.at ?? 0)) || (a < b ? -1 : 1))
   };
 }

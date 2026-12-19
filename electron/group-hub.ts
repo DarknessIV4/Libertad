@@ -2,9 +2,10 @@
 // links to the doors of the other members, and on those links: who is online, the list of people, rings into a call, the news that a call is on,
 // and the group's messages. Calls themselves are made by group-core.ts; this decides who is rung and who is told. No server: only the members'
 // own computers (see the serverless guarantee, test/group.test.ts). Takes the DHT as a parameter, so it is tested on a local test network.
-import { createHash, createHmac, randomBytes } from 'node:crypto';
-import { openForPlaced, writeAt, cutTo, openForWrite, writeBytes, closeFd, removeFile, fileExists, fileSize, openForRead, sha256File, type FileHandle } from './group-file-io.ts';
+import { createHash, createHmac, randomBytes, type Hash } from 'node:crypto';
+import { regularFileSize, readBlocksAhead, Slab, openForPlaced, cutTo, openForWrite, closeFd, removeFile, fileSizeAsync, openForRead, PlacedWriter, PrefixHasher, fileDataFrame, waitForRoom, SEND_HIGH, type FileHandle } from './group-file-io.ts';
 import type { Dht, DhtServer, DhtSocket } from './p2p-core.ts';
+import { probeLink } from '../src/core/dht-net.ts';
 import { RangePlan, type Seg } from '../src/core/range-plan.ts';
 import { GroupCalls, signBytes, verifyBytes, groupCallSecret } from './group-core.ts';
 import { GroupStore, groupHistory, groupShare, sharesMsg, doorKeyPair, doorProof, groupIdOf, newGroupSecret, type GroupRecord } from './group-store.ts';
@@ -12,12 +13,14 @@ import { FrameReader } from '../src/core/p2p-wire.ts';
 import { TypingTracker } from '../src/core/typing.ts';
 import {
   foldRoles, signEntry, verifyEntry, parseEntry, addEntries, wouldCount, lateOk, pickOwner, rolesView, nextPos, modAllowed, modBytes, parseMod, can, entryId, cleanRoleId, cleanRoleName, cleanPerms, cleanChannelName, cleanChannelId,
+  mayEnterChannel, messageRefusal, rulesOf, rulesKey, parentOf,
   EVERYONE, MOD_WINDOW_MS, MAX_ROLE_ENTRIES, MAX_CHANNELS, HOME_VOICE, HOME_TEXT, isHome, kindOf, standing, viewFallback, type RolesState, type RoleEntry, type RoleBody, type ModOp, type GroupPerm
 } from '../src/core/group-roles.ts';
+import { cleanDeny, cleanSlow } from '../src/core/channel-rules.ts';
 import type { P2pSavedGroup, P2pGroupMessage, P2pGroupFileEvent } from '../src/core/p2p-wire.ts';
 import {
   DOOR, TYPING_REFRESH_MS, parseTyping, HAVE_IDS, SYNC_MAX, MAX_GROUP_PEOPLE, MAX_GROUP_IMG, IMG_CHUNK, MAX_GROUP_FILE, FILE_CHUNK, cleanFileName, MAX_FILE_MIME, cleanImgHash, cleanMsgId, delBytes, editsOf, haveSum, sameSum, parseHaveMsg, sniffImage, cleanGroupName, cleanGroupText, cleanMemberName, decodeJson, mergePeople, msgBytes, parseCallState, parseDoorHello, parseDoorRing,
-  parseGroupMsg, parseGroupDel, parseFriendReq, parsePeople, toHex, unhex, type DoorCallState, type GroupGrant, type GroupMsg, type GroupFile, type GroupPeople
+  parseGroupMsg, parseGroupDel, parseFriendReq, parsePeople, toHex, unhex, cleanPollOpt, MIN_POLL_OPTS, MAX_POLL_OPTS, MAX_POLL_SPAN, type GroupPoll, type DoorCallState, type GroupGrant, type GroupMsg, type GroupFile, type GroupPeople
 } from '../src/core/group-wire.ts';
 
 const hex = (b: Uint8Array) => Buffer.from(b).toString('hex');
@@ -31,8 +34,9 @@ const LIVE_MS = 120000;
 // A picture is handed to whoever asks for it this long after it was sent, whatever the sharing setting says (it belongs to a live message)
 const LIVE_IMG_MS = 600000;
 
+const ENC = new TextEncoder();
 function frame(type: number, value: unknown): Uint8Array {
-  const body = new TextEncoder().encode(JSON.stringify(value));
+  const body = ENC.encode(JSON.stringify(value));
   const out = new Uint8Array(5 + body.length);
   new DataView(out.buffer).setUint32(0, 1 + body.length);
   out[4] = type;
@@ -47,6 +51,8 @@ const rawFrame = (type: number, body: Uint8Array): Uint8Array => {
   out.set(body, 5);
   return out;
 };
+
+export interface GroupLinkStat { group: string; name: string; host: string; port: number; mtu: number; rtt: number; cwnd: number; inflight: number; retransmits: number; timeouts: number; recoveries: number; rx: number; tx: number; queued: number; sending: number }
 
 interface Link {
   // Pieces of pictures on their way in, by hash
@@ -65,17 +71,16 @@ interface Link {
 
 // A file of a group on its way in: from one link at a time, written to <hash>.part as it comes (src/core/group-wire.ts, DOOR.fileWant)
 // Several people may send different stretches of it at once (src/core/range-plan.ts): `srcs` is who sends which, `tried` who has said no or failed
-interface Download { id: string; h: string; total: number; got: number; fd: number; plan: RangePlan; srcs: Map<Link, Seg>; probing: Link | null; tried: Set<string>; last: number; checking: boolean; retries: number; wait?: ReturnType<typeof setTimeout> }
-interface Upload { id: string; path: string; fd: number; size: number; got: number; name: string; mime: string; at: number }
+interface Download { id: string; h: string; total: number; got: number; fd: number; writer: PlacedWriter; hasher: PrefixHasher; paused: Set<Link>; plan: RangePlan; srcs: Map<Link, Seg>; probing: Link | null; tried: Set<string>; last: number; checking: boolean; retries: number; wait?: ReturnType<typeof setTimeout> }
+interface Upload { id: string; path: string; fd: number; writer: PlacedWriter; hash: Hash; size: number; got: number; name: string; mime: string; at: number; loading?: boolean }
+// Bytes of an upload waiting for the disk before the page is made to wait too
+const UPLOAD_QUEUE = 8 * 1024 * 1024;
 const MAX_UPLOADS = 4;
+// How much of a file the main process reads at once when it loads it itself
+const LOAD_BLOCK = 4 * 1024 * 1024;
 const MAX_SENDS = 4;
 const UPLOAD_IDLE_MS = 10 * 60 * 1000;
 
-const drained = (s: DhtSocket): Promise<void> => new Promise(res => {
-  const done = () => { s.off('drain', done); s.off('close', done); res(); };
-  s.once('drain', done);
-  s.once('close', done);
-});
 interface Live { typers: TypingTracker; typeTimer?: ReturnType<typeof setTimeout>; mine: { on: boolean; at: number }; expect?: { old: string; until: number }; rec: GroupRecord; st: RolesState; pending: RoleEntry[]; secret: Uint8Array; door?: DhtServer; links: Map<string, Link>; dialing: Map<string, { step: number; next: number; busy: boolean }>; sentCall: string;
   // The channels the page is in: where my next message goes (a chat channel; '' is the group's own Chat) and where the next call I start or join is (a voice channel; '' is the group's own Call). Set by the page (use), not kept.
   // The group's own Call or Chat may have been removed: then '' stands for the first channel of its kind that is left (see chOf).
@@ -282,7 +287,7 @@ export class GroupHub {
     try { socket = this.o.dht.connect(doorKeyPair(g.secret, key).publicKey, { keyPair: this.o.keyPair }); } catch { return void this.failed(g, key, state); }
     socket.on('error', () => {});
     const doorKey = hex(doorKeyPair(g.secret, key).publicKey);
-    const link: Link = { socket, key, out: true, reader: new FrameReader(), ready: false, waiting: then ? [then] : [] };
+    const link: Link = { socket, key, out: true, reader: new FrameReader({ slab: true }), ready: false, waiting: then ? [then] : [] };
     const giveUp = unref(setTimeout(() => { if (!link.ready) socket.destroy(); }, HELLO_MS * 3));
     socket.once('open', () => {
       socket.write(frame(DOOR.hello, { groupId: g.rec.id, name: this.o.name(), proof: doorProof(g.secret, g.rec.id, this.selfKey, doorKey) }));
@@ -324,7 +329,7 @@ export class GroupHub {
     socket.on('error', () => {});
     const key = hex(socket.remotePublicKey);
     if (!this.live.has(g.rec.id) || key === this.selfKey) return void socket.destroy();
-    const link: Link = { socket, key, out: false, reader: new FrameReader(), ready: false, waiting: [] };
+    const link: Link = { socket, key, out: false, reader: new FrameReader({ slab: true }), ready: false, waiting: [] };
     const t = unref(setTimeout(() => { if (!link.ready) socket.destroy(); }, HELLO_MS));
     this.wire(g, link, () => clearTimeout(t));
   }
@@ -420,7 +425,7 @@ export class GroupHub {
     s.write(frame(DOOR.members, { members: g.rec.people.members, gone: g.rec.people.gone }));
     this.sendRoles(g, link);
     const call = this.o.calls.groupCall();
-    if (call?.groupId === g.rec.id) s.write(frame(DOOR.callState, { callId: call.callId, name: call.name, relayKey: call.admin, size: call.size, active: true, ...(call.ch && { ch: call.ch }) }));
+    if (call?.groupId === g.rec.id && mayEnterChannel(g.st, link.key, call.ch || HOME_VOICE)) s.write(frame(DOOR.callState, { callId: call.callId, name: call.name, relayKey: call.admin, size: call.size, active: true, ...(call.ch && { ch: call.ch }) }));
     this.sendSum(g, link);
     // I am in the middle of a message: the one who just came online hears it too
     if (g.mine.on && this.now() - g.mine.at < TYPING_REFRESH_MS * 2) s.write(frame(DOOR.typing, { on: true }));
@@ -644,6 +649,19 @@ export class GroupHub {
         body = { k: 'renameChannel', id: ch, name };
         break;
       }
+      case 'channelRules': {
+        const ch = cleanChannelId(a.id);
+        if (!ch || kindOf(st, ch) === null) return 'That channel is gone.';
+        if (parentOf(st, ch)) return 'A chat made for a voice channel follows the settings of its voice channel. Change them there.';
+        const slow = cleanSlow(a.slow === undefined ? 0 : a.slow);
+        if (slow === null) return 'The time between messages has to be a whole number of seconds, up to six hours.';
+        const roles = Array.isArray(a.roles) ? [...new Set(a.roles.map(cleanRoleId).filter(Boolean))] : [];
+        if (roles.some(r => !st.roles.has(r))) return 'One of those roles is gone.';
+        const priv = a.private === true;
+        if (priv && !roles.length) return 'Pick at least one role that may see a private channel (only the owner and those who edit channels would see it otherwise).';
+        body = { k: 'channelRules', id: ch, priv, roles: priv ? roles : [], deny: cleanDeny(a.deny), slow };
+        break;
+      }
       case 'delChannel': {
         const ch = cleanChannelId(a.id);
         const kind = ch ? kindOf(st, ch) : null;
@@ -659,7 +677,7 @@ export class GroupHub {
     const last = (g.rec.roles ?? []).reduce((m, e) => Math.max(m, e.at), 0);
     const e = signEntry(g.rec.id, body, this.selfKey, Math.max(this.now(), last + 1), b => signBytes(this.o.keyPair.secretKey, b));
     if (!wouldCount(g.rec.roles ?? [], e, g.rec.owner || (body.k === 'owner' ? this.selfKey : ''))) {
-      return body.k === 'owner' ? 'Could not take ownership.' : body.k === 'channel' ? 'You are not allowed to create channels in this group.' : body.k === 'orderChannels' ? 'You are not allowed to rearrange channels in this group.' : body.k === 'renameChannel' || body.k === 'delChannel' ? 'You are not allowed to rename or delete channels in this group.' : 'You are not allowed to do that. (A role, or a person, that is as high as yours or higher can not be changed.)';
+      return body.k === 'owner' ? 'Could not take ownership.' : body.k === 'channel' ? 'You are not allowed to create channels in this group.' : body.k === 'orderChannels' ? 'You are not allowed to rearrange channels in this group.' : body.k === 'renameChannel' || body.k === 'delChannel' ? 'You are not allowed to rename or delete channels in this group.' : body.k === 'channelRules' ? 'You are not allowed to change the settings of channels in this group.' : 'You are not allowed to do that. (A role, or a person, that is as high as yours or higher can not be changed.)';
     }
     if ((g.rec.roles ?? []).length >= MAX_ROLE_ENTRIES) return 'The group has reached the most changes it can keep.';
     if (body.k === 'owner') this.pinOwner(g, this.selfKey);
@@ -711,6 +729,30 @@ export class GroupHub {
     return guessFriends(this.o.friends(), g.rec.people.members.filter(m => m.key !== this.selfKey), k => this.o.friendOfCallKey(k)).get(callKey);
   }
 
+  // ─── Private channels and the rules of a channel (src/core/channel-rules.ts) ─────
+  // Every honest app holds the same signed rules, so each one keeps them for itself: it does not keep or show what is written in a channel it
+  // may not see, does not send a private channel's messages or calls to someone who may not see it, and does not take what a member writes
+  // against the channel's rules. A modified app can ignore all of this (the group's secret is held by every member): it keeps honest members
+  // in order, it is not a lock.
+
+  // The chat channel a message is in, as the rules know it ('' is the group's own Chat)
+  private textId = (m: { ch?: string }): string => m.ch || HOME_TEXT;
+  // May I see what is written in this message's channel?
+  private shows(st: RolesState, m: { ch?: string }): boolean { return mayEnterChannel(st, this.selfKey, this.textId(m)); }
+  // When this person last wrote in this channel before `before` (null: never): what slow mode counts from
+  private lastBy(id: string, author: string, ch: string | undefined, before: number): number | null {
+    let best: number | null = null;
+    for (const x of this.o.store.messages(id)) if (x.author === author && (x.ch || '') === (ch || '') && x.at < before && (best === null || x.at > best)) best = x.at;
+    return best;
+  }
+  // Why a message of this author, as it stands, may not be in its channel (null: it may). Slow mode looks at what is held of the author's.
+  private refusal(g: Live, m: GroupMsg, edit: boolean): string | null {
+    const slow = rulesOf(g.st, this.textId(m)).slow;
+    return messageRefusal(g.st, m, { edit, prevAt: slow > 0 && !edit ? this.lastBy(g.rec.id, m.author, m.ch, m.at) : null });
+  }
+  // The messages this device holds that this person may be given (history sharing): not those of a private channel they may not see
+  private sharedFor(g: Live, key: string): GroupMsg[] { return this.shared(g).filter(m => mayEnterChannel(g.st, key, this.textId(m))); }
+
   // A channel that is still there ('' is the group's own Chat or Call). What a removed channel falls back to is the group's own while it is there,
   // else the first channel of that kind that is left (the group always keeps one).
   private chOf(g: Live, ch: string | undefined, kind: 'text' | 'voice' = 'voice'): string {
@@ -733,6 +775,8 @@ export class GroupHub {
     const g = this.live.get(id);
     if (!g) return false;
     const ch = this.chOf(g, channel ?? g.callCh);
+    // A private voice channel is for its roles: nobody starts a call in one they may not enter
+    if (!mayEnterChannel(g.st, this.selfKey, ch || HOME_VOICE)) return false;
     if (!(await this.o.calls.create([], g.rec.name, { id, secret: g.secret, name: g.rec.name, ...(ch && { channel: ch }) }))) return false;
     this.ring(id, (only ?? g.rec.people.members.map(m => m.key)).filter(k => k !== this.selfKey && (only || g.links.get(k)?.ready)));
     return true;
@@ -744,6 +788,7 @@ export class GroupHub {
     if (!g) return false;
     // Rung into this very call already: joining is accepting
     if (this.o.calls.ringingGroup() === id) return this.o.calls.accept();
+    if (!mayEnterChannel(g.st, this.selfKey, this.chOf(g, g.callCh) || HOME_VOICE)) return false;
     const c = this.remoteCall(g, this.chOf(g, g.callCh));
     if (!c || this.o.calls.busy()) return false;
     const r = this.o.calls.ringIn({ id, secret: g.secret }, { callId: c.callId, name: c.name, relayKey: c.relayKey, ...(c.ch && { ch: c.ch }) }, () => {});
@@ -758,6 +803,8 @@ export class GroupHub {
     let n = 0;
     for (const key of new Set(keys)) {
       if (key === this.selfKey || !this.isMember(g, key) || g.st.banned.has(key)) continue;
+      // A call in a private voice channel rings only the members who may enter it
+      if (!mayEnterChannel(g.st, key, call.ch || HOME_VOICE)) continue;
       const token = toHex(new Uint8Array(createHmac('sha256', groupCallSecret(g.secret, call.callId)).update(Buffer.concat([unhex(call.callId), unhex(key)])).digest()));
       this.withLink(g, key, l => l.socket.write(frame(DOOR.ring, { callId: call.callId, name: call.name, relayKey: call.admin, token, ...(call.ch && { ch: call.ch }) })));
       n++;
@@ -795,6 +842,8 @@ export class GroupHub {
     const r = parseDoorRing(payload);
     if (!r || r.relayKey === this.selfKey) return;
     const reply = (accept: boolean, busy: boolean) => { if (link.ready && !link.socket.destroyed) link.socket.write(frame(DOOR.ringReply, { callId: r.callId, accept, busy })); };
+    // A ring into a private voice channel I may not enter: declined, and the page is never told
+    if (!mayEnterChannel(g.st, this.selfKey, this.chOf(g, r.ch) || HOME_VOICE)) return reply(false, false);
     // The call I was in goes on under a new host: come along
     const e = g.expect;
     if (e && this.now() < e.until && r.callId !== e.old) {
@@ -805,20 +854,32 @@ export class GroupHub {
     if (this.o.calls.ringIn({ id: g.rec.id, secret: g.secret }, r, reply) === 'busy') reply(false, true);
   }
 
+  // May I enter the voice channel this call is in (a call in a private channel I may not enter is not shown to me at all)?
+  private mayJoin(g: Live, c: DoorCallState): boolean { return mayEnterChannel(g.st, this.selfKey, this.chOf(g, c.ch) || HOME_VOICE); }
+
   // The call of the group that someone else is in (the biggest, when two are on)
   // ch: only a call in this voice channel ('' is the group's own Call); without it any call
   private remoteCall(g: Live, ch?: string): DoorCallState | null {
     let best: DoorCallState | null = null;
     const want = ch === undefined ? undefined : this.chOf(g, ch);
-    for (const l of g.links.values()) if (l.call && (want === undefined || this.chOf(g, l.call.ch) === want) && (!best || l.call.size > best.size)) best = l.call;
+    for (const l of g.links.values()) if (l.call && this.mayJoin(g, l.call) && (want === undefined || this.chOf(g, l.call.ch) === want) && (!best || l.call.size > best.size)) best = l.call;
     return best;
   }
 
   // Every call of the group that someone else is in, one for each call (the biggest count anybody reports)
   private remoteCalls(g: Live): DoorCallState[] {
     const by = new Map<string, DoorCallState>();
-    for (const l of g.links.values()) if (l.call) { const had = by.get(l.call.callId); if (!had || l.call.size > had.size) by.set(l.call.callId, l.call); }
+    for (const l of g.links.values()) if (l.call && this.mayJoin(g, l.call)) { const had = by.get(l.call.callId); if (!had || l.call.size > had.size) by.set(l.call.callId, l.call); }
     return [...by.values()];
+  }
+
+  // The network changed (see p2p-core): the links are held to a shorter silence for a moment, and the waits before dialing a member again
+  // start over, so that the members are linked again as soon as the new network is up
+  probeLinks(): void {
+    for (const g of this.live.values()) {
+      for (const l of g.links.values()) probeLink(l.socket);
+      for (const d of g.dialing.values()) { d.step = 0; d.next = 0; }
+    }
   }
 
   // The page's calls changed: the people of the group are told that a call is on, or that it is over
@@ -833,7 +894,7 @@ export class GroupHub {
         ? frame(DOOR.callState, { callId: mine.callId, name: mine.name, relayKey: mine.admin, size: mine.size, active: true, ...(mine.ch && { ch: mine.ch }) })
         : frame(DOOR.callState, { callId: g.sentCall.split('/')[0], active: false });
       g.sentCall = key;
-      for (const l of g.links.values()) if (l.ready && !l.socket.destroyed) l.socket.write(msg);
+      for (const l of g.links.values()) if (l.ready && !l.socket.destroyed && (!mine || mayEnterChannel(g.st, l.key, mine.ch || HOME_VOICE))) l.socket.write(msg);
     }
   }
 
@@ -898,6 +959,54 @@ export class GroupHub {
     return r && this.o.store.has(id, r) ? r : undefined;
   }
 
+  // A poll: the question, 2 to MAX_POLL_OPTS different answers, whether more than one may be picked, whether the page hides who picked what, and when
+  // voting ends (a time in UTC, later than now and within MAX_POLL_SPAN; nothing: it stays open). It is a message like the others (same channel, same rules).
+  sendPoll(id: string, question: unknown, opts: unknown, multi: unknown, hide: unknown, end?: unknown): boolean {
+    const g = this.live.get(id);
+    const t = cleanGroupText(typeof question === 'string' ? question : '');
+    const list = Array.isArray(opts) ? (opts as unknown[]).map(cleanPollOpt).filter(Boolean) : [];
+    const answers = list; // the same answer may be given twice: votes name an answer by its place, not its words
+    if (!g || !t || answers.length < MIN_POLL_OPTS || answers.length > MAX_POLL_OPTS) return false;
+    const at = this.now();
+    const until = typeof end === 'number' && Number.isFinite(end) && end > 0 ? Math.floor(end) : 0;
+    if (until && (until <= at || until > at + MAX_POLL_SPAN)) return false;
+    return this.post(id, g, t, undefined, undefined, undefined, { opts: answers, multi: multi === true, hide: hide === true, ...(until ? { end: until } : {}) });
+  }
+
+  // My vote in a poll: the indexes of the answers I pick (none takes my vote back; a poll that takes one answer takes the first). It is one message
+  // per poll and member (voteId): the first vote is a new message, the next ones are edits of it, signed again, so a vote changes everywhere.
+  vote(id: string, pollId: unknown, picks: unknown): boolean {
+    const g = this.live.get(id);
+    const poll = this.o.store.get(id, cleanMsgId(pollId));
+    if (!g || !poll?.poll || !Array.isArray(picks)) return false;
+    const now = this.now();
+    if (poll.poll.end && now > poll.poll.end) return false;
+    const mine = (picks as unknown[]).filter((x, i, a): x is number => typeof x === 'number' && Number.isInteger(x) && x >= 0 && x < poll.poll!.opts.length && a.indexOf(x) === i);
+    const chosen = poll.poll.multi ? mine : mine.slice(0, 1);
+    const vid = voteId(id, poll.id, this.selfKey);
+    const held = this.o.store.get(id, vid);
+    if (!held) {
+      if (!chosen.length) return true;
+      const base = { id: vid, author: this.selfKey, name: cleanMemberName(this.o.name()), at: now, text: '', re: poll.id, vote: chosen, ...(poll.ch && { ch: poll.ch }) };
+      const m: GroupMsg = { ...base, sig: signBytes(this.o.keyPair.secretKey, msgBytes(id, base)) };
+      if (!this.o.store.add(id, m)) return false;
+      this.spread(g, m);
+      this.o.onChat(id, this.view(id, m));
+      this.o.changed();
+      return true;
+    }
+    if (held.author !== this.selfKey || (held.vote ?? []).join() === chosen.join()) return true;
+    // Later than the copy held, even when the clock stands still or went back
+    const edited = Math.max(now, held.at, (held.edited ?? 0) + 1);
+    const base = { id: held.id, author: held.author, name: held.name, at: held.at, text: '', edited, re: held.re, vote: chosen, ...(held.ch && { ch: held.ch }) };
+    const m: GroupMsg = { ...base, sig: signBytes(this.o.keyPair.secretKey, msgBytes(id, base)) };
+    if (!this.o.store.edit(id, m)) return false;
+    this.spread(g, m);
+    this.o.onChat(id, this.view(id, m));
+    this.o.changed();
+    return true;
+  }
+
   // Changes the text of a message of mine. The new text replaces the old on this device, marked as edited (so a copy of the old text that
   // someone's history sharing hands back later changes nothing), and is signed anew and sent to everyone linked; the ones who are not
   // online get it when they next compare histories. A picture message keeps its picture and may lose its words, a message without one needs words.
@@ -905,13 +1014,14 @@ export class GroupHub {
     const g = this.live.get(id);
     const held = this.o.store.get(id, cleanMsgId(msgId));
     const t = cleanGroupText(text);
-    if (!g || !held || held.author !== this.selfKey || (!t && !held.img && !held.file)) return false;
+    if (!g || !held || held.author !== this.selfKey || held.poll || held.vote || (!t && !held.img && !held.file)) return false;
     // Nothing to change: a success, and nothing is sent
     if (t === held.text) return true;
     // Later than the copy held, even when the clock stands still or went back
     const edited = Math.max(this.now(), held.at, (held.edited ?? 0) + 1);
     const base = { id: held.id, author: held.author, name: held.name, at: held.at, text: t, edited, ...(held.img && { img: held.img }), ...(held.file && { file: held.file }), ...(held.re && { re: held.re }), ...(held.ch && { ch: held.ch }) };
     const m: GroupMsg = { ...base, sig: signBytes(this.o.keyPair.secretKey, msgBytes(id, base)) };
+    if (this.refusal(g, m, true)) return false;
     if (!this.o.store.edit(id, m)) return false;
     this.spread(g, m);
     this.o.onChat(id, this.view(id, m));
@@ -947,9 +1057,11 @@ export class GroupHub {
   }
 
   // The time of a message is the moment it is sent, in UTC (Date.now() counts from 1970-01-01T00:00:00Z on every machine whatever its time zone)
-  private post(id: string, g: Live, text: string, img?: GroupMsg['img'], re?: string, file?: GroupFile): boolean {
-    const base = { id: toHex(new Uint8Array(randomBytes(8))), author: this.selfKey, name: cleanMemberName(this.o.name()), at: this.now(), text, ...(img && { img }), ...(file && { file }), ...(re && { re }), ...(this.chOf(g, g.sendCh, 'text') && { ch: this.chOf(g, g.sendCh, 'text') }) };
+  private post(id: string, g: Live, text: string, img?: GroupMsg['img'], re?: string, file?: GroupFile, poll?: GroupPoll): boolean {
+    const base = { id: toHex(new Uint8Array(randomBytes(8))), author: this.selfKey, name: cleanMemberName(this.o.name()), at: this.now(), text, ...(img && { img }), ...(file && { file }), ...(poll && { poll }), ...(re && { re }), ...(this.chOf(g, g.sendCh, 'text') && { ch: this.chOf(g, g.sendCh, 'text') }) };
     const m: GroupMsg = { ...base, sig: signBytes(this.o.keyPair.secretKey, msgBytes(id, base)) };
+    // The channel's rules bind me as they bind the others (the page says why before it gets here)
+    if (this.refusal(g, m, false)) return false;
     this.o.store.add(id, m);
     this.spread(g, m);
     // The message is the end of my writing: the others drop it when it arrives, so nothing more is said about it
@@ -961,7 +1073,9 @@ export class GroupHub {
 
   private spread(g: Live, m: GroupMsg | null, except?: Link, ready?: Uint8Array): void {
     const msg = ready ?? frame(DOOR.chat, m);
-    for (const l of g.links.values()) if (l.ready && l !== except && !l.socket.destroyed) l.socket.write(msg);
+    // A message of a private channel goes only to the members who may see it
+    const guarded = !!m && g.st.rules.has(rulesKey(g.st, this.textId(m)));
+    for (const l of g.links.values()) if (l.ready && l !== except && !l.socket.destroyed && (!guarded || mayEnterChannel(g.st, l.key, this.textId(m!)))) l.socket.write(msg);
   }
 
   // A message, live (chat) or from the history of someone else (sync). A message that is held already is taken again only as a newer edit of it.
@@ -976,14 +1090,24 @@ export class GroupHub {
     if (!groupHistory.keep && m.at < this.since) return;
     // Written by a member, and by the key that says so
     if (!this.isMember(g, m.author) || !verifyBytes(m.author, msgBytes(g.rec.id, m), m.sig)) return;
+    // A vote is the one a member has in that poll (its id says so), and sits in the channel of the poll when that is held
+    if (m.vote) {
+      if (!m.re || m.id !== voteId(g.rec.id, m.re, m.author)) return;
+      const poll = this.o.store.get(g.rec.id, m.re);
+      if (poll && (!poll.poll || (poll.ch ?? '') !== (m.ch ?? ''))) return;
+    }
     // Written in a channel that was removed: not taken
     if (g.st.goneChannels.has(m.ch || HOME_TEXT)) return;
+    // A private channel I may not see: nothing of it is kept here
+    if (!this.shows(g.st, m)) return;
+    // A message that is new keeps the channel's rules (who may write in it, and what; the time between messages). Old ones are history, taken as they were.
+    if (!old && !m.vote && this.refusal(g, m, !!m.edited)) return;
     // Deleted (by its author, or on this device): nothing of it comes back
     if (this.o.store.isDead(g.rec.id, m.id, m.author)) return;
     const fresh = this.o.store.has(g.rec.id, m.id) ? this.o.store.edit(g.rec.id, m) : this.o.store.add(g.rec.id, m);
     if (m.img && !this.o.store.hasImg(g.rec.id, m.img.h)) this.wantImg(link, m.img.h);
     // What they were writing has arrived
-    if (!history && !m.edited) this.typed(g, m.author, false);
+    if (!history && !m.edited && !m.vote) this.typed(g, m.author, false);
     if (!fresh) return;
     if (!history) this.spread(g, m, link);
     this.o.onChat(g.rec.id, this.view(g.rec.id, m));
@@ -1013,14 +1137,15 @@ export class GroupHub {
   // A link is up: say in one small frame what I hold (the count, the newest time and a fingerprint of the ids). Nothing at all when I do not share.
   private sendSum(g: Live, link: Link): void {
     if (!groupShare.on || !(groupShare.messages || groupShare.images) || link.socket.destroyed) return;
-    link.socket.write(frame(DOOR.have, { sum: haveSum(this.shared(g)) }));
+    link.socket.write(frame(DOOR.have, { sum: haveSum(this.sharedFor(g, link.key)) }));
   }
 
   // The summaries match: nothing to do. They do not: say which messages I hold, and the other side sends what I lack (and I what it lacks).
   private onHave(g: Live, link: Link, payload: Uint8Array): void {
     const h = parseHaveMsg(decodeJson(payload));
     if (!h || !groupShare.on) return;
-    const mine = this.shared(g);
+    // What I hold that this member may be given (a private channel's messages stay out of it for those who may not see it)
+    const mine = this.sharedFor(g, link.key);
     if (!h.ids) {
       if (h.sum && !sameSum(h.sum, haveSum(mine)) && !link.socket.destroyed) link.socket.write(frame(DOOR.have, { ids: mine.map(m => m.id), ed: editsOf(mine) }));
       return;
@@ -1044,8 +1169,11 @@ export class GroupHub {
   shareChanged(): void {
     if (!groupShare.on) return;
     for (const g of this.live.values()) {
-      const mine = this.shared(g);
-      for (const l of g.links.values()) if (l.ready && !l.socket.destroyed) l.socket.write(frame(DOOR.have, { ids: mine.map(m => m.id), ed: editsOf(mine), r: true }));
+      for (const l of g.links.values()) {
+        if (!l.ready || l.socket.destroyed) continue;
+        const mine = this.sharedFor(g, l.key);
+        l.socket.write(frame(DOOR.have, { ids: mine.map(m => m.id), ed: editsOf(mine), r: true }));
+      }
     }
   }
 
@@ -1105,6 +1233,8 @@ export class GroupHub {
 
   private uploads = new Map<string, Upload>();
   private dls = new Map<string, Download>();
+  // Downloads that failed or were stopped and are still writing out what they had (a new try for the same file waits for them)
+  private closing = new Map<string, Promise<void>>();
 
   beginUpload(id: string, name: unknown, size: unknown, mime: unknown): string | null {
     const n = cleanFileName(name);
@@ -1115,44 +1245,104 @@ export class GroupHub {
     if (!p) return null;
     try {
       const fd = openForWrite(p);
-      this.uploads.set(up, { id, path: p, fd, size, got: 0, name: n, mime: type, at: Date.now() });
+      this.uploads.set(up, { id, path: p, fd, writer: new PlacedWriter(fd), hash: createHash('sha256'), size, got: 0, name: n, mime: type, at: Date.now() });
     } catch { return null; }
     // One that is left unfinished goes after a while
     unref(setTimeout(() => { const u = this.uploads.get(up); if (u && Date.now() - u.at >= UPLOAD_IDLE_MS) this.abortUpload(up); }, UPLOAD_IDLE_MS + 1000));
     return up;
   }
-  // Pieces come in order, none more than the size said
-  uploadPiece(up: unknown, offset: unknown, bytes: unknown): boolean {
+  // Pieces come in order, none more than the size said. They are hashed as they pass and written in the background; the answer comes at
+  // once unless the disk is far behind, in which case the page waits (so it never gets ahead of the disk by more than UPLOAD_QUEUE).
+  async uploadPiece(up: unknown, offset: unknown, bytes: unknown): Promise<boolean> {
     const u = typeof up === 'string' ? this.uploads.get(up) : undefined;
     const b = bytes instanceof Uint8Array ? bytes : null;
-    if (!u || !b || offset !== u.got || b.length < 1 || u.got + b.length > u.size) return false;
-    try { writeBytes(u.fd, b); } catch { this.abortUpload(up as string); return false; }
+    if (!u || u.loading || !b || offset !== u.got || b.length < 1 || u.got + b.length > u.size) return false;
+    if (u.writer.error) { this.abortUpload(up as string); return false; }
+    // Everything below happens before the first await, so the next piece sees the new offset
+    u.hash.update(b);
+    u.writer.add(b, u.got);
     u.got += b.length;
     u.at = Date.now();
+    if (u.writer.queued < UPLOAD_QUEUE) return true;
+    try { await u.writer.idle(); } catch { this.abortUpload(up as string); return false; }
     return true;
   }
+  // The desktop does not hand the file over piece by piece through the page: the page gives the path of a file the person picked (taken from the
+  // File itself in the preload, never typed by the page), and it is read here in big blocks, hashed and written as it goes, with no copy through
+  // the renderer. Answers true when the whole file is in; false (and the upload is dropped) when not.
+  async loadUpload(up: unknown, file: unknown): Promise<boolean> {
+    const u = typeof up === 'string' ? this.uploads.get(up) : undefined;
+    if (!u || u.loading || u.got !== 0 || typeof file !== 'string') return false;
+    u.loading = true;
+    const key = up as string;
+    let fh: FileHandle | null = null;
+    try {
+      if ((await regularFileSize(file)) !== u.size) throw new Error('not the file that was picked');
+      fh = await openForRead(file);
+      // The next block is read while this one is hashed and queued for the disk
+      await readBlocksAhead(fh, u.size, LOAD_BLOCK, async b => {
+        if (this.uploads.get(key) !== u) throw new Error('dropped');
+        if (u.writer.error) throw u.writer.error;
+        u.hash.update(b);
+        u.writer.add(b, u.got);
+        u.got += b.length;
+        u.at = Date.now();
+        // The disk is let fall behind by a few blocks, no more
+        if (u.writer.queued >= UPLOAD_QUEUE) await u.writer.idle();
+      });
+      return true;
+    } catch {
+      this.abortUpload(key);
+      return false;
+    } finally {
+      u.loading = false;
+      await fh?.close().catch(() => {});
+    }
+  }
+  // Settings > Developer > File sharing: how each live link is doing (what the transport itself says: round trip, window, packets lost and sent again)
+  linkStats(): GroupLinkStat[] {
+    const out: GroupLinkStat[] = [];
+    for (const g of this.live.values()) {
+      for (const l of g.links.values()) {
+        if (!l.ready || l.socket.destroyed) continue;
+        const s = l.socket as unknown as Record<string, any>;
+        const r = (s.rawStream ?? s._rawStream ?? {}) as Record<string, any>;
+        const num = (v: unknown) => (typeof v === 'number' && Number.isFinite(v) ? v : 0);
+        out.push({
+          group: g.rec.name, name: g.rec.people.members.find(m => m.key === l.key)?.name ?? l.key.slice(0, 8),
+          host: String(r.remoteHost ?? ''), port: num(r.remotePort), mtu: num(r.mtu), rtt: num(r.rtt), cwnd: num(r.cwnd), inflight: num(r.inflight),
+          retransmits: num(r.retransmits), timeouts: num(r.lifetimeRtoCount), recoveries: num(r.fastRecoveries),
+          rx: num(s.rawBytesRead), tx: num(s.rawBytesWritten), queued: num(s.writableLength), sending: l.sending?.size ?? 0
+        });
+      }
+    }
+    return out;
+  }
+  // How much of an upload is in (for the progress bar while loadUpload runs); -1 when there is no such upload
+  uploadProgress(up: unknown): number { const u = typeof up === 'string' ? this.uploads.get(up) : undefined; return u ? u.got : -1; }
   abortUpload(up: string): void {
     const u = this.uploads.get(up);
     if (!u) return;
     this.uploads.delete(up);
-    closeFd(u.fd);
-    removeFile(u.path);
+    void u.writer.close().then(() => { closeFd(u.fd); removeFile(u.path); });
   }
   async endUpload(up: unknown, text = '', re?: unknown): Promise<boolean> {
     const u = typeof up === 'string' ? this.uploads.get(up) : undefined;
     if (!u) return false;
     const id = u.id;
     this.uploads.delete(up as string);
-    closeFd(u.fd);
-    const drop = () => removeFile(u.path);
+    const drop = () => { closeFd(u.fd); removeFile(u.path); };
     const g = this.live.get(id);
-    if (!g || u.got !== u.size) { drop(); return false; }
+    if (!g || u.got !== u.size) { void u.writer.close().then(drop); return false; }
+    // The hash is already known (taken while the pieces came in); only the last writes are waited for
     let h: string;
-    try { h = await sha256File(u.path); } catch { drop(); return false; }
-    if (this.live.get(id) !== g) { drop(); return false; }
+    try { await u.writer.idle(); h = u.hash.digest('hex'); } catch { drop(); return false; }
+    closeFd(u.fd);
+    const gone = () => removeFile(u.path);
+    if (this.live.get(id) !== g) { gone(); return false; }
     // The same file sent before is not kept twice
-    if (this.o.store.hasFile(id, h)) drop();
-    else if (!this.o.store.finishFile(id, u.path, h)) { drop(); return false; }
+    if (this.o.store.hasFile(id, h)) gone();
+    else if (!this.o.store.finishFile(id, u.path, h)) { gone(); return false; }
     return this.post(id, g, cleanGroupText(text), undefined, this.replyTo(id, re), { h, n: u.size, name: u.name, mime: u.mime });
   }
 
@@ -1168,13 +1358,19 @@ export class GroupHub {
     const key = `${id}:${k}`;
     if (this.o.store.hasFile(id, k)) { this.o.onFile?.({ id, h: k, state: 'done', got: m.file.n, total: m.file.n }); return true; }
     if (this.dls.has(key)) return true;
+    // The last try is still putting its bytes on disk: this one starts when that is done
+    const wait = this.closing.get(key);
+    if (wait) { this.o.onFile?.({ id, h: k, state: 'asking', got: 0, total: m.file.n }); void wait.then(() => this.getFile(id, k)); return true; }
     if (!this.o.store.ensureFilesDir(id)) return false;
     const part = this.o.store.partPath(id, k)!;
     let got = this.o.store.partSize(id, k);
     if (got >= m.file.n) { removeFile(part); got = 0; }
     let fd: number;
     try { fd = openForPlaced(part); } catch { return false; }
-    const d: Download = { id, h: k, total: m.file.n, got, fd, plan: new RangePlan(m.file.n, got), srcs: new Map(), probing: null, tried: new Set(), last: 0, checking: false, retries: 0 };
+    // The disk is told to go on at its own pace: when it falls far behind, the links of this download are paused until it has caught up
+    const d: Download = { id, h: k, total: m.file.n, got, fd, writer: new PlacedWriter(fd, undefined, undefined, on => this.press(d, on)), hasher: new PrefixHasher(), paused: new Set(), plan: new RangePlan(m.file.n, got), srcs: new Map(), probing: null, tried: new Set(), last: 0, checking: false, retries: 0 };
+    // What is on disk from before goes into the hash once, in the background, while the rest arrives
+    d.hasher.catchUp(part, got);
     this.dls.set(key, d);
     this.emitFile(d, 'asking');
     this.feed(g, d, 'Nobody who has it is online right now.');
@@ -1223,12 +1419,22 @@ export class GroupHub {
     } else d.tried.add(link.key);
     this.feed(g, d, whyNot);
   }
+  private press(d: Download, on: boolean): void {
+    if (on) for (const l of d.srcs.keys()) { if (!l.socket.destroyed) { l.socket.pause(); d.paused.add(l); } }
+    else { for (const l of d.paused) if (!l.socket.destroyed) l.socket.resume(); d.paused.clear(); }
+  }
   private endDownload(d: Download, state: 'done' | 'failed', error?: string): void {
-    this.dls.delete(`${d.id}:${d.h}`);
+    const key = `${d.id}:${d.h}`;
+    this.dls.delete(key);
     clearTimeout(d.wait);
-    // What is on disk is valid up to here, so a new try goes on from here whatever came after it
-    if (state === 'failed') cutTo(d.fd, d.plan.prefix());
-    closeFd(d.fd);
+    // What is on disk is valid up to here, so a new try goes on from here whatever came after it (cut once everything queued is written)
+    const prefix = d.plan.prefix(), fd = d.fd;
+    d.fd = -1;
+    if (fd >= 0) {
+      const p: Promise<void> = d.writer.close().then(() => { if (state === 'failed') cutTo(fd, prefix); closeFd(fd); }).finally(() => { if (this.closing.get(key) === p) this.closing.delete(key); });
+      this.closing.set(key, p);
+    }
+    this.press(d, false);
     if (state === 'failed') for (const l of d.srcs.keys()) if (!l.socket.destroyed) l.socket.write(frame(DOOR.fileNo, { h: d.h }));
     d.srcs.clear();
     this.emitFile(d, state, error);
@@ -1249,44 +1455,58 @@ export class GroupHub {
     const id = g.rec.id;
     const owner = h ? this.o.store.fileOwner(id, h) : undefined;
     const p = h ? this.o.store.filePath(id, h) : null;
-    if (!h || !owner?.file || !p || !Number.isInteger(off) || off < 0 || off >= owner.file.n || !fileExists(p)) return no();
+    if (!h || !owner?.file || !p || !Number.isInteger(off) || off < 0 || off >= owner.file.n) return no();
     // What I sent is for whoever asks; what someone else sent, only while this device shares pictures and files
     if (owner.author !== this.selfKey && !(groupShare.on && groupShare.images)) return no();
+    // Looked at without blocking the loop (a missing file answers null)
+    const size = await fileSizeAsync(p);
+    if (size == null || size !== owner.file.n) return no();
+    // From off to end (a stretch of the file, when several people send at once); an older client that does not know `end` sends to the end of the file
+    const end = body?.end === undefined ? size : Number(body.end);
+    if (!Number.isInteger(end) || end <= off || end > size) return no();
     const sending = link.sending ?? (link.sending = new Map());
     // A new ask for a file that is being sent (they stopped it and went on): the old one stops, this one goes on from where they say
     const old = sending.get(h);
     if (old) old.stop = true;
     else if (sending.size >= MAX_SENDS) return;
-    let size = 0;
-    try { size = fileSize(p); } catch { return no(); }
-    if (size !== owner.file.n) return no();
-    // From off to end (a stretch of the file, when several people send at once); an older client that does not know `end` sends to the end of the file
-    const end = body?.end === undefined ? size : Number(body.end);
-    if (!Number.isInteger(end) || end <= off || end > size) return no();
     const st = { stop: false };
     sending.set(h, st);
     const hash = unhex(h);
+    const sock = link.socket;
+    const slab = new Slab();
     let fh: FileHandle | null = null;
+    let ahead: Promise<{ bytesRead: number }> | null = null;
     try {
       fh = await openForRead(p);
-      // Read a few chunks at a time (fewer waits on the disk); the stream says when it can take more
-      const buf = Buffer.allocUnsafe(FILE_CHUNK * 16);
-      for (let pos = off; pos < end && !st.stop && !link.socket.destroyed;) {
-        const { bytesRead } = await fh.read(buf, 0, Math.min(buf.length, end - pos), pos);
+      // Two blocks: the next one is read from disk while the last one is on its way, so the disk and the link work side by side
+      const BLOCK = FILE_CHUNK * 32;
+      const bufs = [Buffer.allocUnsafe(BLOCK), Buffer.allocUnsafe(BLOCK)];
+      const readBlock = (at: number, b: Buffer) => fh!.read(b, 0, Math.min(b.length, end - at), at);
+      let pos = off, flip = 0;
+      ahead = readBlock(pos, bufs[0]);
+      while (ahead && !st.stop && !sock.destroyed) {
+        const { bytesRead } = await ahead;
+        ahead = null;
         if (!bytesRead) break;
-        for (let at = 0; at < bytesRead && !st.stop && !link.socket.destroyed; at += FILE_CHUNK) {
-          const part = buf.subarray(at, Math.min(bytesRead, at + FILE_CHUNK));
-          const out = new Uint8Array(48 + part.length);
-          out.set(hash, 0);
-          new DataView(out.buffer).setFloat64(32, pos + at);
-          new DataView(out.buffer).setFloat64(40, size);
-          out.set(part, 48);
-          if (!link.socket.write(rawFrame(DOOR.fileData, out))) await drained(link.socket);
-        }
+        const cur = bufs[flip], blockAt = pos;
         pos += bytesRead;
+        flip ^= 1;
+        if (pos < end) ahead = readBlock(pos, bufs[flip]);
+        for (let at = 0; at < bytesRead && !st.stop && !sock.destroyed; at += FILE_CHUNK) {
+          const n = Math.min(FILE_CHUNK, bytesRead - at);
+          // One allocation and one copy of the data per frame
+          const out = fileDataFrame(DOOR.fileData, hash, blockAt + at, size, cur, at, n, slab);
+          sock.write(out);
+          // The queue is let grow to SEND_HIGH so the link never runs dry; the wait is only for when it is that full
+          if (sock.writableLength > SEND_HIGH) await waitForRoom(sock, () => st.stop);
+        }
       }
     } catch { /* the file went away, or the link did */ }
-    finally { if (sending.get(h) === st) sending.delete(h); await fh?.close().catch(() => {}); }
+    finally {
+      if (sending.get(h) === st) sending.delete(h);
+      await ahead?.catch(() => {});
+      await fh?.close().catch(() => {});
+    }
   }
 
   private onFileData(g: Live, link: Link, payload: Uint8Array): void {
@@ -1301,7 +1521,11 @@ export class GroupHub {
     const r = total === d.total && off >= 0 && off + chunk.length <= total ? d.plan.accept(seg, off, chunk.length) : null;
     if (!r) return this.lostSource(g, d, link, 'The file did not arrive correctly.');
     if (r.take) {
-      try { writeAt(d.fd, chunk.subarray(r.skip, r.skip + r.take), off + r.skip); } catch { return this.endDownload(d, 'failed', 'Could not write the file.'); }
+      // Hashed as it passes (when it is in order) and written in the background; the bytes are not touched again after this
+      const bytes = chunk.subarray(r.skip, r.skip + r.take), at = off + r.skip;
+      d.hasher.feed(at, bytes);
+      d.writer.add(bytes, at);
+      if (d.writer.error) return this.endDownload(d, 'failed', 'Could not write the file.');
       d.got = d.plan.done;
       // This person has the file: the next one may be tried
       if (d.probing === link) { d.probing = null; this.feed(g, d, 'Nobody who has it is online right now.'); }
@@ -1322,10 +1546,14 @@ export class GroupHub {
     if (this.dls.get(`${d.id}:${d.h}`) === d && now - d.last >= 250) { d.last = now; this.emitFile(d, 'loading'); }
   }
   private async finishDownload(g: Live, d: Download): Promise<void> {
-    closeFd(d.fd);
     const part = this.o.store.partPath(d.id, d.h)!;
     let ok = false;
-    try { ok = (await sha256File(part)) === d.h; } catch { /* unreadable */ }
+    try {
+      // Everything queued reaches the disk, then the hash is finished: only what was not seen in order is read back, in big blocks
+      await d.writer.idle();
+      if (d.fd >= 0) { closeFd(d.fd); d.fd = -1; }
+      ok = (await d.hasher.finish(part, d.total)) === d.h;
+    } catch { /* unwritable or unreadable */ }
     if (this.dls.get(`${d.id}:${d.h}`) !== d) return;
     this.dls.delete(`${d.id}:${d.h}`);
     if (!ok || !this.o.store.finishFile(d.id, part, d.h)) {
@@ -1379,7 +1607,7 @@ export class GroupHub {
 
   messages(id: string): P2pGroupMessage[] {
     const g = this.live.get(id);
-    return g ? this.o.store.messages(id).map(m => this.view(id, m)) : [];
+    return g ? this.o.store.messages(id).filter(m => this.shows(g.st, m)).map(m => this.view(id, m)) : [];
   }
 
   private view(id: string, m: GroupMsg): P2pGroupMessage { return viewOf(this.o, m, this.selfKey, id); }
@@ -1453,8 +1681,9 @@ function foldCached(list: readonly RoleEntry[], owner: string): RolesState {
 
 function describe(rec: GroupRecord, msgs: GroupMsg[], selfKey: string, x: Extras): P2pSavedGroup {
   const guessed = x.friends ? guessFriends(x.friends, rec.people.members.filter(m => m.key !== selfKey), x.friendOf) : new Map<string, string>();
+  const st = foldCached(rec.roles ?? [], rec.owner ?? '');
   return {
-    roles: rolesView(foldCached(rec.roles ?? [], rec.owner ?? ''), selfKey),
+    roles: rolesView(st, selfKey),
     id: rec.id,
     name: rec.name,
     createdAt: rec.createdAt,
@@ -1464,8 +1693,9 @@ function describe(rec: GroupRecord, msgs: GroupMsg[], selfKey: string, x: Extras
     }).sort((a, b) => Number(b.self) - Number(a.self) || Number(b.online) - Number(a.online) || a.name.localeCompare(b.name)),
     call: x.call,
     calls: x.calls ?? [],
-    unread: msgs.filter(m => m.author !== selfKey && m.at > rec.readAt).length,
-    lastAt: msgs.at(-1)?.at ?? 0
+    // What is written in a private channel I may not see is not counted
+    unread: msgs.filter(m => m.author !== selfKey && !m.vote && m.at > rec.readAt && mayEnterChannel(st, selfKey, m.ch || HOME_TEXT)).length,
+    lastAt: [...msgs].reverse().find(m => !m.vote)?.at ?? 0
   };
 }
 
@@ -1473,8 +1703,11 @@ function describe(rec: GroupRecord, msgs: GroupMsg[], selfKey: string, x: Extras
 export const idleGroups = (store: GroupStore, selfKey: string, friendOf: (callKey: string) => string | undefined = () => undefined, friendName: (friend: string) => string = () => '', friends?: FriendLine[]): P2pSavedGroup[] =>
   [...store.groups.values()].map(rec => describe(rec, store.messages(rec.id), selfKey, { online: () => false, friendOf, friendName, friends, call: null }));
 
-export const idleMessages = (store: GroupStore, id: string, selfKey: string): P2pGroupMessage[] =>
-  store.messages(id).map(m => ({ id: m.id, author: m.author, name: m.name, text: m.text, at: m.at, mine: m.author === selfKey, ...(m.ch ? { ch: m.ch } : {}), ...(m.edited ? { edited: m.edited } : {}), ...(m.re ? { re: m.re } : {}), ...(m.img && { img: { ...m.img, have: store.hasImg(id, m.img.h) } }), ...(m.file && { file: { ...m.file, have: store.hasFile(id, m.file.h) } }) }));
+export const idleMessages = (store: GroupStore, id: string, selfKey: string): P2pGroupMessage[] => {
+  const rec = store.groups.get(id);
+  const st = foldCached(rec?.roles ?? [], rec?.owner ?? '');
+  return store.messages(id).filter(m => mayEnterChannel(st, selfKey, m.ch || HOME_TEXT)).map(m => ({ id: m.id, author: m.author, name: m.name, text: m.text, at: m.at, mine: m.author === selfKey, ...(m.ch ? { ch: m.ch } : {}), ...(m.edited ? { edited: m.edited } : {}), ...(m.re ? { re: m.re } : {}), ...(m.poll && { poll: m.poll }), ...(m.vote && { vote: m.vote }), ...(m.img && { img: { ...m.img, have: store.hasImg(id, m.img.h) } }), ...(m.file && { file: { ...m.file, have: store.hasFile(id, m.file.h) } }) }));
+};
 
 // Deleting a message of mine while the network is not joined (the groups are only read from disk): it can not be signed or sent now, so it is
 // removed from this device only (its tag has no signature, and nobody is told)
@@ -1486,6 +1719,10 @@ export function idleDelete(store: GroupStore, id: string, msgId: string, selfKey
 // Clearing a chat while the network is not joined: the same, from disk
 export const idleClear = (store: GroupStore, id: string): boolean => { if (!store.groups.has(id)) return false; store.discardAll(id); return true; };
 
+// The id of a member's vote in a poll: made from the group, the poll and the voter, so a member has one vote per poll and a new vote is an edit of it
+export const voteId = (groupId: string, pollId: string, author: string): string =>
+  createHash('sha256').update(`libertad/group/vote/v1\n${groupId}\n${pollId}\n${author}`).digest('hex').slice(0, 16);
+
 function viewOf(o: HubOptions, m: GroupMsg, selfKey: string, groupId?: string): P2pGroupMessage {
   const friend = m.author === selfKey ? undefined : o.friendOfCallKey(m.author);
   return {
@@ -1493,6 +1730,8 @@ function viewOf(o: HubOptions, m: GroupMsg, selfKey: string, groupId?: string): 
     ...(m.ch ? { ch: m.ch } : {}),
     ...(m.edited ? { edited: m.edited } : {}),
     ...(m.re ? { re: m.re } : {}),
+    ...(m.poll && { poll: m.poll }),
+    ...(m.vote && { vote: m.vote }),
     ...(m.img && { img: { ...m.img, have: groupId ? o.store.hasImg(groupId, m.img.h) : false } }),
     ...(m.file && { file: { ...m.file, have: groupId ? o.store.hasFile(groupId, m.file.h) : false } })
   };

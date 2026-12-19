@@ -358,6 +358,13 @@
     <output for="a-round">{store.settings.roundness}%</output>
   </div>
 {/if}
+<div class="hrow">
+  <label class="check rounded">
+    <input type="checkbox" checked={store.settings.streamLite} onchange={e => { store.settings.streamLite = e.currentTarget.checked; store.saveSettings(); }} />
+    Simplify the look while streaming
+  </label>
+  <Help>While you share or watch a screen, or run a Watch Together stream, the blur behind panels is off and GIF and video backgrounds stand still. A blurred panel over a moving picture is drawn again for every frame, on the same graphics chip that decodes the stream. Everything comes back when the stream ends; your transparency, blur and background settings are not changed.</Help>
+</div>
 {/if}
 
 <style>

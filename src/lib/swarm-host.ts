@@ -1,14 +1,16 @@
-// The sharer's side of a swarm: one encoder (frame-hub.ts), the sharer's swarm node, who is admitted and in what role, and the
-// roster. share.svelte.ts owns the connections to the seeds and the signaling; this class holds the decisions.
+// The sharer's side of a swarm: one encoder (frame-hub.ts) and the sharer's swarm node, which run in an engine of their own (a
+// worker: swarm-engine.ts), who is admitted and in what role, and the roster. share.svelte.ts owns the connections to the seeds and
+// the signaling; this class holds the decisions.
 // NOT TESTED in a running app. The decisions themselves (seats.ts, swarm-roster.ts, swarm.ts) are unit tested.
-import { SwarmNode, type Link } from '../core/swarm.ts';
-import { newStreamKey, randomStreamId, type StreamKey } from '../core/swarm-auth.ts';
+import type { PageLink } from '../core/node-bridge.ts';
+import { EngineHandle } from './swarm-engine.ts';
 import { limits, admitLayer, seedCount, reportInterval, type PeerInfo, type Admit } from '../core/seats.ts';
 import { assignRoles, rosterOf, encodeRoster, b64, type Roster, type ViewerInfo } from '../core/swarm-roster.ts';
 import type { Encoding } from '../core/swarm-caps.ts';
-import { FrameHub, probeHub, probeReason, type HubShape } from './frame-hub.ts';
+import type { Alg } from '../core/swarm-auth.ts';
+import type { HubShape } from './frame-hub.ts';
 import { AudioSender } from './swarm-audio.ts';
-import { NO_DEP } from '../core/swarm-frames.ts';
+import { NO_DEP, SMALL_PIECE } from '../core/swarm-frames.ts';
 
 export type Decision = 'seed' | 'member' | 'wait' | 'full';
 
@@ -33,17 +35,17 @@ export interface HostDeps {
 export const LAYER_SHARE = [0.5, 0.75, 1];
 
 export class SwarmHost {
-  // set right after construction: the node and the hub need each other (keyframe requests one way, frames the other)
-  node!: SwarmNode;
-  readonly hub: FrameHub;
+  // The encoder and the node, in their engine (a worker where there is one); the page's side of the node is engine.client
+  readonly engine: EngineHandle;
   readonly enc: Encoding;
-  readonly streamId = randomStreamId();
-  private key: StreamKey;
+  // The pieces of this stream are small (core/swarm-frames.ts SMALL_PIECE): only viewers that say they read that are put on it
+  readonly small = true;
+  readonly streamId: Uint8Array;
+  private key: { alg: Alg; publicKey: Uint8Array };
   private deps: HostDeps;
   private recs = new Map<number, Rec>();
   // viewers the sharer could not connect to: never made seeds
   private noSeed = new Set<number>();
-  nextId = 0;
   audio!: AudioSender;
 
   // The sound of the share: its track (null when there is none). It goes to the seeds like the picture.
@@ -59,43 +61,41 @@ export class SwarmHost {
   private lastCodec = '';
   private closed = false;
 
-  private constructor(key: StreamKey, hub: FrameHub, enc: Encoding, rateBps: number, deps: HostDeps) {
-    this.key = key; this.hub = hub; this.enc = enc; this.rateBps = rateBps; this.deps = deps;
-    this.codec = hub.stats().codec;
+  private constructor(engine: EngineHandle, ready: { streamId: Uint8Array; alg: Alg; pub: Uint8Array }, enc: Encoding, codec: string, rateBps: number, deps: HostDeps) {
+    this.engine = engine; this.streamId = ready.streamId; this.key = { alg: ready.alg, publicKey: ready.pub };
+    this.enc = enc; this.rateBps = rateBps; this.deps = deps; this.codec = codec;
   }
 
   // Null when this device cannot encode for a swarm (no WebCodecs encoder, no track processor)
   // Why the last start gave null (for the stats overlay)
   static whyNot = '';
   static async start(track: MediaStreamTrack, shape: HubShape, order: Encoding[], deps: HostDeps): Promise<SwarmHost | null> {
-    const probe = await probeHub(order, shape);
-    if (!probe) { SwarmHost.whyNot = probeReason(); return null; }
-    SwarmHost.whyNot = '';
-    const key = await newStreamKey();
-    let host!: SwarmHost;
-    const nodeRef: { n: SwarmNode | null } = { n: null };
-    const hub = new FrameHub(probe, shape, track, f => { void nodeRef.n?.publish(f); });
-    host = new SwarmHost(key, hub, probe.enc, shape.bitrate, deps);
-    const node = new SwarmNode({
-      now: () => Date.now(), streamId: host.streamId, key, epoch: 1, rho: 1.25,
-      requestEncoderKey: () => hub.keyFrame(),
-      onDrop: id => host.remove(id),
-      onStrike: () => { /* the sharer's own links are its seeds; their misbehavior is dropped by the node */ }
+    let host: SwarmHost | null = null;
+    // The encoder is chosen (the trial encodes of the probe), the node is made, and the frames are cut, signed and handed to the
+    // seeds in the engine; none of it is on the page's thread
+    const engine = EngineHandle.start({ role: 'host', rho: 1.25, pieceSize: SMALL_PIECE }, { order, shape, track }, {
+      onDrop: id => host?.remove(id),
+      onStrike: () => { /* the sharer's own links are its seeds; their misbehavior is dropped by the node */ },
+      onOverload: why => deps.onOverload(why)
     });
-    host.node = node;
-    nodeRef.n = node;
-    // Picture and sound share one numbering (the replay window and the frame cache work on it)
-    hub.alloc = () => host.nextId++;
-    host.audio = new AudioSender((pack, ts) => { void host.node.publish({ id: host.nextId++, key: false, layer: 0, ts, dep: NO_DEP, data: pack, audio: true }); });
-    hub.onOverload = why => deps.onOverload(why);
-    host.timer = setInterval(() => host.tick(), 50);
+    const ready = await engine.client.whenReady();
+    const info = engine.info;
+    if (!ready || !info) {
+      SwarmHost.whyNot = engine.client.failed || 'no encoder';
+      engine.close();
+      return null;
+    }
+    SwarmHost.whyNot = '';
+    host = new SwarmHost(engine, ready, info.enc, info.codec, shape.bitrate, deps);
+    // Picture and sound share one numbering (the replay window and the frame cache work on it): the engine gives the numbers
+    host.audio = new AudioSender((pack, ts) => { engine.client.publishAudio({ key: false, layer: 0, ts, dep: NO_DEP, data: pack }); });
+    host.timer = setInterval(() => host!.tick(), 50);
     return host;
   }
 
   private tick(): void {
     if (this.closed) return;
-    this.node.tick();
-    const c = this.hub.stats().codec;
+    const c = this.engine.hubStats()?.codec ?? this.codec;
     if (c !== this.lastCodec) { this.lastCodec = c; this.codec = c; this.dirty = true; }
     // a roster on change (at most once a second) and a snapshot every 5 seconds
     const now = Date.now();
@@ -156,10 +156,10 @@ export class SwarmHost {
   }
 
   // The direct connection of a seed came up: it is a link of the sharer's node
-  linkSeed(id: number, link: Link): void {
+  linkSeed(id: number, link: PageLink): void {
     const rec = this.recs.get(id);
     if (!rec) return;
-    this.node.addLink(link, rec.cap);
+    this.engine.client.addLink(id, link, rec.cap);
   }
 
   // The sharer cannot reach this viewer directly (CGNAT, a firewall): it stays in the swarm as an ordinary member and is
@@ -167,7 +167,7 @@ export class SwarmHost {
   demote(id: number): boolean {
     const rec = this.recs.get(id);
     if (!rec) return false;
-    this.node.removeLink(id);
+    this.engine.client.removeLink(id);
     rec.direct = false;
     this.noSeed.add(id);
     this.dirty = true;
@@ -178,7 +178,7 @@ export class SwarmHost {
 
   remove(id: number): void {
     this.noSeed.delete(id);
-    this.node.removeLink(id);
+    this.engine.client.removeLink(id);
     if (this.recs.delete(id)) this.dirty = true;
     this.struck.delete(id);
   }
@@ -234,20 +234,24 @@ export class SwarmHost {
 
   private names(ids: number[]): string { return ids.map(id => this.deps.name?.(id) || `user ${id}`).join(', '); }
 
-  setIdle(idle: boolean): void { this.hub.setMaxFps(idle ? 1 : this.hub.fullFps); }
+  setIdle(idle: boolean): void { this.engine.setIdle(idle); }
 
   rows(): [string, string][] {
-    const h = this.hub.stats();
-    const n = this.node.stats;
+    const i = this.engine.info;
+    // the encoder's numbers as the engine last reported them (every quarter second); before the first, what it chose
+    const h = this.engine.hubStats() ?? { codec: this.codec, layers: i?.layers ?? false, hw: i?.hw ?? false, why: i?.why ?? '', kbit: 0, fps: 0, capFps: 0, encodeMs: 0, step: null, stepDowns: 0, stepUps: 0, keys: 0, keyAvgKB: 0, keyMaxKB: 0 };
+    const n = this.engine.client.stats;
     return [
-      ['Video', `${this.enc.toUpperCase()} (${h.codec}), encoded once${h.layers ? ', 3 layers' : ''}`],
+      ['Video', `${this.enc.toUpperCase()} (${h.codec}) ${h.hw ? 'on the graphics card' : 'on the processor'}, encoded once${h.layers ? ', 3 layers' : ''}`],
+      ['Engine', this.engine.where === 'worker' ? 'in a worker (the page\'s thread is free of encoding, signing and piece checks)' : 'on the page (no worker available)'],
+      ...(h.why ? [['Encoder choice', h.why] as [string, string]] : []),
       ['Video bitrate', `${h.kbit} kbit/s at ${h.fps} fps`],
       ['Viewers in the swarm', `${this.recs.size} (${this.directCount} fed directly)`],
       ['Sound', this.audio.active ? `${this.audio.kbit} kbit/s, Opus, sent like the picture` : 'none'],
       ['Sent to seeds', `${Math.round(n.bytesOut / 1000)} kB`],
       ['Seeds (fed directly)', this.names([...this.recs.values()].filter(r => r.direct).map(r => r.id)) || 'none'],
       ...(this.noSeed.size ? [['Direct connection failed', `${this.names([...this.noSeed].filter(id => this.recs.has(id)))}, fed by other viewers`] as [string, string]] : []),
-      ...(h.step ? [['Encoder stepped down', h.step] as [string, string]] : [])
+      ...(h.stepDowns || h.stepUps ? [['Encoder adaptation', `${h.step ? `lowered: ${h.step}` : 'back at the full rate'}; ${h.stepDowns} steps down, ${h.stepUps} back up`] as [string, string]] : [])
     ];
   }
 
@@ -256,8 +260,7 @@ export class SwarmHost {
     this.closed = true;
     clearInterval(this.timer);
     this.audio.stop();
-    this.hub.close();
-    this.node.close();
+    this.engine.close();
     this.recs.clear();
   }
 }

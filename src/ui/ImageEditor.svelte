@@ -35,6 +35,8 @@
   let darkness = $state(0);
   let blur = $state(0);
   let crop = $state<Crop>({ ...FULL });
+  // With a Size slider: how much of the largest size the result gets (percent)
+  let sizePct = $state(100);
 
   let bmp: ImageBitmap | null = null;
   // The picture cut down for the preview, so sliders stay quick with a large picture
@@ -58,7 +60,7 @@
       busy = false;
       progress = 0;
       gifError = '';
-      rotation = 0; flipH = false; flipV = false; darkness = 0; blur = 0;
+      rotation = 0; flipH = false; flipV = false; darkness = 0; blur = 0; sizePct = 100;
       crop = { ...FULL };
     });
     if (!r) return;
@@ -93,7 +95,8 @@
     untrack(() => { crop = squareCrop(); });
   });
 
-  const params = $derived<EditParams>({ rotation, flipH, flipV, crop, darkness: req?.effects ? darkness : 0, blur: req?.effects ? blur : 0 });
+  // A sticker keeps what is see-through in it (not a GIF: its frames are drawn on the background)
+  const params = $derived<EditParams>({ rotation, flipH, flipV, crop, darkness: req?.effects ? darkness : 0, blur: req?.effects ? blur : 0, ...(req?.plain && req.file.type !== 'image/gif' && { clear: true }) });
 
   // Where the turned picture sits on the stage
   const disp = $derived.by(() => {
@@ -248,11 +251,13 @@
 
   function reset() {
     gifError = '';
-    rotation = 0; flipH = false; flipV = false; darkness = 0; blur = 0;
+    rotation = 0; flipH = false; flipV = false; darkness = 0; blur = 0; sizePct = 100;
     crop = req?.square ? squareCrop() : { ...FULL };
   }
   const isGif = $derived(req?.file.type === 'image/gif');
-  const changed = $derived(!isUnchanged({ rotation, flipH, flipV, crop, darkness: req?.effects ? darkness : 0, blur: req?.effects ? blur : 0 }));
+  // The longest side the result may have: the Size slider's share of its top size (the picture is never made bigger than it is, see renderFile)
+  const side = $derived(req?.resize ? Math.max(32, Math.round(req.resize.max * sizePct / 100)) : 0);
+  const changed = $derived(!isUnchanged({ rotation, flipH, flipV, crop, darkness: req?.effects ? darkness : 0, blur: req?.effects ? blur : 0 }) || (!!req?.resize && sizePct < 100));
 
   // ─── Done ───
   async function done() {
@@ -268,12 +273,12 @@
       // A GIF that was changed is made frame by frame, so it keeps moving; one with size limits is always made again.
       let file: File | null;
       if (isGif) {
-        if (!changed && !(r.gif && canEditGif())) file = r.file;
+        if (!changed && !((r.gif || r.resize) && canEditGif())) file = r.file;
         else {
-          file = await renderGif(r.file, params, p => (progress = p), r.gif);
+          file = await renderGif(r.file, params, p => (progress = p), r.resize ? r.resize.gif(side) : r.gif);
           if (!file) { gifError = 'This GIF could not be edited. Press Reset and Done to use it as it is.'; return; }
         }
-      } else file = changed ? await renderFile(bmp, params, r.effects ? 1280 : 2560) : r.file;
+      } else file = changed ? await renderFile(bmp, params, r.resize ? side : r.effects ? 1280 : 2560, r.plain ? 'image/webp' : 'image/jpeg') : r.file;
       if (!file) { failed = true; return; }
       imageEditor.close({ file, ...(scope && { scope }), ...(bgTarget && { target: bgTarget, appScope: appPanel }) });
     } finally {
@@ -344,7 +349,7 @@
         </div>
 
         <div class="sliders">
-          {#if !req.cropOnly}
+          {#if !req.cropOnly && !req.plain}
             <div class="flips">
               <button class="btn icon" class:on={flipH} title="Mirror horizontally" aria-label="Mirror horizontally" aria-pressed={flipH} onclick={() => (flipH = !flipH)}><Icon name="flip-h" size={18} /></button>
               <button class="btn icon" class:on={flipV} title="Mirror vertically" aria-label="Mirror vertically" aria-pressed={flipV} onclick={() => (flipV = !flipV)}><Icon name="flip-v" size={18} /></button>
@@ -352,6 +357,12 @@
             <label for="ie-rot">Rotation
               <input id="ie-rot" type="range" min="0" max="360" step="1" bind:value={rotation} ondblclick={() => (rotation = 0)} />
               <output>{rotation}°</output>
+            </label>
+          {/if}
+          {#if req.resize}
+            <label for="ie-size">Size
+              <input id="ie-size" type="range" min="10" max="100" step="1" bind:value={sizePct} ondblclick={() => (sizePct = 100)} />
+              <output>{side} px</output>
             </label>
           {/if}
           {#if req.effects}

@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { onDestroy } from 'svelte';
   import Help from './Help.svelte';
   import Dropdown from './Dropdown.svelte';
   import Modal from './Modal.svelte';
@@ -57,17 +58,16 @@
     try { await desktop!.system.setAutoUpdate(autoUpdate); }
     catch (e) { autoUpdate = !autoUpdate; updMsg = `Could not save: ${(e as Error).message}`; }
   }
+  // Checks, and when there is an update, opens the update window (with its Changelog button) to ask before anything is downloaded
   async function updateNow() {
     updBusy = true; updMsg = 'Checking for updates...';
-    const off = desktop!.update.onProgress((done, total) => { updMsg = total ? `Downloading... ${Math.round(done / total * 100)}%` : 'Downloading...'; });
     try {
       const u = await desktop!.update.check();
       if (!u.available) { updMsg = `Libertad ${u.current} is up to date.`; return; }
-      updMsg = `Found ${u.latest}. Downloading...`;
-      await desktop!.update.install();
-      updMsg = u.kind === 'windows' ? 'The installer is open; follow it to finish.' : u.kind === 'manual' ? 'Opened the download page.' : 'Updated. Restarting...';
-    } catch (e) { updMsg = `Update failed: ${(e as Error).message.replace(/^Error invoking remote method '[^']+': (Error: )?/, '')}`; }
-    finally { off(); updBusy = false; }
+      updMsg = `Libertad ${u.latest} is available.`;
+      window.dispatchEvent(new CustomEvent('libertad:update-found', { detail: { current: u.current, latest: u.latest, kind: u.kind, size: u.size, name: u.name, body: u.body } }));
+    } catch (e) { updMsg = `Update check failed: ${(e as Error).message.replace(/^Error invoking remote method '[^']+': (Error: )?/, '')}`; }
+    finally { updBusy = false; }
   }
   let startup = $state(false);
   let startupError = $state('');
@@ -122,6 +122,8 @@
     { id: 'addons', label: 'Add-Ons', icon: 'plus', subs: [] }
   ]);
   const activeSuper = $derived(supers.find(g => g.subs.length ? g.subs.some(x => x.id === tab) : g.id === tab));
+  // The Developer Menu is heavy, so it only stays on while Settings is open: leaving Settings turns it off again (and it is off at every start)
+  onDestroy(() => { if (s.developerMenu) { s.developerMenu = false; store.saveSettings(); } });
   // Turned off (or never on) while the tab is asked for: back to System
   $effect(() => { if (tab === 'developer' && !((desktop || isAndroid()) && s.developerMenu)) tab = 'system'; });
   // Identities not available here (a browser without the native side): the first tab
@@ -212,7 +214,8 @@
       <div class="row kept">
         <label class="check first"><input type="checkbox" bind:checked={autoUpdate} onchange={setAutoUpdate} /> Auto update</label>
         <button class="btn" disabled={updBusy} onclick={updateNow}>Update</button>
-        <Help>Checks GitHub when Libertad starts (it compares the release file's checksum with yours) and asks before downloading it. The Update button checks and installs right away.</Help>
+        <button class="btn" onclick={() => window.dispatchEvent(new CustomEvent('libertad:downgrade-open'))}>Downgrade</button>
+        <Help>Checks GitHub when Libertad starts (it compares the release file's checksum with yours) and asks before downloading it. The Update button checks the same way and shows the update window, with its changelog, before anything is installed. Downgrade lists the older releases on GitHub so you can go back to one.</Help>
       </div>
       {#if updMsg}<p class="help">{updMsg}</p>{/if}
     {/if}

@@ -11,6 +11,9 @@ export const options = {
   target: 'node22',
   external: ['electron'],
   sourcemap: true,
+  // Smaller to parse at every start; keepNames leaves function and class names as written (errors, logs)
+  minify: true,
+  keepNames: true,
   logLevel: 'info'
 };
 

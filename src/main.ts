@@ -11,6 +11,7 @@ import App from './App.svelte';
 import './themes.css';
 import './rounded.css';
 import './glass.css';
+import './stream-lite.css';
 import { startTray } from './lib/tray.svelte.ts';
 import { startTextMenu } from './lib/text-menu.ts';
 import { startShortcuts } from './lib/shortcuts.svelte.ts';
@@ -26,6 +27,15 @@ startShortcuts();
 startTextMenu();
 startHints();
 serverStatus.start();
-youtubeAccount.refresh();
 startBackground();
-p2p.boot();
+// The account check and the friend network start right after the first frame is on screen, so they do not delay it.
+// The timer covers a window that starts hidden and draws no frame.
+let later = false;
+const afterPaint = () => {
+  if (later) return;
+  later = true;
+  youtubeAccount.refresh();
+  p2p.boot();
+};
+requestAnimationFrame(() => setTimeout(afterPaint));
+setTimeout(afterPaint, 500);

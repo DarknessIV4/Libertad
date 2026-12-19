@@ -32,6 +32,10 @@ export interface EditOptions {
   cropOnly?: boolean;
   // For a GIF that is made again: how big it may get (always made again with this, even when unchanged)
   gif?: GifOptions;
+  // Only the crop and the size: no turning or mirroring, no darkness or blur (a sticker)
+  plain?: boolean;
+  // A Size slider (the longest side of the result, never made bigger than the picture is): `max` px at the top, and the GIF limits for a given side
+  resize?: { max: number; gif: (side: number) => GifOptions };
 }
 export interface EditResult {
   // The picture as it was when nothing was changed, else the edited one

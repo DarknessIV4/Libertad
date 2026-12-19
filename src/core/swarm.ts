@@ -7,7 +7,7 @@
 // Scheduling follows the research the spec cites: each peer sends the newest piece a random neighbor lacks, up to what its
 // budget allows (random-useful, latest-useful). The sharer sends each piece to about `rho` of its links (its seeds).
 import {
-  T_MANIFEST, T_PIECE, T_PARITY, T_HAVE, T_REQ, T_KEYREQ, T_REPORT, T_BYE, FLAG_KEY, FLAG_AUDIO, NO_DEP, MAX_LAYERS, PARITY_GROUP, PIECE_PAYLOAD,
+  T_MANIFEST, T_PIECE, T_PARITY, T_HAVE, T_REQ, T_KEYREQ, T_REPORT, T_BYE, FLAG_KEY, FLAG_AUDIO, NO_DEP, MAX_LAYERS, parityGroupOf, PIECE_PAYLOAD, pieceLengthOf,
   messageType, parseManifest, parsePiece, parseParity, parseHave, parseReq, parseReport,
   encodePiece, encodeParity, encodeHave, encodeReq, encodeReport, keyRequest, bye, xorParity, repairOne, type Manifest
 } from './swarm-frames.ts';
@@ -18,6 +18,9 @@ export interface Link {
   send(bytes: Uint8Array): void;
   // bytes waiting to be sent on this link
   buffered(): number;
+  // optional: the transport calls back when what waits on this link has gone down (an RTCDataChannel's bufferedamountlow); the node
+  // then sends what it held back for this link. Without it the held pieces go out on the next tick.
+  onLow?(cb: () => void): void;
 }
 
 export interface Frame { id: number; key: boolean; layer: number; ts: number; dep: number; data: Uint8Array; audio?: boolean }
@@ -47,6 +50,9 @@ export interface NodeOptions {
   rand?: () => number;
   // a cached GOP older than this is not served to a newcomer (a fresh keyframe is asked for instead)
   maxGopMs?: number;
+  // The sharer: the bytes of a piece (core/swarm-frames.ts SMALL_PIECE). Left out it is PIECE_PAYLOAD, the size version 1 streams have.
+  // Viewers do not need it: every manifest names the size of its frame's pieces.
+  pieceSize?: number;
   // limits
   maxCacheBytes?: number;
   maxCacheMs?: number;
@@ -76,7 +82,24 @@ interface LinkState {
   receivedAt: number;
   // bytes received on this link, for the stats
   inTotal: number;
+  // The sharer's pieces that did not fit into the link's buffer: sent as it empties, base layer and keyframes first (pushFromSharer)
+  hold: { hi: Held[]; lo: Held[]; bytes: number };
+  // when each piece was put on this link (the sharer's pushes), to tell a lost piece from one still in the link's buffer
+  sentAt: Map<number, number>;
+  // What schedule() has finished with, so that a frame of a thousand small pieces is not looked through again for every piece that
+  // arrives: per frame the first piece that was not yet sent to this link (all before it are sent or the neighbor has them), and
+  // the frames that are sent whole, parity included
+  cursor: Map<number, number>;
+  done: Set<number>;
 }
+
+interface Held { bytes: Uint8Array; at: number; frameId: number; idx: number }
+
+// A link that is full is not skipped (that loses the rest of a keyframe, which the viewers then have to ask for piece by piece):
+// the pieces wait for it, up to this much, and for this long. Past that long the frame is given up by the viewers anyway.
+const HOLD_MAX_BYTES = 2 * 1024 * 1024;
+const HOLD_AGE_HI_MS = 1000;
+const HOLD_AGE_LO_MS = 400;
 
 interface FrameState {
   manifest: Manifest;
@@ -89,16 +112,30 @@ interface FrameState {
   bytes: number;
   asks: number;
   lastAsk: number;
+  // when a piece of it last arrived: a frame whose pieces are still coming is not asked about
+  lastPiece: number;
 }
 
-const unit = (frameId: number, index: number) => frameId * 1024 + index;
-const PARITY_BASE = 512;
+// A frame of 8 MB in pieces of 512 bytes has 16384 of them, and the parity pieces are numbered from PARITY_BASE
+const UNIT = 65536;
+const unit = (frameId: number, index: number) => frameId * UNIT + index;
+const frameOfUnit = (u: number) => Math.floor(u / UNIT);
+const PARITY_BASE = 32768;
+// A manifest longer than one packet is sent twice (a lost packet loses the manifest, and without it the frame is lost)
+const MANIFEST_TWICE = 1100;
+// What one neighbor may send in a second: the byte budget is the real limit (16 MB/s is 14000 pieces of 1100 bytes)
+const INBOUND_PIECES = 16_000;
 export const PARITY_MIN = 4;
 
 export class SwarmNode {
   private o: Required<Pick<NodeOptions, 'now' | 'streamId' | 'rand'>> & NodeOptions;
   private links = new Map<number, LinkState>();
   private frames = new Map<number, FrameState>();
+  // The ids of the frames that have a piece (or are whole), oldest first: what schedule() works through
+  private live: number[] = [];
+  private liveSet = new Set<number>();
+  // Manifests asked for after their pieces came without one
+  private manifestAsks = new Map<number, { n: number; at: number }>();
   private bytes = 0;
   private buf = new PieceBuffer(2 * 1024 * 1024, 300);
   private strikes = new Strikes();
@@ -119,7 +156,7 @@ export class SwarmNode {
   private lastReport = 0;
   private wantLayer = MAX_LAYERS - 1;
   private closed = false;
-  readonly stats = { bytesIn: 0, bytesOut: 0, dupPieces: 0, badPieces: 0, badManifests: 0, repaired: 0, requested: 0, keyAsks: 0, encoderKeys: 0, delivered: 0, dropped: 0, gopServed: 0 };
+  readonly stats = { bytesIn: 0, bytesOut: 0, dupPieces: 0, badPieces: 0, badManifests: 0, repaired: 0, requested: 0, keyAsks: 0, encoderKeys: 0, delivered: 0, dropped: 0, gopServed: 0, held: 0, heldDropped: 0 };
   // per second, for the report
   private mark = { lost: 0, got: 0 };
 
@@ -148,8 +185,10 @@ export class SwarmNode {
     if (this.closed || this.banned.has(link.id)) return false;
     this.links.set(link.id, {
       link, ceiling: MAX_LAYERS - 1, cap, has: new Set(), sentManifest: new Set(), gopFrom: null, gopTo: -1, lastGopAt: -1e9,
-      inbound: { at: this.now, pieces: 0, bytes: 0, struck: false }, completeIds: new Set(), lastHave: '', receivedAt: -1e9, inTotal: 0
+      inbound: { at: this.now, pieces: 0, bytes: 0, struck: false }, completeIds: new Set(), lastHave: '', receivedAt: -1e9, inTotal: 0,
+      hold: { hi: [], lo: [], bytes: 0 }, sentAt: new Map(), cursor: new Map(), done: new Set()
     });
+    link.onLow?.(() => this.sendHeld(link.id));
     // A link set up while we hold frames: the neighbor is brought up from our last keyframe when it asks, or by the schedule
     return true;
   }
@@ -186,36 +225,79 @@ export class SwarmNode {
     const key = this.o.key;
     if (!key || this.closed) return;
     const flags = (f.key ? FLAG_KEY : 0) | (f.audio ? FLAG_AUDIO : 0);
-    const { manifest, pieces } = await signFrame(key, { streamId: this.o.streamId, epoch: this.o.epoch ?? 1, frameId: f.id, layer: f.layer, flags, ts: f.ts, dep: f.dep }, f.data);
+    const { manifest, pieces } = await signFrame(key, { streamId: this.o.streamId, epoch: this.o.epoch ?? 1, frameId: f.id, layer: f.layer, flags, ts: f.ts, dep: f.dep, pieceSize: this.o.pieceSize ?? PIECE_PAYLOAD }, f.data);
     const parsed = parseManifestBytes(manifest);
     if (!parsed) return;
-    const fs: FrameState = { manifest: parsed, manifestBytes: manifest, pieces: pieces.map(p => p.slice()), parity: new Map(), got: pieces.length, complete: true, at: this.now, bytes: f.data.length, asks: 0, lastAsk: 0 };
+    const fs: FrameState = { manifest: parsed, manifestBytes: manifest, pieces: pieces.map(p => p.slice()), parity: new Map(), got: pieces.length, complete: true, at: this.now, bytes: f.data.length, asks: 0, lastAsk: 0, lastPiece: this.now };
     // A parity piece is as big as the biggest piece of its group, so for a frame of one or two pieces it would cost as much as
     // the frame. Small frames are repaired by asking a neighbor; parity is for frames of PARITY_MIN pieces and more.
-    if (pieces.length >= PARITY_MIN) for (let g = 0; g * PARITY_GROUP < pieces.length; g++) fs.parity.set(g, xorParity(fs.pieces.slice(g * PARITY_GROUP, (g + 1) * PARITY_GROUP) as Uint8Array[]));
+    const pg = parityGroupOf(parsed.pieceSize);
+    if (pieces.length >= PARITY_MIN) for (let g = 0; g * pg < pieces.length; g++) fs.parity.set(g, xorParity(fs.pieces.slice(g * pg, (g + 1) * pg) as Uint8Array[]));
     this.store(f.id, fs, f.key);
     this.pushFromSharer(f.id, fs);
   }
 
   private pushFromSharer(id: number, fs: FrameState): void {
     const layer = fs.manifest.layer;
+    const key = (fs.manifest.flags & FLAG_KEY) !== 0;
     const eligible = [...this.links.values()].filter(st => this.eff(st) >= layer);
     for (const st of eligible) { this.send(st, fs.manifestBytes); st.sentManifest.add(id); }
-    const rho = this.o.rho ?? 1.25;
+    // A keyframe that is lost breaks the chain of every viewer and costs another keyframe, so it gets a second copy where there is a
+    // second link; the base layer and keyframes also go out first when a link is full
+    const base = this.o.rho ?? 1.25;
+    const rho = key ? Math.max(base, 2) : base;
+    const hi = key || layer === 0;
     const units: { idx: number; bytes: Uint8Array }[] = [];
     fs.pieces.forEach((p, i) => units.push({ idx: i, bytes: encodePiece({ streamId: this.o.streamId, frameId: id, index: i, count: fs.pieces.length, layer, data: p! }) }));
     for (const [g, p] of fs.parity) units.push({ idx: PARITY_BASE + g, bytes: encodeParity({ frameId: id, group: g, data: p }) });
     for (const u of units) {
       const copies = Math.floor(rho) + (this.o.rand() < rho - Math.floor(rho) ? 1 : 0);
-      // links with the least waiting first, so a clogged seed is skipped rather than made later
-      const order = shuffle(eligible, this.o.rand).sort((a, b) => a.link.buffered() - b.link.buffered());
-      let sent = 0;
+      // links with the least waiting first (what is held back counts as waiting)
+      const order = shuffle(eligible, this.o.rand).sort((a, b) => a.link.buffered() + a.hold.bytes - (b.link.buffered() + b.hold.bytes));
+      const used = new Set<LinkState>();
       for (const st of order) {
-        if (sent >= copies) break;
-        if (st.link.buffered() > this.high()) continue;
+        if (used.size >= copies) break;
+        // Not while something is held back: it would go past what is waiting
+        if (st.hold.bytes === 0 && st.link.buffered() <= this.high()) { this.send(st, u.bytes); st.has.add(unit(id, u.idx)); st.sentAt.set(unit(id, u.idx), this.now); used.add(st); }
+      }
+      // Every piece has to go somewhere: no link had room, so it waits for the emptiest one. (Extra copies are not held: they are
+      // only worth sending where there is room.)
+      if (!used.size) for (const st of order) if (this.hold(st, u, id, hi)) { st.has.add(unit(id, u.idx)); break; }
+    }
+    // A manifest of more than one packet (a keyframe: a hash for each of hundreds of pieces) is lost with any of its packets, so
+    // it follows the pieces once more; the neighbor takes the second as a repeat of the first
+    if (fs.manifestBytes.length > MANIFEST_TWICE) for (const st of eligible) this.send(st, fs.manifestBytes);
+  }
+
+  private hold(st: LinkState, u: { idx: number; bytes: Uint8Array }, frameId: number, hi: boolean): boolean {
+    const h = st.hold;
+    if (h.bytes + u.bytes.length > HOLD_MAX_BYTES) { this.stats.heldDropped++; return false; }
+    (hi ? h.hi : h.lo).push({ bytes: u.bytes, at: this.now, frameId, idx: u.idx });
+    h.bytes += u.bytes.length;
+    this.stats.held++;
+    return true;
+  }
+
+  // Sends what was held back for this link, while it has room: the base layer and keyframes first. What waited so long that its frame
+  // is given up anyway is let go.
+  sendHeld(id: number): void {
+    const st = this.links.get(id);
+    if (st && !this.closed) this.drainLink(st);
+  }
+
+  private drainLink(st: LinkState): void {
+    const h = st.hold;
+    if (!h.bytes) return;
+    const now = this.now;
+    for (const q of [h.hi, h.lo]) {
+      const limit = q === h.hi ? HOLD_AGE_HI_MS : HOLD_AGE_LO_MS;
+      while (q.length) {
+        if (st.link.buffered() > this.high()) return;
+        const u = q.shift()!;
+        h.bytes -= u.bytes.length;
+        if (now - u.at > limit) { this.stats.heldDropped++; st.has.delete(unit(u.frameId, u.idx)); st.cursor.delete(u.frameId); st.done.delete(u.frameId); continue; }
         this.send(st, u.bytes);
-        st.has.add(unit(id, u.idx));
-        sent++;
+        st.sentAt.set(unit(u.frameId, u.idx), now);
       }
     }
   }
@@ -234,7 +316,7 @@ export class SwarmNode {
     const w = st.inbound;
     if (this.now - w.at >= 1000) { w.at = this.now; w.pieces = 0; w.bytes = 0; w.struck = false; }
     w.pieces++; w.bytes += bytes.length;
-    if (w.pieces > (this.o.inboundPiecesPerSec ?? 1500) || w.bytes > (this.o.inboundBytesPerSec ?? 16_000_000)) {
+    if (w.pieces > (this.o.inboundPiecesPerSec ?? INBOUND_PIECES) || w.bytes > (this.o.inboundBytesPerSec ?? 16_000_000)) {
       if (!w.struck) { w.struck = true; this.strike(linkId, 'flood'); }
       return;
     }
@@ -273,10 +355,12 @@ export class SwarmNode {
     }
     if (this.frames.has(id)) { st.sentManifest.add(id); return; }
     const m = r.manifest;
-    const fs: FrameState = { manifest: m, manifestBytes: bytes.slice(), pieces: new Array(m.hashes.length), parity: new Map(), got: 0, complete: false, at: this.now, bytes: 0, asks: 0, lastAsk: 0 };
+    const fs: FrameState = { manifest: m, manifestBytes: bytes.slice(), pieces: new Array(m.hashes.length), parity: new Map(), got: 0, complete: false, at: this.now, bytes: 0, asks: 0, lastAsk: 0, lastPiece: this.now };
     this.store(id, fs, !!(m.flags & FLAG_KEY));
     st.sentManifest.add(id);
-    for (const p of this.buf.take(id, this.now)) await this.acceptPiece(fs, p.index, p.data, p.from);
+    // The pieces that came first are checked together (a keyframe of small pieces can have hundreds waiting)
+    this.manifestAsks.delete(id);
+    await Promise.all(this.buf.take(id, this.now).map(p => this.acceptPiece(fs, p.index, p.data, p.from)));
     this.schedule();
   }
 
@@ -307,7 +391,9 @@ export class SwarmNode {
     fs.got++;
     fs.bytes += data.length;
     this.bytes += data.length;
-    const g = Math.floor(index / PARITY_GROUP);
+    fs.lastPiece = this.now;
+    this.markLive(fs.manifest.frameId);
+    const g = Math.floor(index / parityGroupOf(fs.manifest.pieceSize));
     if (fs.parity.has(g)) await this.repairGroup(fs, g);
     if (!fs.complete && fs.got === fs.pieces.length) this.complete(fs);
     this.schedule();
@@ -330,12 +416,13 @@ export class SwarmNode {
   private async repairGroup(fs: FrameState, g: number): Promise<void> {
     const parity = fs.parity.get(g);
     if (!parity) return;
-    const from = g * PARITY_GROUP, to = Math.min(fs.pieces.length, from + PARITY_GROUP);
+    const pg = parityGroupOf(fs.manifest.pieceSize);
+    const from = g * pg, to = Math.min(fs.pieces.length, from + pg);
     const have = fs.pieces.slice(from, to);
     const missing = have.map((p, i) => (p ? -1 : i)).filter(i => i >= 0);
     if (missing.length !== 1) return;
     const idx = from + missing[0];
-    const size = pieceLength(fs.manifest.length, idx, fs.pieces.length);
+    const size = pieceLengthOf(fs.manifest.length, idx, fs.pieces.length, fs.manifest.pieceSize);
     const r = repairOne(have, parity, size);
     if (!r) return;
     if (!(await pieceMatches(fs.manifest, idx, r.data))) return;
@@ -344,6 +431,7 @@ export class SwarmNode {
     fs.got++;
     fs.bytes += r.data.length;
     this.bytes += r.data.length;
+    this.markLive(fs.manifest.frameId);
     this.stats.repaired++;
   }
 
@@ -359,7 +447,7 @@ export class SwarmNode {
       if (fs) {
         st.sentManifest.add(id);
         for (let k = 0; k < fs.pieces.length; k++) st.has.add(unit(id, k));
-        for (let g = 0; g * PARITY_GROUP < fs.pieces.length; g++) st.has.add(unit(id, PARITY_BASE + g));
+        for (let g = 0; g * parityGroupOf(fs.manifest.pieceSize) < fs.pieces.length; g++) st.has.add(unit(id, PARITY_BASE + g));
       }
     }
     // Remember only what is recent
@@ -377,6 +465,10 @@ export class SwarmNode {
     for (const i of want) {
       const p = fs.pieces[i];
       if (!p || !this.take(p.length)) continue;
+      // A piece that is only waiting for this link's buffer is on its way: sending it again would make the wait longer
+      // (and one put on a backed-up link a moment ago is most likely still in its buffer, not lost)
+      if (this.isSharer && st.link.buffered() > 32_000 && this.now - (st.sentAt.get(unit(r.frameId, i)) ?? -1e9) < 300) continue;
+      if (this.isSharer && (st.hold.hi.some(h => h.frameId === r.frameId && h.idx === i) || st.hold.lo.some(h => h.frameId === r.frameId && h.idx === i))) continue;
       this.send(st, encodePiece({ streamId: this.o.streamId, frameId: r.frameId, index: i, count: fs.pieces.length, layer: fs.manifest.layer, data: p }));
       st.has.add(unit(r.frameId, i));
     }
@@ -395,8 +487,10 @@ export class SwarmNode {
       st.gopFrom = this.lastKeyId;
       st.gopTo = this.newestId;
       // It starts from nothing: what we thought it had is wrong
-      for (const k of [...st.has]) if (Math.floor(k / 1024) >= this.lastKeyId) st.has.delete(k);
+      for (const k of [...st.has]) if (frameOfUnit(k) >= this.lastKeyId) st.has.delete(k);
       for (const id of [...st.sentManifest]) if (id >= this.lastKeyId) st.sentManifest.delete(id);
+      for (const id of [...st.cursor.keys()]) if (id >= this.lastKeyId) st.cursor.delete(id);
+      for (const id of [...st.done]) if (id >= this.lastKeyId) st.done.delete(id);
       this.stats.gopServed++;
       this.schedule();
       return;
@@ -419,43 +513,79 @@ export class SwarmNode {
     return true;
   }
 
-  // The newest piece a random neighbor lacks, up to the budget. Called on every arrival and every tick.
+  // The newest piece a random neighbor lacks, up to the budget. Called on every arrival and every tick. A frame is cut into
+  // many small pieces, so what it does is kept per neighbor (link.cursor, link.done): the work of one call is the pieces that
+  // came since the last, not every piece of the last 16 frames again.
   schedule(): void {
     if (this.closed || !this.canForward()) return;
-    const ids = [...this.frames.keys()].filter(id => this.frames.get(id)!.got > 0 || this.frames.get(id)!.complete).sort((a, b) => b - a);
-    const recent = ids.slice(0, 16);
+    const live = this.live;
+    const recent = live.length > 16 ? live.slice(live.length - 16).reverse() : live.slice().reverse();
     for (const st of shuffle([...this.links.values()], this.o.rand)) {
       // The sharer pushes new frames itself (pushFromSharer); here it only serves neighbors being brought up from a keyframe
       if (this.isSharer && st.gopFrom == null) continue;
       if (st.link.buffered() > this.high()) continue;
       // A neighbor being brought up from a keyframe is served oldest first, then it joins the newest-first rule
-      const order = st.gopFrom != null ? ids.filter(id => id >= st.gopFrom! && id <= st.gopTo && !((this.frames.get(id)!.manifest.flags) & FLAG_AUDIO)).sort((a, b) => a - b) : recent;
+      const gop = st.gopFrom != null;
+      const order = gop ? live.filter(id => id >= st.gopFrom! && id <= st.gopTo && !((this.frames.get(id)!.manifest.flags) & FLAG_AUDIO)) : recent;
       let sentAny = false;
       let behind = false;
       for (const id of order) {
+        if (st.done.has(id)) continue;
         const fs = this.frames.get(id)!;
         if (fs.manifest.layer > this.eff(st)) continue;
-        for (let i = 0; i < fs.pieces.length; i++) {
+        const n = fs.pieces.length;
+        // the first piece of this frame that is not yet sent to the neighbor (n when all are)
+        let open = n;
+        let stop = false;
+        for (let i = st.cursor.get(id) ?? 0; i < n; i++) {
           const p = fs.pieces[i];
-          if (!p) { if (st.gopFrom != null) behind = true; continue; }
+          if (!p) { if (i < open) open = i; if (gop) behind = true; continue; }
           if (st.has.has(unit(id, i))) continue;
-          if (st.link.buffered() > this.high()) { behind = true; break; }
-          if (!this.take(p.length)) return;
+          if (st.link.buffered() > this.high()) { if (i < open) open = i; behind = true; break; }
+          if (!this.take(p.length)) { if (i < open) open = i; stop = true; break; }
           if (!st.sentManifest.has(id)) { this.send(st, fs.manifestBytes); st.sentManifest.add(id); }
-          this.send(st, encodePiece({ streamId: this.o.streamId, frameId: id, index: i, count: fs.pieces.length, layer: fs.manifest.layer, data: p }));
+          this.send(st, encodePiece({ streamId: this.o.streamId, frameId: id, index: i, count: n, layer: fs.manifest.layer, data: p }));
           st.has.add(unit(id, i));
           sentAny = true;
         }
+        st.cursor.set(id, open);
+        if (stop) return;
+        if (open < n) continue;
         // parity goes after the pieces; it helps the neighbor only where it lost one
-        for (const [g, par] of fs.parity) {
-          if (st.has.has(unit(id, PARITY_BASE + g)) || !fs.complete) continue;
-          if (!this.take(par.length)) return;
-          this.send(st, encodeParity({ frameId: id, group: g, data: par }));
-          st.has.add(unit(id, PARITY_BASE + g));
+        if (fs.complete) {
+          for (const [g, par] of fs.parity) {
+            if (st.has.has(unit(id, PARITY_BASE + g))) continue;
+            if (!this.take(par.length)) return;
+            this.send(st, encodeParity({ frameId: id, group: g, data: par }));
+            st.has.add(unit(id, PARITY_BASE + g));
+          }
+          // a frame that is whole here and sent whole to this neighbor is not looked at again
+          st.done.add(id);
         }
       }
+      if (st.done.size > 1024) for (const id of st.done) if (!this.frames.has(id)) { st.done.delete(id); st.cursor.delete(id); }
       if (st.gopFrom != null && !behind && !sentAny) st.gopFrom = null;
     }
+  }
+
+  // Keeps `live` (the frames that have a piece or are whole) in order, oldest first
+  private markLive(id: number): void {
+    if (this.liveSet.has(id)) return;
+    this.liveSet.add(id);
+    const l = this.live;
+    if (!l.length || id > l[l.length - 1]) { l.push(id); return; }
+    let lo = 0, hi = l.length;
+    while (lo < hi) { const mid = (lo + hi) >> 1; if (l[mid] < id) lo = mid + 1; else hi = mid; }
+    l.splice(lo, 0, id);
+  }
+
+  private unmarkLive(id: number): void {
+    if (!this.liveSet.delete(id)) return;
+    const l = this.live;
+    if (l[0] === id) { l.shift(); return; }
+    let lo = 0, hi = l.length;
+    while (lo < hi) { const mid = (lo + hi) >> 1; if (l[mid] < id) lo = mid + 1; else hi = mid; }
+    if (l[lo] === id) l.splice(lo, 1);
   }
 
   // ─── Frames: cache and order ──────────────────────────────────────────────
@@ -464,6 +594,7 @@ export class SwarmNode {
     this.frames.set(id, fs);
     if (id > this.newestId) this.newestId = id;
     if (fs.complete) this.bytes += fs.bytes;
+    if (fs.complete || fs.got > 0) this.markLive(id);
     if (key && fs.complete && id > this.lastKeyId) this.lastKeyId = id;
     // not more frames than the cap, oldest out
     const cap = this.o.maxFrames ?? 2048;
@@ -496,6 +627,7 @@ export class SwarmNode {
       const fs = this.frames.get(id)!;
       this.bytes -= fs.pieces.reduce((n, p) => n + (p?.length ?? 0), 0);
       this.frames.delete(id);
+      this.unmarkLive(id);
     }
   }
 
@@ -569,6 +701,10 @@ export class SwarmNode {
       this.schedule();
     } else {
       this.expire(now);
+      for (const st of this.links.values()) {
+        this.drainLink(st);
+        if (st.sentAt.size > 2000) for (const [k, t] of st.sentAt) if (now - t > 1000) st.sentAt.delete(k);
+      }
       this.sendHave();
       this.schedule();
       // The sharer answers key requests from its cache; when it has none it makes one
@@ -590,6 +726,9 @@ export class SwarmNode {
       const age = now - fs.at;
       if (age > give) continue;
       if (age < 40 || now - fs.lastAsk < 100 || fs.asks >= 3) continue;
+      // A keyframe is hundreds of pieces and takes longer than 40 ms to arrive: while pieces keep coming the missing ones are
+      // more likely in the link than lost. Asking for them would only make the neighbor send them twice.
+      if (now - fs.lastPiece < 25 && age < 250) continue;
       const missing = fs.pieces.map((p, i) => (p ? -1 : i)).filter(i => i >= 0).slice(0, 64);
       const holders = [...this.links.values()].filter(s => s.completeIds.has(id));
       const pool = holders.length ? holders : [...this.links.values()];
@@ -599,9 +738,19 @@ export class SwarmNode {
       this.stats.requested++;
       this.send(st, encodeReq({ frameId: id, pieces: missing, deadlineMs: 200 }));
     }
-    // Pieces that waited for a manifest which never came: ask for it
-    // (the request names the frame; the answer starts with its manifest)
-    // handled by the buffer expiring: the pieces are simply asked for again once the manifest is known
+    // Pieces that waited for a manifest which never came (a keyframe's manifest is several packets, and any of them can be lost):
+    // ask the neighbor that sent a piece. The answer to a request starts with the manifest, and the one piece asked for is a repeat.
+    for (const w of this.buf.waiting(now)) {
+      if (this.frames.has(w.frameId) || now - w.since < 30) continue;
+      const ask = this.manifestAsks.get(w.frameId) ?? { n: 0, at: -1e9 };
+      if (ask.n >= 3 || now - ask.at < 80) continue;
+      const st = this.links.get(w.from) ?? [...this.links.values()][0];
+      if (!st) continue;
+      this.manifestAsks.set(w.frameId, { n: ask.n + 1, at: now });
+      this.stats.requested++;
+      this.send(st, encodeReq({ frameId: w.frameId, pieces: [0], deadlineMs: 200 }));
+    }
+    if (this.manifestAsks.size > 64) for (const [id, a] of this.manifestAsks) if (now - a.at > 2000) this.manifestAsks.delete(id);
   }
 
   private sequencerTime(now: number): void {
@@ -656,10 +805,6 @@ export class SwarmNode {
 
 function parseManifestBytes(b: Uint8Array) {
   return parseManifest(b)?.manifest ?? null;
-}
-
-function pieceLength(total: number, index: number, count: number): number {
-  return index < count - 1 ? PIECE_PAYLOAD : total - index * PIECE_PAYLOAD;
 }
 
 function same(a: Uint8Array, b: Uint8Array): boolean {

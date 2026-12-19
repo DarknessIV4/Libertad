@@ -1,4 +1,4 @@
-import { contextBridge, ipcRenderer, webFrame } from 'electron';
+import { contextBridge, ipcRenderer, webFrame, webUtils } from 'electron';
 
 type Listener = (connId: string, ...args: any[]) => void;
 const listeners = {
@@ -87,13 +87,31 @@ contextBridge.exposeInMainWorld('libertadNative', {
     setVerbose: (on: boolean) => ipcRenderer.invoke('developer:setVerbose', on),
     saveText: (name: string, text: string) => ipcRenderer.invoke('developer:saveText', name, text),
     test: (kind: string) => ipcRenderer.invoke('developer:test', kind),
+    // null: this File has no path on disk
+    fileTest: (file: File, limit: number) => { let p = ''; try { p = webUtils.getPathForFile(file); } catch { /* none */ } return p ? ipcRenderer.invoke('developer:fileTest', p, limit) : Promise.resolve(null); },
+    fileTestStage: () => ipcRenderer.invoke('developer:fileTestStage'),
+    benchSample: () => ipcRenderer.invoke('developer:benchSample'),
+    linkStats: () => ipcRenderer.invoke('p2p:linkStats'),
     dhtInfo: () => ipcRenderer.invoke('p2p:dhtInfo')
+  },
+  net: {
+    firewallInfo: () => ipcRenderer.invoke('net:firewallInfo'),
+    firewallFix: () => ipcRenderer.invoke('net:firewallFix'),
+    // Settings > Developer > Network Ports
+    ports: () => ipcRenderer.invoke('net:ports'),
+    setPort: (id: string, port: string) => ipcRenderer.invoke('net:setPort', id, port),
+    grantPorts: (ids: string[]) => ipcRenderer.invoke('net:grantPorts', ids),
+    checkAccess: () => ipcRenderer.invoke('net:checkAccess'),
+    // The network under the app changed (electron/netwatch.ts); returns the way to stop listening
+    onChanged: (cb: () => void) => { const h = () => cb(); ipcRenderer.on('net:changed', h); return () => { ipcRenderer.removeListener('net:changed', h); }; }
   },
   update: {
     setSource: (link: string) => ipcRenderer.invoke('update:setSource', String(link)),
     check: () => ipcRenderer.invoke('update:check'),
     notes: () => ipcRenderer.invoke('update:notes'),
     install: () => ipcRenderer.invoke('update:install'),
+    releases: () => ipcRenderer.invoke('update:releases'),
+    installVersion: (tag: string) => ipcRenderer.invoke('update:installVersion', String(tag)),
     onProgress: (fn: (done: number, total: number) => void) => {
       const on = (_e: unknown, done: number, total: number) => fn(done, total);
       ipcRenderer.on('update:progress', on);
@@ -159,6 +177,9 @@ contextBridge.exposeInMainWorld('libertadNative', {
   gifSearch: (q: string, page: number) => ipcRenderer.invoke('gif:search', q, page),
   youtubeQuality: (level: string) => ipcRenderer.invoke('yt:quality', level),
   youtubeRate: (rate: number) => ipcRenderer.invoke('yt:rate', rate),
+  youtubePicture: () => ipcRenderer.invoke('yt:picture'),
+  youtubeNet: () => ipcRenderer.invoke('yt:net'),
+  youtubeLog: (text: string) => ipcRenderer.invoke('yt:log', String(text)),
   youtubeVideoSize: () => ipcRenderer.invoke('yt:size'),
   youtubeFrame: (full?: boolean) => ipcRenderer.invoke('yt:frame', !!full),
   youtubeThumbnail: (id: string) => ipcRenderer.invoke('yt:thumbnail', id),
@@ -270,10 +291,16 @@ contextBridge.exposeInMainWorld('libertadNative', {
     sgForget: (id: string) => ipcRenderer.invoke('p2p:sgForget', id),
     sgHistory: (keep: boolean, limit: number) => ipcRenderer.invoke('p2p:sgHistory', keep, limit),
     sgShare: (on: boolean, messages: boolean, images: boolean) => ipcRenderer.invoke('p2p:sgShare', on, messages, images),
+    sgPoll: (id: string, question: string, opts: string[], multi: boolean, hide: boolean, end?: number) => ipcRenderer.invoke('p2p:sgPoll', id, question, opts, multi, hide, end),
+    sgVote: (id: string, pollId: string, picks: number[]) => ipcRenderer.invoke('p2p:sgVote', id, pollId, picks),
     sgSendImage: (id: string, bytes: Uint8Array, text: string, re?: string) => ipcRenderer.invoke('p2p:sgSendImage', id, bytes, text, re),
     sgImage: (id: string, h: string) => ipcRenderer.invoke('p2p:sgImage', id, h),
     sgFileBegin: (id: string, name: string, size: number, mime: string) => ipcRenderer.invoke('p2p:sgFileBegin', id, name, size, mime),
     sgFilePiece: (up: string, offset: number, bytes: Uint8Array) => ipcRenderer.invoke('p2p:sgFilePiece', up, offset, bytes),
+    // The path comes from the File itself (only a file the person really picked has one), so the page can not name a file of its own choosing.
+    // null: this File has no path on disk (a pasted picture), so the page sends it in pieces instead.
+    sgFileLoad: (up: string, file: File): Promise<boolean | null> => { let p = ''; try { p = webUtils.getPathForFile(file); } catch { /* none */ } return p ? ipcRenderer.invoke('p2p:sgFileLoad', up, p) : Promise.resolve(null); },
+    sgFileProgress: (up: string) => ipcRenderer.invoke('p2p:sgFileProgress', up),
     sgFileEnd: (up: string, text: string, re?: string) => ipcRenderer.invoke('p2p:sgFileEnd', up, text, re),
     sgFileAbort: (up: string) => ipcRenderer.invoke('p2p:sgFileAbort', up),
     sgFileGet: (id: string, h: string) => ipcRenderer.invoke('p2p:sgFileGet', id, h),

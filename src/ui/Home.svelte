@@ -85,7 +85,7 @@
           {#if d.kind === 'kicked'}You were kicked{d.by ? ` by ${d.by}` : ''}
           {:else if d.kind === 'banned'}You were banned{d.by ? ` by ${d.by}` : ''}
           {:else if d.kind === 'rejected'}The server refused the connection
-          {:else}Connection lost{/if}
+          {:else}{session.reconnecting ? 'Connection lost, reconnecting...' : 'Connection lost'}{/if}
         </h2>
         {#if d.reason}<p class="reason">{d.reason}</p>{/if}
         <p class="where">{session.server?.label}</p>

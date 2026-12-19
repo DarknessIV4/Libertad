@@ -17,7 +17,7 @@ import { randomBytes } from 'node:crypto';
 import { cleanName, type Dht, type DhtServer, type DhtSocket } from './p2p-core.ts';
 import type { PairDht } from './pair-core.ts';
 import { keepsOutgoing } from '../src/core/p2p-wire.ts';
-import { dhtOptions, refreshNode, warmUp } from '../src/core/dht-net.ts';
+import { nodeOptions, refreshNode, warmUp } from '../src/core/dht-net.ts';
 import type { DeviceInfo, PairedDevice, DeviceView, DevicesState } from '../src/core/devices-wire.ts';
 
 export type { DeviceInfo, PairedDevice, DeviceView, DevicesState };
@@ -25,7 +25,7 @@ export type { DeviceInfo, PairedDevice, DeviceView, DevicesState };
 export interface DeviceLinksOptions {
   file: string;
   load: () => Promise<PairDht>;
-  dhtOptions?: () => object | undefined;
+  dhtOptions?: () => object | undefined | Promise<object | undefined>;
   // What this device is called until the person renames it, and what it is (desktop: 'linux', 'win32', 'darwin'; phone: 'android')
   defaultName: string;
   platform: string;
@@ -135,7 +135,7 @@ export class DeviceLinks {
     try {
       const DHT = await this.o.load();
       const keyPair = DHT.keyPair(unhex(d.seed));
-      const dht = new DHT(dhtOptions(this.o.dhtOptions?.()));
+      const dht = new DHT(nodeOptions(await this.o.dhtOptions?.()));
       // A dropped connection reports itself here; nobody needs to hear about it
       (dht as unknown as { on?: (ev: string, fn: () => void) => void }).on?.('error', () => {});
       this.dht = dht;

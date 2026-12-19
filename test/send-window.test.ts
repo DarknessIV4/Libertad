@@ -36,3 +36,14 @@ test('waitForRoom ends when the link closes', async () => {
   await waitForRoom(s);
   assert.ok(s.destroyed);
 });
+
+test('waitForRoom ends when the send is told to stop', async () => {
+  const s = new FakeLink();
+  s.stop();
+  s.writableLength = SEND_HIGH * 10;
+  let stop = false;
+  setTimeout(() => { stop = true; }, 30);
+  const t = Date.now();
+  await waitForRoom(s, () => stop);
+  assert.ok(Date.now() - t < 500);
+});

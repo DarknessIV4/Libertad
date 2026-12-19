@@ -245,8 +245,26 @@ export async function rootHash(digests: Uint8Array[]): Promise<string> {
 
 // Takes turns between the people asking, so one large download does not hold up the others,
 // and sends each piece to everyone who wants it at once
+// The pieces one person still wants of one file: lowest first, taking one out costs the same however many are left (a plain Set had to be
+// scanned for its lowest on every piece, which made a big file slower the further it got)
+class Wanted {
+  private set: Set<number>;
+  private order: number[];
+  private at = 0;
+  constructor(pieces: number[]) {
+    this.set = new Set(pieces);
+    this.order = [...this.set].sort((a, b) => a - b);
+  }
+  get size(): number { return this.set.size; }
+  delete(p: number): boolean { return this.set.delete(p); }
+  lowest(): number {
+    while (this.at < this.order.length && !this.set.has(this.order[this.at])) this.at++;
+    return this.at < this.order.length ? this.order[this.at] : Infinity;
+  }
+}
+
 export class Sender {
-  private wants = new Map<string, Map<number, Set<number>>>();
+  private wants = new Map<string, Map<number, Wanted>>();
   private turns: [string, number][] = [];
 
   want(file: string, receiver: number, pieces: number[]): void {
@@ -258,7 +276,7 @@ export class Sender {
       return;
     }
     if (!byReceiver) this.wants.set(file, byReceiver = new Map());
-    byReceiver.set(receiver, new Set(pieces));
+    byReceiver.set(receiver, new Wanted(pieces));
     if (!this.turns.some(([f, r]) => f === file && r === receiver)) this.turns.push([file, receiver]);
   }
 
@@ -287,7 +305,7 @@ export class Sender {
   // Who is waiting for pieces of a file, and how many pieces each of them still wants
   waiting(file: string): Map<number, number> {
     const out = new Map<number, number>();
-    for (const [r, set] of this.wants.get(file) ?? []) out.set(r, set.size);
+    for (const [r, w] of this.wants.get(file) ?? []) out.set(r, w.size);
     return out;
   }
 
@@ -304,8 +322,7 @@ export class Sender {
     const turn = this.turns.splice(at, 1)[0];
     const [file, receiver] = turn;
     const byReceiver = this.wants.get(file)!;
-    let piece = Infinity;
-    for (const p of byReceiver.get(receiver)!) if (p < piece) piece = p;
+    const piece = byReceiver.get(receiver)!.lowest();
     const to: number[] = [], finished: number[] = [];
     for (const [r, set] of byReceiver) {
       if (!set.delete(piece)) continue;
@@ -381,6 +398,11 @@ export class RateLimiter {
     this.rate = rate;
   }
 
+  // No limit set: nothing to wait for, so callers can skip the await
+  get unlimited(): boolean {
+    return !(this.rate() > 0);
+  }
+
   async take(n: number, alive: () => boolean = () => true): Promise<void> {
     for (;;) {
       const r = this.rate();
@@ -407,8 +429,11 @@ export const FRAME_DONE = 2;
 export const FRAME_PROFILE = 3;
 export const FRAME_CONTROL = 4;
 
+const ENC = new TextEncoder();
+const DEC = new TextDecoder();
+
 export function encodeFrame(kind: number, file: string, piece = 0, offset = 0, bytes?: Uint8Array): Uint8Array {
-  const id = new TextEncoder().encode(file);
+  const id = ENC.encode(file);
   const head = 2 + id.length + (kind === FRAME_PIECE ? 8 : 0);
   const out = new Uint8Array(head + (bytes?.length ?? 0));
   out[0] = kind;
@@ -429,7 +454,7 @@ export function decodeFrame(data: Uint8Array): Frame | null {
   if (data.length < 2) return null;
   const kind = data[0], idLen = data[1];
   if (!idLen || data.length < 2 + idLen) return null;
-  const file = new TextDecoder().decode(data.subarray(2, 2 + idLen));
+  const file = DEC.decode(data.subarray(2, 2 + idLen));
   if (!okId(file)) return null;
   if (kind === FRAME_DONE) return data.length === 2 + idLen ? { kind, file, piece: 0, offset: 0, bytes: new Uint8Array(0) } : null;
   if (kind !== FRAME_PIECE || data.length < 10 + idLen) return null;

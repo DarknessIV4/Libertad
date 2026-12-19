@@ -9,14 +9,71 @@
 // The DHT bootstrap nodes named in Settings, Advanced. One list for the whole app: a node made for friends, for a linked device or for a
 // pairing starts from the same nodes. Empty means HyperDHT's public ones. A node keeps the list it started with.
 let named: string[] = [];
+let relays: Uint8Array[] = [];
+const unhex = (h: string) => Uint8Array.from(h.match(/../g)!, b => parseInt(b, 16));
 
-export function setNamedBootstrap(list: string[]): void { named = [...list]; }
+// The list from Settings: host:port entries are bootstrap nodes, relay:<key> entries are blind relays
+export function setNamedBootstrap(list: string[]): void {
+  named = list.filter(e => !e.startsWith('relay:'));
+  relays = list.filter(e => e.startsWith('relay:')).map(e => unhex(e.slice(6)));
+}
+
+// HyperDHT cannot punch between two routers that both pick random ports (usual on mobile data) and never relays by
+// itself. With a relay named, it is used when this node's router is like that, or after a direct try to that peer failed.
+// Without one, nothing changes.
+const PUNCH_FAILED = /HOLEPUNCH|CONNECTION_FAILED|REMOTE_ABORTED/;
+// Every link to a friend, a group call, a saved group or a linked device gives up when nothing at all arrives on it for this long. The
+// links keep each other alive with a message every 5 s, so a link that works never reaches it; one that died without a close (the
+// network changed, a VPN, a Wi-Fi that dropped) would otherwise stay "connected" for good, and nothing would dial again. Closing it
+// is what starts the redial of each part.
+export const LINK_TIMEOUT_MS = 15_000;
+// After a network change a link is held to a shorter limit for a moment, so that a dead one is found in seconds
+export const PROBE_TIMEOUT_MS = 8_000;
+interface Timed { destroyed?: boolean; setTimeout?(ms: number): void }
+export function probeLink(socket: Timed | undefined | null): void {
+  if (!socket || socket.destroyed || !socket.setTimeout) return;
+  socket.setTimeout(PROBE_TIMEOUT_MS);
+  const t = setTimeout(() => { if (!socket.destroyed) socket.setTimeout?.(LINK_TIMEOUT_MS); }, PROBE_TIMEOUT_MS + 4000);
+  t.unref?.();
+}
+
+export function withRelay<T>(node: T): T {
+  const d = node as any;
+  const connect = d.connect.bind(d), createServer = d.createServer.bind(d);
+  const failed = new Set<string>();
+  const pick = () => relays.length ? relays[Math.floor(Math.random() * relays.length)]! : null;
+  d.connect = (key: Uint8Array, opts: object = {}) => {
+    // HyperDHT reaches the relay itself through this same function: that connection is made as it is, never through a relay
+    if (relays.some(r => r.join(',') === key.join(','))) return connect(key, opts);
+    const id = key.join(',');
+    const socket = connect(key, { relayThrough: () => d.randomized || failed.has(id) ? pick() : null, ...opts });
+    socket.setTimeout?.(LINK_TIMEOUT_MS);   // starts when the link opens
+    socket.on?.('error', (e: { code?: string }) => { if (PUNCH_FAILED.test(e?.code ?? '')) failed.add(id); });
+    socket.once?.('open', () => failed.delete(id));
+    return socket;
+  };
+  d.createServer = (opts: object, onconnection: (s: Timed) => void) =>
+    createServer({ relayThrough: () => d.randomized ? pick() : null, ...opts }, (socket: Timed) => { socket.setTimeout?.(LINK_TIMEOUT_MS); onconnection(socket); });
+  return node;
+}
 export function namedBootstrap(): string[] { return [...named]; }
 
 // The options of a new node: the named bootstrap nodes (when there are any) over what the caller (tests: a local test network) gives
 export function dhtOptions(base?: object): object | undefined {
   if (!named.length) return base;
   return { ...base, bootstrap: [...named] };
+}
+
+// The options of a node that stays up (friends, calls, linked devices): the above, and a shorter wait between the "random" punches.
+//
+// A phone on mobile data, or behind a carrier or a strict router, has a "randomized" NAT: it gives each destination a different port, and a
+// friend can only get through by trying many ports at once (a random punch). HyperDHT allows one of these at a time and, by default, not
+// more than one in 20 seconds. The retries of a friend that is away come after 5, 15, 30 and 60 seconds, so the second try (and the first
+// try of another friend, or of a call) was held back until the 20 s were over and then often given up as HOLEPUNCH_ABORTED. 8 seconds lets
+// the retries use their turn; it is still a bounded number of sockets (one punch at a time). A caller's own value wins (pairing sets 1).
+export const RANDOM_PUNCH_MS = 8000;
+export function nodeOptions(base?: object): object {
+  return { randomPunchInterval: RANDOM_PUNCH_MS, ...dhtOptions(base) };
 }
 
 export interface WarmTarget {

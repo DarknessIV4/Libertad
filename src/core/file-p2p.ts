@@ -58,6 +58,8 @@ interface Conn {
 }
 
 const MAX_PROFILE = 4000;
+const ENC = new TextEncoder();
+const DEC = new TextDecoder();
 
 
 export class FileP2P {
@@ -256,7 +258,7 @@ export class FileP2P {
 
   private frame(c: Conn, data: Uint8Array): void {
     if (data.length > FRAME_BYTES + 400) return;
-    if (data[0] === FRAME_PROFILE) return this.host.profile(c.peer, new TextDecoder().decode(data.subarray(1, 1 + MAX_PROFILE)));
+    if (data[0] === FRAME_PROFILE) return this.host.profile(c.peer, DEC.decode(data.subarray(1, 1 + MAX_PROFILE)));
     if (data[0] === FRAME_CONTROL) return this.host.control(c.peer, data.slice(1));
     const f = decodeFrame(data);
     if (!f) return;
@@ -309,11 +311,25 @@ export class FileP2P {
     const c = this.pick(peer);
     if (!c) return false;
     try {
+      // One buffer for every frame of the piece: the header is written once and only the offset and the bytes change (the channel copies
+      // what it is given when send() is called, so the buffer may be used again right away)
+      const id = ENC.encode(file);
+      const head = 10 + id.length;
+      const frame = new Uint8Array(head + Math.min(FRAME_BYTES, bytes.length));
+      frame[0] = FRAME_PIECE;
+      frame[1] = id.length;
+      frame.set(id, 2);
+      const view = new DataView(frame.buffer);
+      view.setUint32(2 + id.length, piece, false);
       for (let at = 0; at < bytes.length; at += FRAME_BYTES) {
-        const part = bytes.subarray(at, at + FRAME_BYTES);
-        await limiter.take(part.length, alive);
-        if (!alive() || !await this.room(c)) return false;
-        c.dc.send(encodeFrame(FRAME_PIECE, file, piece, at, part) as Uint8Array<ArrayBuffer>);
+        const n = Math.min(FRAME_BYTES, bytes.length - at);
+        if (!limiter.unlimited) await limiter.take(n, alive);
+        if (!alive()) return false;
+        if (c.dc.bufferedAmount > HIGH && !await this.room(c)) return false;
+        if (c.dc.readyState !== 'open') return false;
+        view.setUint32(6 + id.length, at, false);
+        frame.set(bytes.subarray(at, at + n), head);
+        c.dc.send((n === frame.length - head ? frame : frame.subarray(0, head + n)) as Uint8Array<ArrayBuffer>);
       }
       c.last = Date.now();
       return true;
@@ -324,7 +340,7 @@ export class FileP2P {
 
   // Text and messages that go straight to the person, not through the server; false when no channel is open
   sendProfile(peer: number, text: string): boolean {
-    return this.sendRaw(peer, FRAME_PROFILE, new TextEncoder().encode(text.slice(0, MAX_PROFILE)));
+    return this.sendRaw(peer, FRAME_PROFILE, ENC.encode(text.slice(0, MAX_PROFILE)));
   }
   sendControl(peer: number, packet: Uint8Array): boolean {
     return this.sendRaw(peer, FRAME_CONTROL, packet);

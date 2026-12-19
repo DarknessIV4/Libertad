@@ -14,7 +14,7 @@ export function openTls(host: string, port: number, cert: string, key: string, h
   const servername = /^[\d.:]+$/.test(host) ? undefined : host;
   const socket = tls.connect({ host, port, cert, key, rejectUnauthorized: false, servername });
   socket.setNoDelay(true);
-  socket.setKeepAlive(true, 30000);
+  socket.setKeepAlive(true, 10000);
   socket.setTimeout(20000, () => {
     closeReason = 'Connection timed out';
     socket.destroy();

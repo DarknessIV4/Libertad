@@ -43,6 +43,8 @@ export interface PairingOptions {
   dhtMs?: number;
   // The port of the local channel (default PAIR_PORT; tests use 0 so that several can run at once)
   lanPort?: number;
+  // Told when the local channel opens (its port) and when it closes (0): Settings > Developer > Network Ports shows it
+  onLan?: (port: number) => void;
   // The addresses this computer sends the outward "knock" packets to (default: the other addresses of its own networks); tests give their own
   lanSweep?: (own: string[]) => string[];
   // Tests: the port the phone's knock packets leave from (default: the port in the code, which is what lets them through a firewall)
@@ -389,6 +391,7 @@ export function createPairing(opts: PairingOptions) {
     clearTimeout(timer);
     const s = socket, srv = server, d = dht, l = lan, k = knocker;
     socket = null; server = null; dht = null; lan = null; knocker = null;
+    if (l) opts.onLan?.(0);
     clearInterval(sweepTimer);
     try { k?.close(); } catch { /* closed already */ }
     s?.destroy();
@@ -485,6 +488,7 @@ export function createPairing(opts: PairingOptions) {
           if (mine !== run) { srv.close(); throw new Error('Cancelled'); }
           lan = srv;
           const tcpPort = (srv.address() as net.AddressInfo).port;
+          opts.onLan?.(tcpPort);
           local = `:${tcpPort}:${ips.join(',')}`;
 
           // The way round that needs no change in the firewall (see "The local network the other way round")

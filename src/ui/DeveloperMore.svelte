@@ -1,7 +1,9 @@
 <script lang="ts">
   import Help from './Help.svelte';
+  import Icon from './Icon.svelte';
+  import { checkPortText, type PortRow } from '../core/firewall-plan.ts';
   import { onMount } from 'svelte';
-  import { desktop, developerApi, torrentApi, type DeveloperReport, type DeveloperActivity, type DeveloperEnvironment } from '../lib/native.ts';
+  import { desktop, developerApi, torrentApi, type GroupLinkStat, type FileBenchResult, type DeveloperReport, type DeveloperActivity, type DeveloperEnvironment } from '../lib/native.ts';
   import { formatBytes } from '../lib/html.ts';
   import { sessions } from '../lib/session.svelte.ts';
   import { voice } from '../lib/audio/voice.svelte.ts';
@@ -12,6 +14,9 @@
   import { trayTest } from '../lib/tray.svelte.ts';
   import ShareDialog from './ShareDialog.svelte';
   import TorrentTestPreview from './TorrentTestPreview.svelte';
+  import YouTubeTestPreview from './YouTubeTestPreview.svelte';
+  import { youtubeVideo } from '../lib/html.ts';
+  import StreamBench from './StreamBench.svelte';
   import type { TorrentMeta } from '../core/torrent-meta.ts';
   import { startMeters, readMeters, resetMeters, pageCounts, localStorageInfo, rtcSnapshot, stunTest, dataTotals, type RtcRow, type StunResult } from '../lib/dev-stats.ts';
 
@@ -38,6 +43,95 @@
   let testMenu = $state(false);
   let testRun = $state<{ queue: TorrentMeta[]; title: string; key: number } | null>(null);
   let testKey = 0;
+  // The YouTube test: a link, then the player loaded as a party loads it, with what it is doing shown next to it (nothing is shared)
+  let ytLink = $state('');
+  let ytRun = $state<{ id: string; start: number; key: number } | null>(null);
+  let ytKey = 0;
+  function startYt() {
+    const v = youtubeVideo(ytLink.trim()) ?? (/^[A-Za-z0-9_-]{11}$/.test(ytLink.trim()) ? { id: ytLink.trim(), start: 0 } : null);
+    if (!v) { say('That is not a YouTube link or video id.'); return; }
+    ytRun = { ...v, key: ++ytKey };
+  }
+  // The file sharing test: a file the person picks goes through the real pieces of a group transfer on this computer (nothing is sent anywhere)
+  let benchFile = $state<File | null>(null);
+  let benchLimit = $state(256);
+  let benchBusy = $state(false);
+  let benchStage = $state('');
+  let bench = $state<FileBenchResult | null>(null);
+  async function runBench() {
+    if (!benchFile || !dev.fileTest || benchBusy) return;
+    benchBusy = true; bench = null; benchStage = 'Starting';
+    const poll = setInterval(() => { void dev.fileTestStage?.().then(s => { if (s) benchStage = s; }, () => {}); }, 400);
+    try {
+      const r = await dev.fileTest(benchFile, benchLimit * 1024 * 1024);
+      if (!r) say('That file has no path on disk (a pasted or dragged-in picture, say). Pick it with the button.');
+      else bench = r;
+    } catch (e) { say(clean(e)); } finally { clearInterval(poll); benchBusy = false; benchStage = ''; }
+  }
+  // The live links to the people of the groups, with the speed each carries now (worked out from the bytes counted since the last look)
+  type LinkRow = GroupLinkStat & { id: string; rxs: number; txs: number };
+  let links = $state<LinkRow[]>([]);
+  const lastBytes = new Map<string, { rx: number; tx: number; at: number }>();
+  const privateHost = (h: string) => /^(10\.|192\.168\.|169\.254\.|172\.(1[6-9]|2\d|3[01])\.|127\.|f[cd][0-9a-f]{2}:|fe80:|::1)/i.test(h);
+  async function readLinks() {
+    const now = performance.now();
+    const list = await dev.linkStats?.().catch(() => [] as GroupLinkStat[]) ?? [];
+    links = list.map(l => {
+      const id = `${l.group}|${l.name}|${l.host}:${l.port}`, p = lastBytes.get(id);
+      const dt = p ? (now - p.at) / 1000 : 0;
+      lastBytes.set(id, { rx: l.rx, tx: l.tx, at: now });
+      return { ...l, id, rxs: dt > 0.2 ? Math.max(0, l.rx - p!.rx) / dt : 0, txs: dt > 0.2 ? Math.max(0, l.tx - p!.tx) / dt : 0 };
+    });
+    for (const k of [...lastBytes.keys()]) if (!links.some(l => l.id === k)) lastBytes.delete(k);
+  }
+  onMount(() => { if (!dev.linkStats) return; void readLinks(); const t = setInterval(() => { if (liveOn) void readLinks(); }, 1000); return () => clearInterval(t); });
+  const mbps = (n: number) => `${n >= 100 ? Math.round(n) : n} MB/s`;
+  // ─── Network ports (electron/firewall.ts) ───
+  let ports = $state<PortRow[]>([]);
+  let portText = $state<Record<string, string>>({});
+  let picked = $state<Record<string, boolean>>({});
+  let portBusy = $state('');
+  let portMsg = $state('');
+  let portRestart = $state(false);
+  async function readPorts() {
+    const rows = await desktop?.net?.ports().catch(() => null);
+    if (!rows) return;
+    for (const r of rows) {
+      const before = ports.find(x => x.id === r.id);
+      // A box the person is typing in keeps its text
+      if (portText[r.id] === undefined || portText[r.id] === String(before?.port)) portText[r.id] = String(r.port);
+      if (picked[r.id] === undefined) picked[r.id] = r.scope !== 'local';
+    }
+    ports = rows;
+  }
+  const fwSay = (r: string) => r === 'ok' ? 'Allowed through the firewall.' : r === 'cancelled' ? 'Cancelled: the firewall was not changed.' : r === 'unsupported' ? 'No supported firewall was found, so nothing blocks it.' : 'The firewall could not be changed. Open the port by hand.';
+  async function savePort(r: PortRow) {
+    const n = checkPortText(portText[r.id] ?? '');
+    if (typeof n === 'string') { portMsg = n; return; }
+    portBusy = r.id; portMsg = 'Waiting for permission...';
+    try {
+      const res = await desktop!.net.setPort(r.id, String(n));
+      if (!res.ok) { portMsg = res.error ?? 'The port was not saved.'; portText[r.id] = String(r.port); }
+      else {
+        portMsg = `Saved ${res.port}. ${fwSay(res.firewall ?? 'ok')}`;
+        if (res.port !== r.port && r.bound) portRestart = true;
+      }
+    } catch (e) { portMsg = clean(e); } finally { portBusy = ''; await readPorts(); }
+  }
+  async function grantPicked() {
+    const ids = ports.filter(p => picked[p.id] && p.scope !== 'local').map(p => p.id);
+    portBusy = 'grant'; portMsg = 'Waiting for permission...';
+    try { portMsg = fwSay(await desktop!.net.grantPorts(ids)); } catch (e) { portMsg = clean(e); } finally { portBusy = ''; await readPorts(); }
+  }
+  async function checkAccess() {
+    portBusy = 'check'; portMsg = 'Waiting for permission...';
+    try {
+      const r = await desktop!.net.checkAccess();
+      portMsg = r.result === 'read' ? (r.rules ? `Read the firewall as administrator: ${r.rules} open port rules found. The statuses are real now.` : 'Firewall read. Nothing was found that blocks or needs a rule.')
+        : r.result === 'cancelled' ? 'Cancelled: the firewall was not read.' : r.result === 'unsupported' ? 'No supported firewall was found, so nothing blocks it.' : 'The firewall could not be read (no password dialog is available?).';
+    } catch (e) { portMsg = clean(e); } finally { portBusy = ''; await readPorts(); }
+  }
+  const portOk = (s: string) => s === 'working' ? 'ok' : s === 'blocked' || s === 'not working' ? 'bad' : '';
   let stun = $state<StunResult | null>(null);
   let stunBusy = $state(false);
   let msg = $state('');
@@ -56,6 +150,7 @@
   async function tick() {
     const [a, r, d, l] = await Promise.all([dev.activity().catch(() => null), rtcSnapshot(), dev.dhtInfo().catch(() => null), dev.logTail(400).catch(() => [] as string[])]);
     activity = a; rtc = r; dht = d; logLines = l;
+    void readPorts();
     meters = readMeters(); counts = pageCounts();
     const now = performance.now();
     if (lastAt) upMbit = Math.round((dataTotals.sent - lastSent) * 8 / ((now - lastAt) / 1000) / 1e5) / 10;
@@ -202,12 +297,47 @@
 </div>
 {#if stun?.log.length}<pre class="log">{stun.log.join('\n')}</pre>{/if}
 
+{#if desktop?.net?.ports}
+<h3>Network Ports</h3>
+<p class="help">Every port the app uses. Ports with a box can be changed: type a free port and press the save icon (the system then asks to allow it through the firewall). Tick ports and press Grant permission to allow them again; Check Access (Linux, ufw) asks for your password once to read the firewall for real; it also removes firewall rules tagged Libertad for ports the app no longer uses.</p>
+<table class="ports">
+  <thead><tr><th></th><th>Used for</th><th>Protocol</th><th>Port</th><th>Status</th></tr></thead>
+  <tbody>
+    {#each ports as p (p.id)}
+      <tr>
+        <td><input type="checkbox" aria-label="Select {p.label}" disabled={p.scope === 'local'} bind:checked={picked[p.id]} /></td>
+        <td title={p.purpose}>{p.label}<div class="dim">{p.scope === 'local' ? 'this computer only' : p.scope === 'lan' ? 'local network' : 'internet'}</div></td>
+        <td>{p.protos.map(x => x.toUpperCase()).join(' + ')}</td>
+        <td>
+          {#if p.editable}
+            <span class="portbox">
+              <input type="text" inputmode="numeric" class="port" aria-label="Port for {p.label}" bind:value={portText[p.id]} disabled={!!portBusy}
+                onkeydown={e => { if (e.key === 'Enter') void savePort(p); }} />
+              <button class="btn icon" type="button" title="Save port" aria-label="Save port for {p.label}" disabled={!!portBusy || (portText[p.id] ?? '').trim() === String(p.port)} onclick={() => savePort(p)}><Icon name="save" size={16} /></button>
+            </span>
+          {:else}{p.port}{/if}
+          {#if p.bound && p.bound !== p.port}<div class="dim">in use now: {p.bound}</div>{/if}
+        </td>
+        <td title={p.note}><span class={portOk(p.status)}>{p.status}</span><div class="dim">{p.note}</div></td>
+      </tr>
+    {/each}
+  </tbody>
+</table>
+<div class="row buttons">
+  <button class="btn" disabled={!!portBusy || !ports.some(p => picked[p.id] && p.scope !== 'local')} onclick={grantPicked}>{portBusy === 'grant' ? 'Waiting for permission...' : 'Grant permission'}</button>
+  <button class="btn" disabled={!!portBusy} title="On Linux with ufw this asks for your password once and reads the firewall as administrator, so the statuses are real" onclick={checkAccess}>{portBusy === 'check' ? 'Waiting for permission...' : 'Check Access'}</button>
+  {#if portRestart}<button class="btn" onclick={() => desktop!.system.relaunch()}>Restart to use the new port</button>{/if}
+</div>
+{#if portMsg}<p class="help">{portMsg}</p>{/if}
+{/if}
+
 <h3>Screen sharing and video</h3>
 <dl class="kv">
   <dt>Encoding now</dt><dd>{#if video}{video.encoder || 'unknown encoder'}, {video.size}, {video.fps} fps, {video.kbps} kbps, {video.dropped} dropped frames{video.limited ? `, limited by ${video.limited}` : ''}{:else}no video is being sent{/if}</dd>
   {#if env?.pipewire}<dt>PipeWire</dt><dd><span class={ok(env.pipewire.available)}>{env.pipewire.available ? 'available' : 'not found'}</span>, virtual mic {env.pipewire.virtualMic ? 'present' : 'not created (made when sharing with audio)'}</dd>{/if}
   {#if env?.windowsAudio}<dt>Per-app audio capture</dt><dd><span class={ok(env.windowsAudio.perAppCapture)}>{env.windowsAudio.perAppCapture ? 'supported' : 'not supported'}</span> (Windows build {env.windowsAudio.build})</dd>{/if}
 </dl>
+<StreamBench />
 
 <h3>Torrent Together</h3>
 <dl class="kv">
@@ -233,6 +363,59 @@
   </div>
   {#if testMenu}<ShareDialog test={(queue, title) => { testRun = { queue, title, key: ++testKey }; }} onclose={() => (testMenu = false)} />{/if}
   {#if testRun}{#key testRun.key}<TorrentTestPreview queue={testRun.queue} title={testRun.title} onclose={() => (testRun = null)} />{/key}{/if}
+{/if}
+
+<h3>YouTube Together</h3>
+<div class="row">
+  <input type="text" class="ytlink" placeholder="YouTube link or video id" bind:value={ytLink} aria-label="YouTube link to test"
+    onkeydown={e => { if (e.key === 'Enter') startYt(); }} />
+  <button class="btn" disabled={!ytLink.trim()} onclick={startYt}>Test YouTube</button>
+  <Help>Plays the link here the way a party plays it (same player, same address options, same handshake), on this computer only. Nobody is told and nothing is shared. Under the picture: what the player reports, what the video inside it is really doing (clock, buffer, decoded pictures, brightness), the failed requests to YouTube's video servers, and buttons to jump to 1:30 or 4:00, reload, or switch between youtube.com and youtube-nocookie.com. A video that stalls or goes black says so in the line under the picture.</Help>
+</div>
+{#if ytRun}{#key ytRun.key}<YouTubeTestPreview id={ytRun.id} start={ytRun.start} onclose={() => (ytRun = null)} />{/key}{/if}
+
+{#if dev.fileTest}
+<h3>File sharing</h3>
+<div class="row">
+  <input type="file" onchange={e => { benchFile = e.currentTarget.files?.[0] ?? null; bench = null; }} />
+  <select bind:value={benchLimit} aria-label="How much of the file to test">
+    <option value={64}>first 64 MB</option><option value={256}>first 256 MB</option><option value={1024}>first 1 GB</option><option value={4096}>first 4 GB</option><option value={0}>the whole file</option>
+  </select>
+</div>
+<div class="row buttons">
+  <button class="btn" disabled={!benchFile || benchBusy} onclick={runBench}>{benchBusy ? 'Testing...' : 'Test file sharing'}</button>
+  {#if benchBusy}<span class="dim">{benchStage}</span>{/if}
+  <Help>Pushes the chosen file through the same code a group file goes through: reading, SHA-256, writing to disk, framing, and a send and receive between two ends inside this app over a local socket, with the hash checked at the end. It shows what this computer can do; a real transfer is never faster than the slowest line here, and the internet is on top of that. Nothing is sent to anyone, and the files made for the test are deleted. A second run of the same file reads from the system's cache, so the first run is the honest disk speed.</Help>
+</div>
+<h4>Live links</h4>
+{#if links.length}
+  <table>
+    <thead><tr><th>Person</th><th>Route</th><th>Round trip</th><th>Window / in flight</th><th>Lost and resent</th><th>In now</th><th>Out now</th></tr></thead>
+    <tbody>{#each links as l (l.id)}<tr>
+      <td>{l.name}<br /><span class="dim">{l.group}</span></td>
+      <td>{privateHost(l.host) ? 'same network' : 'internet'}<br /><span class="dim">{l.host}:{l.port}, MTU {l.mtu}</span></td>
+      <td>{l.rtt} ms</td><td>{l.cwnd} / {l.inflight}<br /><span class="dim">{formatBytes(l.queued)} waiting to go</span></td>
+      <td>{l.retransmits}<br /><span class="dim">{l.recoveries} recoveries, {l.timeouts} timeouts</span></td>
+      <td>{formatBytes(l.rxs)}/s</td><td>{formatBytes(l.txs)}/s{#if l.sending}<br /><span class="dim">{l.sending} file{l.sending === 1 ? '' : 's'} going</span>{/if}</td>
+    </tr>{/each}</tbody>
+  </table>
+  <p class="dim">Open this while a file goes over a real link. A speed that stays well under what the link can do with a small window and few resends means the line is the limit; a big resend count means the wifi is losing packets; the same-network route shows when both are on one router.</p>
+{:else}
+  <p class="dim">No group member is linked right now. Open a group with someone online, then send a file while this is open.</p>
+{/if}
+{#if bench}
+  {#if bench.error}<p class="bad">{bench.error}</p>{/if}
+  {#if bench.phases.length}
+  <dl class="kv">
+    <dt>File</dt><dd>{bench.file}, {formatBytes(bench.fileBytes)}, tested {formatBytes(bench.testedBytes)} in {formatBytes(bench.chunk)} pieces</dd>
+    <dt>Result</dt><dd><span class={bench.verified ? 'ok' : 'bad'}>{bench.verified ? 'received file matched its hash' : 'not verified'}</span>, peak memory {bench.peakRssMB} MB, {bench.cores} cores</dd>
+  </dl>
+  <table>
+    <thead><tr><th>Step</th><th>Speed</th><th>Time</th><th>CPU</th><th>Loop lag (p99 / worst)</th></tr></thead>
+    <tbody>{#each bench.phases as p (p.name)}<tr><td>{p.name}{#if p.note}<br /><span class="dim">{p.note}</span>{/if}</td><td>{mbps(p.mbps)}</td><td>{p.ms >= 1000 ? `${(p.ms / 1000).toFixed(1)} s` : `${p.ms} ms`}</td><td>{p.cpuPct}%</td><td>{p.lagP99Ms} / {p.lagMaxMs} ms</td></tr>{/each}</tbody>
+  </table>
+  {/if}
+{/if}
 {/if}
 
 <h3>Performance</h3>
@@ -351,6 +534,7 @@
   .help.inline { margin: 0; }
   .row { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
   .row.buttons { margin-top: 10px; }
+  .ytlink { flex: 1; min-width: 220px; }
   .row.top { margin-top: 18px; }
   .check { display: flex; align-items: center; gap: 8px; font-size: 14px; margin-right: auto; }
   .kv { display: grid; grid-template-columns: max-content minmax(0, 1fr); gap: 4px 16px; margin: 10px 0 0; font-size: 13px; }
@@ -360,6 +544,8 @@
   table { width: 100%; margin-top: 8px; border-collapse: collapse; font-size: 13px; }
   th { text-align: left; font-weight: 600; color: var(--text-dim); }
   th, td { padding: 3px 12px 3px 0; border-bottom: 1px solid var(--line); }
+  h4 { margin: 14px 0 0; font-size: 13px; }
+  .dim { color: var(--text-dim); font-size: 12px; }
   .ok { color: var(--success); }
   .bad { color: var(--danger); }
   .bar { display: inline-block; width: 120px; height: 8px; border-radius: 4px; background: var(--line); vertical-align: middle; overflow: hidden; margin-right: 8px; }
@@ -369,4 +555,8 @@
   .log div.warn { color: var(--warning, #c90); }
   .log div.error { color: var(--danger); }
   select, input[type='search'] { max-width: 100%; }
+  .ports td { vertical-align: top; padding-top: 6px; padding-bottom: 6px; }
+  .portbox { display: inline-flex; align-items: center; gap: 6px; }
+  input.port { width: 84px; font-variant-numeric: tabular-nums; }
+  .btn.icon { padding: 4px 6px; display: inline-flex; align-items: center; }
 </style>

@@ -140,10 +140,52 @@ async function download(asset: Asset, to: string, progress: (done: number, total
 
 // Downloads the update found by checkForUpdate and installs it. Resolves when the app is about to exit.
 export async function installUpdate(progress: (done: number, total: number) => void): Promise<void> {
-  if (busy) throw new Error('an update is already running');
   if (!found?.available) throw new Error('no update to install');
+  await installAsset(found.asset, found.page, progress);
+}
+
+// Older releases, for the Downgrade button of Settings. Only GitHub release links can be listed (the list lives next to .../releases/latest).
+export interface ReleaseEntry { tag: string; version: string; name: string; body: string; date: string; prerelease: boolean; page: string; size: number; kind: 'appimage' | 'windows' | 'manual' }
+function releasesBase(): string {
+  const source = resolveUpdateSource(readSystem().updateSource);
+  if (!source) throw new Error('the updates provider link in Settings > Add-Ons is not a usable link');
+  const base = source.replace(/\/releases\/latest$/, '');
+  if (base === source) throw new Error('this updates provider cannot list older versions (only GitHub release links can)');
+  return base;
+}
+const GH_HEADERS = { 'User-Agent': 'Libertad-updater', Accept: 'application/vnd.github+json' };
+export async function listReleases(): Promise<{ current: string; releases: ReleaseEntry[] }> {
+  const base = releasesBase();
+  const res = await fetch(`${base}/releases?per_page=50`, { headers: GH_HEADERS, signal: AbortSignal.timeout(15000) });
+  if (!res.ok) throw new Error(res.status === 404 ? `no releases found at ${new URL(base).hostname} yet` : `${new URL(base).hostname} answered ${res.status}`);
+  const list = await res.json() as { tag_name: string; name?: string; body?: string; html_url: string; published_at?: string; prerelease?: boolean; draft?: boolean; assets?: Asset[] }[];
+  const current = app.getVersion();
+  const releases: ReleaseEntry[] = [];
+  for (const r of list) {
+    const version = String(r.tag_name).replace(/^v/i, '');
+    if (r.draft || !isNewer(current, version)) continue; // only versions older than the one in use
+    const asset = pickAsset(r.assets ?? [], process.platform, !!process.env.APPIMAGE);
+    const kind = asset ? (process.platform === 'win32' ? 'windows' : 'appimage') : 'manual';
+    // Where the app can install by itself, a release without its file cannot be offered
+    if ((process.platform === 'win32' || (process.platform === 'linux' && process.env.APPIMAGE)) && !asset) continue;
+    releases.push({ tag: String(r.tag_name), version, name: String(r.name || `Libertad ${version}`), body: String(r.body ?? ''), date: String(r.published_at ?? ''), prerelease: !!r.prerelease, page: r.html_url, size: asset?.size ?? 0, kind });
+  }
+  return { current, releases };
+}
+
+// Downloads and installs one chosen release (the same way as an update)
+export async function installVersion(tag: string, progress: (done: number, total: number) => void): Promise<void> {
+  if (!/^[\w.+-]{1,64}$/.test(tag)) throw new Error('not a release name');
+  const base = releasesBase();
+  const res = await fetch(`${base}/releases/tags/${encodeURIComponent(tag)}`, { headers: GH_HEADERS, signal: AbortSignal.timeout(15000) });
+  if (!res.ok) throw new Error(`release ${tag} not found (${res.status})`);
+  const rel = await res.json() as { html_url: string; assets?: Asset[] };
+  await installAsset(pickAsset(rel.assets ?? [], process.platform, !!process.env.APPIMAGE), rel.html_url, progress);
+}
+
+async function installAsset(asset: Asset | null, page: string, progress: (done: number, total: number) => void): Promise<void> {
+  if (busy) throw new Error('an update is already running');
   if (!app.isPackaged) throw new Error('updates install only in the packaged app');
-  const { asset, page } = found;
   if (!asset) { await shell.openExternal(page); return; }
   busy = true;
   try {

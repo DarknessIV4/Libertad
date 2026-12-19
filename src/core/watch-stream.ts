@@ -9,6 +9,7 @@ import { parseCap, capFps, capScale, isCapped, type ViewerCap } from '../lib/str
 import { store } from '../lib/settings.svelte.ts';
 import { limits } from './seats.ts';
 import { preferHardwareVideo } from '../lib/hw-codec.ts';
+import { swarmOrderFor, type CodecPref } from './codec-pref.ts';
 import { watchFileStreamState } from '../lib/watch-file-stream.svelte.ts';
 import { isAndroid } from '../lib/platform.ts';
 import { SWARM_LABEL } from './swarm-frames.ts';
@@ -27,7 +28,7 @@ const stereo = (sdp: string) => sdp.replace(/a=fmtp:(\d+) ([^\r\n]*useinbandfec=
 // Direct connections to viewers (core/seats.ts): 8 (one in a friend call) with the swarm off, and fewer legacy seats when seats
 // are kept for the seeds of a swarm. The swarm is the same one a shared screen uses (src/lib/swarm-host.ts, swarm-viewer.ts).
 const seatLimits = (s: Session, streamer: FileStreamer) => limits({
-  kind: s.kind, swarmOn: !!streamer.swarm, n: Math.max(1, (streamer.swarm?.count ?? 0) + 1), rate: shareSettings().bitrate * 1_000_000,
+  kind: s.kind, swarmOn: !!streamer.swarm, n: Math.max(1, (streamer.swarm?.count ?? 0) + 1), rate: shareSettings().rate * 1_000_000,
   uplink: streamer.uplink, configured: store.settings.shareMaxViewers
 });
 
@@ -248,7 +249,7 @@ class WatchFileStream {
         await this.applyQuality(rtpSender, streamer.caps.get(sender));
       }
       // Encode on the graphics card when this computer has one (otherwise the processor does 1080p of film)
-      await preferHardwareVideo(pc, stream.getVideoTracks()[0], 8, !!store.settings.shareAv1);
+      await preferHardwareVideo(pc, stream.getVideoTracks()[0], 8, store.settings.shareCodec as CodecPref);
       await pc.setLocalDescription({ type: 'answer', sdp: stereo((await pc.createAnswer()).sdp ?? '') });
       await this.gathered(pc);
       if (streamer.peers.get(sender)?.pc === pc && pc.localDescription) {
@@ -430,10 +431,10 @@ class WatchFileStream {
     const st = track.getSettings();
     const h = Math.min(st.height ?? c.height, c.height);
     const w = Math.round(h * (st.width && st.height ? st.width / st.height : 16 / 9));
-    const order: Encoding[] = store.settings.shareAv1 ? ['av1', 'h264'] : ['h264', 'av1'];
+    const order: Encoding[] = swarmOrderFor(store.settings.shareCodec as CodecPref);
     try {
       // A film: no screen content tools, and the last picture is sent again while it is paused
-      const host = await SwarmHost.start(track, { width: w, height: h, fps: c.fps, bitrate: c.bitrate * 1_000_000, screen: false, mode: c.mode }, order, {
+      const host = await SwarmHost.start(track, { width: w, height: h, fps: c.fps, bitrate: c.rate * 1_000_000, screen: false, mode: c.mode }, order, {
         uplinkBps: () => streamer.uplink,
         legacySeats: () => streamer.peers.size - (streamer.swarm?.directCount ?? 0),
         maxViewers: () => store.settings.shareMaxViewers,
@@ -491,7 +492,7 @@ class WatchFileStream {
       void this.send(s, [viewer], WATCH.swarmWatch, { swarm: 0 });
       return;
     }
-    switch (pathFor(caps, { swarm: true, enc: host.enc }, isCapped(streamer.caps.get(viewer)))) {
+    switch (pathFor(caps, { swarm: true, enc: host.enc, small: host.small }, isCapped(streamer.caps.get(viewer)))) {
       case 'hello':
         // Told privately, and not in the roster until it accepted the notice
         void this.send(s, [viewer], WATCH.swarmRoster, host.hello(), false);
@@ -513,10 +514,13 @@ class WatchFileStream {
       if (dc.label !== SWARM_LABEL || streamer.peers.get(viewer)?.pc !== pc || !streamer.swarm?.isSeed(viewer)) { if (dc.label !== SWARM_LABEL) dc.close(); return; }
       const host = streamer.swarm;
       dc.binaryType = 'arraybuffer';
-      const up = () => host.linkSeed(viewer, { id: viewer, send: b => dc.send(b as Uint8Array<ArrayBuffer>), buffered: () => dc.bufferedAmount });
+      const up = () => host.linkSeed(viewer, {
+        send: b => dc.send(b as Uint8Array<ArrayBuffer>), buffered: () => dc.bufferedAmount,
+        onLow: cb => { dc.bufferedAmountLowThreshold = 200_000; dc.addEventListener('bufferedamountlow', cb); }
+      });
       dc.addEventListener('open', up);
-      dc.addEventListener('message', ev => { if (ev.data instanceof ArrayBuffer) void host.node.receive(viewer, new Uint8Array(ev.data)); });
-      dc.addEventListener('close', () => host.node.removeLink(viewer));
+      dc.addEventListener('message', ev => { if (ev.data instanceof ArrayBuffer) host.engine.client.receive(viewer, ev.data); });
+      dc.addEventListener('close', () => host.engine.client.removeLink(viewer));
       if (dc.readyState === 'open') up();
     });
     pc.addEventListener('connectionstatechange', () => {
@@ -580,7 +584,7 @@ class WatchFileStream {
     const encs = await decodableEncodings();
     if (this.swarmOf(s, host) !== sw || sw.off) return;
     if (!sw.quiet) sw.quiet = setTimeout(() => { sw.quiet = null; if (!sw.view?.liveNow) this.swarmGiveUp(s, host, 'the host did not answer'); }, 8000);
-    void this.send(s, [host], WATCH.swarmWatch, encodeCaps({ enc: encs, swarm: true, consent: sw.choice === 'allow' }));
+    void this.send(s, [host], WATCH.swarmWatch, encodeCaps({ enc: encs, swarm: true, consent: sw.choice === 'allow', small: true }));
   }
 
   // The swarm does not work for this viewer (no decoder, no keyframe in time, a stalled picture, a capped picture, a host

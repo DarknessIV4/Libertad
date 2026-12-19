@@ -149,10 +149,10 @@ test('a neighbor that floods is dropped, and so is one that sends manifests sign
   n.addLink({ id: 50, send: b => sent.push(b), buffered: () => 0 });
   n.addLink({ id: 51, send: b => sent.push(b), buffered: () => 0 });
   const piece = encodePiece({ streamId: s.streamId, frameId: 1, index: 0, count: 1, layer: 0, data: new Uint8Array(100) });
-  for (let i = 0; i < 1600; i++) await n.receive(50, piece);
+  for (let i = 0; i < 16100; i++) await n.receive(50, piece);
   assert.ok(s.drops.length === 0 || s.drops[0].link === 50);
   // one flood strike is not enough by itself; keep going across windows
-  for (let w = 0; w < 3; w++) { s.net.time += 1000; for (let i = 0; i < 1600; i++) await n.receive(50, piece); }
+  for (let w = 0; w < 3; w++) { s.net.time += 1000; for (let i = 0; i < 16100; i++) await n.receive(50, piece); }
   assert.ok(n.isBanned(50), 'flooding neighbor was not dropped');
   // forged manifests
   const stranger = await newStreamKey();

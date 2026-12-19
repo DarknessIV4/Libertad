@@ -7,6 +7,10 @@
   import { clockOf, dayOf, dayLabel, fullTime } from '../lib/time.ts';
   import GroupPicture from './GroupPicture.svelte';
   import GroupFile from './GroupFile.svelte';
+  import { groupFiles } from '../lib/group-files.svelte.ts';
+  import { gifs } from '../lib/gifs.svelte.ts';
+  import { stickers, stickerId, isStickerText } from '../lib/stickers.svelte.ts';
+  import PollCard from './PollCard.svelte';
   import { offlineAvatar } from '../lib/offline-self.ts';
   import { menu, type MenuItem } from '../lib/menu.svelte.ts';
   import { ui } from '../lib/ui.svelte.ts';
@@ -20,7 +24,14 @@
 
   // The messages of the chat channel on screen (the group's own Chat has the ones written without a channel)
   const channel = $derived(groups.textChannel(id));
-  const all = $derived((groups.logs[id] ?? []).filter(m => (m.ch ?? '') === channel));
+  const raw = $derived(groups.logs[id] ?? []);
+  // Votes are not messages of the chat: each one is counted in its poll
+  const all = $derived(raw.filter(m => !m.vote && (m.ch ?? '') === channel));
+  const votesOf = $derived.by(() => {
+    const by = new Map<string, P2pGroupMessage[]>();
+    for (const m of raw) if (m.vote && m.re) { const l = by.get(m.re); if (l) l.push(m); else by.set(m.re, [m]); }
+    return by;
+  });
   // Only the newest messages are drawn (Settings, Groups); going up to the top loads as many older ones, and so on
   const perLoad = $derived(store.settings.groupShowLimit !== false ? Math.max(1, Math.round(Number(store.settings.groupShowCount)) || 30) : 0);
   let visible = $state(0);
@@ -135,7 +146,7 @@
     }
     return out.reverse();
   }
-  const snippet = (q: P2pGroupMessage) => (q.text ? q.text.replace(/\s+/g, ' ').slice(0, 140) : q.file ? q.file.name : 'Picture');
+  const snippet = (q: P2pGroupMessage) => (q.poll ? `Poll: ${q.text.replace(/\s+/g, ' ').slice(0, 130)}` : q.text && !isStickerText(q.text) ? q.text.replace(/\s+/g, ' ').slice(0, 140) : q.file ? q.file.name : isStickerText(q.text) ? 'Sticker' : 'Picture');
   let flash = $state('');
   let flashTimer: ReturnType<typeof setTimeout> | undefined;
   // Clicking the quote goes to the original message, loading older ones first when it is above what is drawn
@@ -179,6 +190,16 @@
     if (await p2p.deleteGroupMessage(id, m.id)) groups.remove(id, m.id);
     else say('The message could not be deleted.');
   }
+  // The id of each picture on screen (made from its bytes, see stickerId), worked out when the pointer comes over it, so its menu can say
+  // whether it is one of my favourites already
+  const picIds = new Map<string, string>();
+  function warmPicture(m: P2pGroupMessage) {
+    const img = m.img;
+    const k = `${id}:${img?.h}`;
+    if (!img?.have || picIds.has(k)) return;
+    picIds.set(k, '');
+    void p2p.groupImage(id, img.h).then(b => (b ? stickerId(b) : '')).then(sid => { if (sid) picIds.set(k, sid); else picIds.delete(k); }, () => picIds.delete(k));
+  }
   function messageMenu(e: MouseEvent, m: P2pGroupMessage) {
     // A picture of a person has no menu of its own here (not the picture menu of the app)
     if (!m.mine && (e.target as Element | null)?.closest?.('.avatar')) { e.preventDefault(); return; }
@@ -186,13 +207,39 @@
     if (e.defaultPrevented || (e.target as Element | null)?.closest?.('a')) return;
     // Every message can be answered; only my own can be edited or deleted
     const items: MenuItem[] = [{ label: 'Reply', action: () => groups.reply(id, m, m.mine ? 'You' : nameOf(m.author, m.name)) }];
+    // A picture (a sticker) or a GIF that was sent can be kept in my own favourites, in the Stickers and GIFs menu of this computer
+    if (m.img?.have) {
+      const img = m.img;
+      // Known once the pointer has been over the picture (warmPicture); a picture that was not hovered first (a long press) says Add
+      const sid = picIds.get(`${id}:${img.h}`);
+      const kept = !!sid && stickers.isFav(sid);
+      items.push({ label: kept ? 'Remove from favourites' : 'Add to favourites', action: () => void (async () => {
+        const bytes = await p2p.groupImage(id, img.h);
+        if (!bytes) { say('The picture could not be added.'); return; }
+        const now = await stickerId(bytes);
+        picIds.set(`${id}:${img.h}`, now);
+        if (stickers.isFav(now)) { stickers.toggleFav(now); say('Removed from your favourites.'); return; }
+        const s = await stickers.addBytes(bytes, img.mime, 'sticker', true).catch(() => null);
+        say(s ? 'Added to your favourites.' : 'The picture could not be added.');
+      })() });
+    } else if (GIF.test(m.text.trim())) {
+      const url = m.text.trim();
+      const gif = { id: url.split('/').at(-2) ?? url, preview: url, url };
+      items.push(gifs.isFav(gif)
+        ? { label: 'Remove from favourites', action: () => gifs.toggleFav(gif) }
+        : { label: 'Add to favourites', action: () => { gifs.toggleFav(gif); say('Added to your favourites.'); } });
+    }
+    // A voice message is saved from its menu
+    if (m.file?.have && m.file.mime.startsWith('audio/')) { const f = m.file; items.push({ label: 'Save', action: () => void groupFiles.save(id, f) }); }
     // Copy Message: the whole text of the message as it was written (a picture or file alone has no text to copy)
     if (m.text.trim()) items.push({ label: 'Copy Message', action: () => { navigator.clipboard.writeText(m.text).catch(() => say('The message could not be copied.')); } });
-    if (m.mine) items.push(
+    if (m.mine && !m.poll) items.push(
       { label: 'Edit', action: () => (ui.prompt = {
         title: 'Edit message', label: 'The others in the group get the new text', confirm: 'Save', initial: m.text,
         input: 'multiline', maxlength: MAX_GROUP_TEXT, onsubmit: v => { void edit(m, v); }
-      }) },
+      }) }
+    );
+    if (m.mine) items.push(
       { label: 'Delete', danger: true, action: () => (ui.prompt = {
         title: 'Delete message?', label: '', confirm: 'Delete', danger: true, input: 'none',
         text: p2p.state.running
@@ -231,10 +278,10 @@
       {@const day = newDay(i)}
       {@const same = !day && grouped(i)}
       {#if day}<div class="day" role="separator"><span>{dayLabel(m.at)}</span></div>{/if}
-      {@const segs = m.text && !GIF.test(m.text) ? segments(m.text, m.author, mctx) : []}
-      {@const called = !m.mine && m.text ? mentionColor(m.text, m.author, mctx, selfKey) : null}
+      {@const segs = m.text && !m.poll && !GIF.test(m.text) && !isStickerText(m.text) ? segments(m.text, m.author, mctx) : []}
+      {@const called = !m.mine && m.text && !m.poll ? mentionColor(m.text, m.author, mctx, selfKey) : null}
       <!-- svelte-ignore a11y_no_static_element_interactions -->
-      <div class="msg" class:same class:mine={m.mine} class:flash={flash === m.id} class:mention={called !== null} style:--mc={called || undefined} data-id={m.id} oncontextmenu={e => messageMenu(e, m)}>
+      <div class="msg" class:same class:mine={m.mine} class:flash={flash === m.id} class:mention={called !== null} style:--mc={called || undefined} data-id={m.id} oncontextmenu={e => messageMenu(e, m)} onpointerenter={() => warmPicture(m)}>
         <span class="face">{#if !same}<Avatar name={nameOf(m.author, m.name)} size={36} src={m.mine ? offlineAvatar() : pictureOf(m.author)} />{/if}</span>
         <div class="body">
           {#if !same}<div class="meta"><strong>{m.mine ? 'You' : nameOf(m.author, m.name)}</strong><time datetime={new Date(m.at).toISOString()} title={fullTime(m.at)}>{clockOf(m.at)}</time></div>{/if}
@@ -249,16 +296,18 @@
               {/each}
             </div>
           {/if}
-          {#if m.img}<GroupPicture {id} img={m.img} />{/if}
+          {#if m.img}<GroupPicture {id} img={m.img} sticker={isStickerText(m.text)} />{/if}
           {#if m.file}<GroupFile {id} file={m.file} />{/if}
-          {#if !m.text}
-            <!-- a picture or a file alone -->
+          {#if m.poll}
+            <PollCard {id} msg={m} votes={votesOf.get(m.id) ?? []} {selfKey} nameOf={k => nameOf(k, '')} note={say} />
+          {:else if !m.text || (m.img && isStickerText(m.text))}
+            <!-- a picture, a sticker or a file alone -->
           {:else if GIF.test(m.text)}
             <img class="gif" src={m.text} alt="GIF" loading="lazy" referrerpolicy="no-referrer" />
           {:else}
             <p>{#each segs as p, k (k)}{#if p.t === 'link'}<a href={p.s} target="_blank" rel="noopener noreferrer">{p.s}</a>{:else if p.t === 'role'}<span class="mtag role" style:--c={p.color} title={p.role === 'everyone' ? 'Everybody in the group' : 'Everybody with this role'}>{p.s}</span>{:else if p.t === 'person'}<span class="mtag">{p.s}</span>{:else}{p.s}{/if}{/each}{#if m.edited}<span class="edited" title="Edited {fullTime(m.edited)}">(edited)</span>{/if}</p>
           {/if}
-          {#if m.edited && !m.text}<p class="edited-only"><span class="edited" title="Edited {fullTime(m.edited)}">(edited)</span></p>{/if}
+          {#if m.edited && (!m.text || isStickerText(m.text))}<p class="edited-only"><span class="edited" title="Edited {fullTime(m.edited)}">(edited)</span></p>{/if}
         </div>
       </div>
     {/each}

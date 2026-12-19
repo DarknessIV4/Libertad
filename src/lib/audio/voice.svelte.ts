@@ -151,7 +151,7 @@ class VoiceEngine {
   // The browser's Opus codec (WebCodecs), or our own in WebAssembly where the browser has none
   private opus: Opus | null = null;
   private encoder: AudioEncoder | WasmEncoder | null = null;
-  private decoders = new Map<number, { decoder: AudioDecoder | WasmDecoder; lastFrame: number; lastAt: number; timer: ReturnType<typeof setTimeout> | null }>();
+  private decoders = new Map<number, { decoder: AudioDecoder | WasmDecoder; lastFrame: number; lastAt: number; ended?: boolean; timer: ReturnType<typeof setTimeout> | null }>();
   private client: MumbleClient | null = null;
   private call: CallLink | null = null;
   // Where your voice goes: 0 normal talking, 1 the whisper list of "Deafen for me" (see deafen-for.svelte.ts)
@@ -1012,7 +1012,13 @@ class VoiceEngine {
       if (user) this.setSessionGain(session, this.settings.userVolumes[userKey(user)] ?? 1);
       else if (memberKey) this.setSessionGain(session, this.settings.userVolumes[memberKey] ?? 1);
     }
-    d.lastAt = performance.now();
+    const now = performance.now();
+    // A packet that comes after a later one (over UDP, or a second path during a change of relay) or twice: played now it would
+    // put old speech after new, a stutter the decoder cannot hide. Only a short way back counts; a counter that starts over
+    // (a new transmission) is far behind and is taken as new.
+    if (d.lastFrame >= 0 && !d.ended && p.frame <= d.lastFrame && d.lastFrame - p.frame < 30 && now - d.lastAt < 500 && p.opus.length) return;
+    d.ended = p.last;
+    d.lastAt = now;
     if (d.lastFrame >= 0 && p.frame > d.lastFrame + 6 && p.frame - d.lastFrame < 500) this.stats.lost++;
     d.lastFrame = p.frame;
 
@@ -1025,6 +1031,8 @@ class VoiceEngine {
         }
       } else d.decoder.decode(new EncodedAudioChunk({ type: 'key', timestamp: p.frame * 10000, data: p.opus }));
     }
+    // The end of a transmission: the player then knows that running dry is the speaker having finished, not the audio being late
+    if (p.last) this.playback?.port.postMessage({ session: p.session, end: true });
     if (!this.talking[p.session]) this.talking[p.session] = true;
     if (d.timer) clearTimeout(d.timer);
     // Speaking ends with the terminator, or when packets stop arriving

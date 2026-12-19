@@ -92,13 +92,40 @@ export async function checkAndroidUpdate(): Promise<AndroidUpdate> {
 }
 
 // Downloads, checks and opens the installer. Resolves once Android's installer is on screen.
-export async function installAndroidUpdate(u: AndroidUpdate, progress: (done: number, total: number) => void): Promise<void> {
+export async function installAndroidUpdate(u: { url: string; sha256: string; size: number }, progress: (done: number, total: number) => void): Promise<void> {
   const p = await plugin();
   const handle = await p.addListener('progress', e => progress(e.done, e.total));
   try {
     const { path } = await p.download({ url: u.url, sha256: u.sha256, size: u.size });
     await p.install({ path });
   } finally { void handle.remove(); }
+}
+
+// Older releases that have an APK for this phone, for Settings > System > Downgrade (GitHub release links only)
+export interface AndroidRelease { tag: string; version: string; name: string; body: string; date: string; prerelease: boolean; page: string; size: number; url: string; sha256: string }
+export async function listAndroidReleases(): Promise<{ current: string; releases: AndroidRelease[] }> {
+  const me = await (await plugin()).info();
+  const source = resolveUpdateSource(load<{ updatesUrl?: string }>('libertad.settings', {}).updatesUrl);
+  if (!source) throw new Error('the updates provider link in Settings > Add-Ons is not a usable link');
+  const base = source.replace(/\/releases\/latest$/, '');
+  if (base === source) throw new Error('this updates provider cannot list older versions (only GitHub release links can)');
+  const host = new URL(base).hostname;
+  const res = await fetch(`${base}/releases?per_page=50`, { headers: { Accept: 'application/vnd.github+json' }, signal: AbortSignal.timeout(15000) });
+  if (!res.ok) throw new Error(res.status === 404 ? `no releases found at ${host} yet` : `${host} answered ${res.status}`);
+  const list = await res.json() as { tag_name: string; name?: string; body?: string; html_url: string; published_at?: string; prerelease?: boolean; draft?: boolean; assets?: Asset[] }[];
+  const releases: AndroidRelease[] = [];
+  for (const r of list) {
+    const version = String(r.tag_name).replace(/^v/i, '');
+    if (r.draft || !isNewer(me.version, version)) continue;
+    const asset = pick(r.assets ?? [], me.flavor);
+    if (!asset) continue;
+    releases.push({
+      tag: String(r.tag_name), version, name: String(r.name || `Libertad ${version}`), body: String(r.body ?? ''), date: String(r.published_at ?? ''),
+      prerelease: !!r.prerelease, page: r.html_url, size: asset.size, url: asset.browser_download_url,
+      sha256: asset.digest?.startsWith('sha256:') ? asset.digest.slice(7).toLowerCase() : ''
+    });
+  }
+  return { current: me.version, releases };
 }
 
 export const androidAutoUpdate = {

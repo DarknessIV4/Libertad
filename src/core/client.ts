@@ -2,9 +2,13 @@ import { Emitter } from './emitter.ts';
 import { FrameReader, frame, type Codec, type MessageName } from './proto.ts';
 import type { Transport } from './transport.ts';
 
-export const CLIENT_RELEASE = 'Libertad 0.7.1';
+export const CLIENT_RELEASE = 'Libertad 0.7.2';
 const VERSION = { major: 1, minor: 5, patch: 0 };
 const PING_INTERVAL_MS = 15000;
+// A connection that died without a close (the network changed, a VPN, a Wi-Fi that dropped) never says so. When nothing at all has
+// come from the server for QUIET_MS it is asked every PROBE_GAP_MS; when still nothing has come for DEAD_AFTER_MS the connection is
+// given up (the page then makes a new one by itself).
+const QUIET_MS = 5000, PROBE_GAP_MS = 3000, DEAD_AFTER_MS = 15000;
 
 // Murmur drops these messages without telling the client when they come too fast
 // (leaky bucket, defaults messageburst=5 and messagelimit=1/s). Its bucket restarts its timer
@@ -209,6 +213,9 @@ export class MumbleClient extends Emitter<ClientEvents> {
   private transport: Transport | null = null;
   private reader = new FrameReader();
   private pingTimer: ReturnType<typeof setInterval> | null = null;
+  private watchdog: ReturnType<typeof setInterval> | null = null;
+  private lastRx = 0;
+  private lastProbe = 0;
   private closed = false;
   private bucket = 0;          // our estimate of the server's bucket level
   private lastLimited = 0;     // when the last rate-limited message was sent
@@ -242,7 +249,9 @@ export class MumbleClient extends Emitter<ClientEvents> {
       // Ask the server for a fresh nonce (an empty CryptSetup)
       udp.onResync = () => this.send('CryptSetup', {});
     }
+    this.lastRx = Date.now();
     transport.onData = chunk => {
+      this.lastRx = Date.now();
       try {
         this.reader.push(chunk, (id, body) => this.handleFrame(id, body));
       } catch (e) {
@@ -267,6 +276,24 @@ export class MumbleClient extends Emitter<ClientEvents> {
       client_type: 0
     });
     this.pingTimer = setInterval(() => this.ping(), PING_INTERVAL_MS);
+    this.watchdog = setInterval(() => this.checkQuiet(), 2000);
+  }
+
+  private checkQuiet(): void {
+    if (this.closed) return;
+    const now = Date.now(), idle = now - this.lastRx;
+    if (idle >= DEAD_AFTER_MS) { this.disconnect('Connection lost: the server stopped answering'); return; }
+    if (idle >= QUIET_MS && now - this.lastProbe >= PROBE_GAP_MS) { this.lastProbe = now; this.ping(); }
+  }
+
+  // The network changed: ask the server now, and give the connection up if nothing comes back soon (a connection that still works
+  // answers at once and nothing else happens)
+  checkAlive(ms = 4000): void {
+    if (this.closed || !this.transport) return;
+    const at = this.lastRx;
+    this.lastProbe = Date.now();
+    this.ping();
+    setTimeout(() => { if (!this.closed && this.lastRx === at) this.disconnect('Connection lost: no answer after the network changed'); }, ms);
   }
 
   disconnect(reason = 'Disconnected'): void {
@@ -523,6 +550,8 @@ export class MumbleClient extends Emitter<ClientEvents> {
     if (this.closed) return;
     this.closed = true;
     if (this.pingTimer) clearInterval(this.pingTimer);
+    if (this.watchdog) clearInterval(this.watchdog);
+    this.watchdog = null;
     if (this.queueTimer) clearTimeout(this.queueTimer);
     this.pingTimer = null;
     this.queueTimer = null;

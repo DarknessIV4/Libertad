@@ -6,7 +6,9 @@ import { NO_DEP, T_PIECE } from '../src/core/swarm-frames.ts';
 export function rng(seed: number) { return () => (seed = (seed * 1664525 + 1013904223) >>> 0) / 2 ** 32; }
 
 interface Msg { at: number; from: number; to: number; bytes: Uint8Array; seq: number }
-export interface Edge { latency: number; loss: number; capBps: number }
+// `mtu`: the bytes one packet carries. When it is set, a message is lost when ANY of its packets is (what an unreliable SCTP channel does
+// with a message that is cut into packets), so the chance of losing it is 1 - (1 - loss) ^ packets
+export interface Edge { latency: number; loss: number; capBps: number; mtu?: number }
 
 export class Net {
   time = 0;
@@ -45,7 +47,7 @@ export class Net {
     const start = Math.max(this.time, this.busy.get(k) ?? 0);
     const tx = b.length * 8 / e.capBps * 1000;
     this.busy.set(k, start + tx);
-    if (this.rand() < e.loss) return;
+    if (this.rand() < (e.mtu ? 1 - (1 - e.loss) ** Math.ceil(b.length / e.mtu) : e.loss)) return;
     this.queue.push({ at: start + tx + e.latency, from, to, bytes: b.slice(), seq: this.seq++ });
   }
 
@@ -79,13 +81,15 @@ export class FakeEncoder {
   everyKey: number;
   rand: () => number;
   frames = new Map<number, Frame>();
+  // the size of a keyframe and of the other frames (a delta is 9000 to 18000 bytes more than `delta`)
+  keySize = 60_000;
   constructor(seed = 7, everyKey = 120) { this.rand = rng(seed); this.everyKey = everyKey; }
   next(): Frame {
     const id = this.id++;
     const key = this.forceKey || id % this.everyKey === 0;
     this.forceKey = false;
     const layer = key ? 0 : [0, 2, 1, 2][id % 4];
-    const size = key ? 60_000 : 9000 + Math.floor(this.rand() * 9000);
+    const size = key ? this.keySize : 9000 + Math.floor(this.rand() * 9000);
     const data = Uint8Array.from({ length: size }, () => Math.floor(this.rand() * 256));
     // dependency: the last frame of a lower layer; layer 0 depends on the previous layer 0
     let dep = NO_DEP;
@@ -116,13 +120,13 @@ export interface Setup {
   addViewer(id: number, o?: Partial<NodeOptions>): SwarmNode;
 }
 
-export async function setup(seed = 3, everyKey = 120): Promise<Setup> {
+export async function setup(seed = 3, everyKey = 120, sharerOpts: Partial<NodeOptions> = {}): Promise<Setup> {
   const net = new Net(seed);
   const streamKey = await newStreamKey();
   const streamId = randomStreamId();
   const enc = new FakeEncoder(seed + 10, everyKey);
   const keyAsks = { n: 0 };
-  const sharer = new SwarmNode({ now: () => net.time, streamId, key: streamKey, rand: net.rand, forwardBps: 0, requestEncoderKey: () => { keyAsks.n++; enc.forceKey = true; } });
+  const sharer = new SwarmNode({ now: () => net.time, streamId, key: streamKey, rand: net.rand, forwardBps: 0, requestEncoderKey: () => { keyAsks.n++; enc.forceKey = true; }, ...sharerOpts });
   net.nodes.set(0, sharer);
   const got = new Map<number, Frame[]>();
   const gaps = new Map<number, number>();

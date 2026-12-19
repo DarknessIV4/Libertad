@@ -125,6 +125,7 @@
     { id: 'ap-sync', label: 'Sync transparency sliders', section: 'Appearance', kind: 'toggle', keywords: 'glass', checked: () => s.glassSync, toggle: on => { s.glassSync = on; save(); } },
     { id: 'ap-round', label: 'Rounded edges', section: 'Appearance', kind: 'toggle', checked: () => s.rounded, toggle: on => { s.rounded = on; save(); },
       sliders: () => [{ id: 'round', label: 'Roundness', min: 0, max: 200, step: 1, value: () => s.roundness, set: n => { s.roundness = n; save(); }, fmt: n => `${n}%` }] },
+    { id: 'ap-lite', label: 'Simplify the look while streaming', section: 'Appearance', kind: 'toggle', keywords: 'blur glass stream gif background performance', checked: () => s.streamLite !== false, toggle: on => { s.streamLite = on; save(); } },
     // Experience
     { id: 'ex-hints', label: 'Show hints on hover', section: 'Experience', kind: 'toggle', keywords: 'tooltips', checked: () => s.hints, toggle: on => { s.hints = on; save(); } },
     { id: 'ex-gsc', label: 'Shortcuts work in the background', section: 'Experience', kind: 'toggle', keywords: 'keyboard global', checked: () => s.shortcutsGlobal, toggle: on => { s.shortcutsGlobal = on; save(); } },

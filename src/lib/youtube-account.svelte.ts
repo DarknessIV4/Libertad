@@ -83,5 +83,10 @@ class YoutubeAccount {
 }
 export const youtubeAccount = new YoutubeAccount();
 
-// Where the embedded player is loaded from
-export const youtubeHost = () => youtubeAccount.signedIn ? 'https://www.youtube.com' : 'https://www.youtube-nocookie.com';
+// Where the embedded player is loaded from. The cookie-free address is the one that plays: the signed-in one (youtube.com) was seen to
+// freeze both picture and sound a minute or two in, or at once after a jump forward, while youtube-nocookie.com played the same video
+// normally. So the player starts from the cookie-free address, and the signed-in one is what it falls back to (a player that never
+// starts, as with YouTube's bot check, or one that stalls, is loaded again from the other address, see YouTubePlayer).
+export const youtubeHost = () => 'https://www.youtube-nocookie.com';
+// The other address: it carries the sign-in, which makes a bot check less likely
+export const youtubeSignedInHost = () => 'https://www.youtube.com';

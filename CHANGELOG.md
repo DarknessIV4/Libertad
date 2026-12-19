@@ -2,6 +2,31 @@
  
 All notable changes to Libertad.
 
+## 0.7.2 - 2026-12-19
+
+### Fixed:
+
+- in servers & Calls, Disconnecting whenever a network change happens, now tries to reconnect by itself.
+- Screenshare stopping on any network change or freezing.
+- HyperDHT not wokring on linux because of the firewall, now prompts you to allow the ports in firewall.
+- File sharing, stooping or stuttering or lagging.
+- Other app and UI fixes.
+
+### Changed:
+
+- File sharing: hashing files is much faster now.
+- File sharing: network changes in sharing, to insure more stability and faster sharing.
+- Screen sharing: edits to the capture and share algorithm, to insure more stability.
+- Screen sharing: better detection for supported codecs, and usage.
+- Developer Menu: Added testings for file sharing, better screen sharing tests, and testing for youtube player.
+- How some other stuff work
+
+### Added:
+
+- Voice records in saved groups only.
+- New stickers adding and menu, inside the GIFs menu (which has a new icon now).
+- New menu in saved groups, has file sharing option inside it, and a new camera option to send camera shots.
+
 ## 0.7.1 - 2026-12-13
 
 ### Not Fixed Yet:

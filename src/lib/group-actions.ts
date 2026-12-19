@@ -74,7 +74,8 @@ export const callLabel = (g: P2pSavedGroup, ch?: string): string => {
 // id: the id the group's rules know the channel by (GroupChannel.id)
 export function channelMenu(e: MouseEvent, g: P2pSavedGroup, ch: { id: string; name: string; kind: 'text' | 'voice' }): void {
   const edit = mayDo(g, 'editChannels');
-  const items: MenuItem[] = [];
+  // Settings first, for everyone: who may see the channel and what may be done in it (only those who may edit channels can change them)
+  const items: MenuItem[] = [{ label: 'Settings', action: () => { ui.channelSettings = { group: g.id, channel: ch.id }; } }];
   // A chat channel under a voice channel: the chat shown in the middle while in that call (one for each voice channel)
   if (ch.kind === 'voice' && mayDo(g, 'createChannels') && !chatUnder(g, wireChannel(ch.id))) items.push({ label: 'Add a chat channel', action: () => addChannel(g, 'text', ch.id) });
   if (edit) {
@@ -90,7 +91,6 @@ export function channelMenu(e: MouseEvent, g: P2pSavedGroup, ch: { id: string; n
       } }
     );
   }
-  if (!items.length) return;
   e.preventDefault();
   e.stopPropagation();
   menu.show(e, items);

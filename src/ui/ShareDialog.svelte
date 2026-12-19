@@ -10,6 +10,9 @@
   import type { YoutubeResult } from '../core/youtube-search.ts';
   import { parseEpisode, episodesFrom, isVideoName, MAX_LINKS, MAX_QUEUE, type TorrentInfo, type TorrentMeta } from '../core/torrent-meta.ts';
   import { store } from '../lib/settings.svelte.ts';
+  import { suggestedBitrate } from '../core/share-bitrate.ts';
+  import { encodeSupport } from '../lib/encode-support.ts';
+  import { PREF_MIME, PREF_NAME, swarmCarries, type ChosenCodec, type CodecPref } from '../core/codec-pref.ts';
   import { watchMemo, memoText } from '../lib/watch-memo.svelte.ts';
   let memoOpen = $state(false);
   let memoEl = $state<HTMLElement>();
@@ -68,7 +71,32 @@
   // The four stream choices, each a slider over the offered values
   const modeIds = Object.keys(SHARE_MODES) as ShareMode[];
   const set = () => store.saveSettings();
+
+  // ─── The video codec: Automatic, or one this computer can really send ───
+  // What can be sent is found out once per run of the app (a small picture is sent and decoded on this computer with only that codec
+  // offered, src/lib/encode-support.ts); the list fills in as the answers come. The codec chosen is always in the list.
+  const CODEC_IDS: ChosenCodec[] = ['h264', 'av1', 'vp9', 'vp8'];
+  let codecProbes = $state<Partial<Record<ChosenCodec, { ok: boolean; hw: boolean | null }>>>({});
+  let codecChecking = $state(false);
+  async function checkCodecs() {
+    codecChecking = true;
+    try {
+      for (const id of CODEC_IDS) { const r = await encodeSupport(PREF_MIME[id]); codecProbes[id] = { ok: r.ok, hw: r.hw }; }
+    } catch { /* the list stays as it is */ } finally { codecChecking = false; }
+  }
+  if (desktop) void checkCodecs();
+  // With the swarm on only AV1 and H.264 are offered (it carries those two), and a VP9 or VP8 choice made earlier becomes Automatic
+  const codecChoices = $derived(CODEC_IDS.filter(id => (codecProbes[id]?.ok || store.settings.shareCodec === id) && (!store.settings.shareSwarm || swarmCarries(id))));
+  $effect(() => {
+    if (store.settings.shareSwarm && !swarmCarries(store.settings.shareCodec as CodecPref)) { store.settings.shareCodec = 'auto'; store.saveSettings(); }
+  });
+  const codecName = (id: ChosenCodec) => `${PREF_NAME[id]}${codecProbes[id]?.hw === true ? ' (graphics chip)' : codecProbes[id]?.hw === false ? ' (processor)' : ''}`;
+  const codecHelp = $derived(`The video codec for direct streams${store.settings.shareSwarm ? ' and for the swarm' : ''}. Automatic is what the app picks: the graphics chip's encoder when this computer has one, the best the processor keeps up with otherwise. Choosing a codec puts it first for every viewer; a viewer that cannot decode it still gets another one automatically. Only codecs this computer can really send are listed.${store.settings.shareSwarm ? ' "Share between viewers" is on, so only AV1 and H.264 are offered: the swarm carries those two.' : ''}`);
   const q = $derived(shareSettings());
+  // Shown faintly beside the bitrate: what the Quality and FPS sliders together usually need (a hint; the limit is still the person's choice)
+  // The Android capture never goes above 60 FPS (android-capture.ts), so 120 there is suggested as 60
+  const suggestedFps = $derived(isAndroid() ? Math.min(q.fps, 60) : q.fps);
+  const suggested = $derived(suggestedBitrate(q.height, suggestedFps, SHARE_BITRATES));
 
   // Watch together state
   let watchMode = $state<WatchMode>(isTest ? 3 : 1);
@@ -703,6 +731,16 @@
   onDestroy(() => { if (!handedOver) dropPreview(); });
 </script>
 
+{#snippet codecPicker(id: string)}
+  <label class="check" for={id} title={codecHelp}>Video codec
+    <select {id} bind:value={store.settings.shareCodec} onchange={set}>
+      <option value="auto">Automatic</option>
+      {#each codecChoices as c (c)}<option value={c}>{codecName(c)}</option>{/each}
+    </select>
+    {#if codecChecking}<span class="dim">checking...</span>{/if}
+  </label>
+{/snippet}
+
 <Modal title={test ? 'Torrent together (test)' : kind === 'camera' ? 'Share your camera' : kind === 'watch' ? 'Watch together' : 'Share your screen'} {onclose} width={760}>
   {#if test}<p class="help">A test: choose and look up a torrent exactly as for a party, then press Start. It plays in the preview on the Developer tab, on this computer only. Nobody is told and nothing is shared.</p>
   {:else}<p class="help">Libertad users in your channel can watch (and, with Cross-Room Watching on, other rooms too). Nothing is sent until you press Start sharing.</p>{/if}
@@ -1046,9 +1084,7 @@
           </select>
         </label>
       {/if}
-      <label class="check" title="Uses the AV1 video codec when this computer's graphics card can encode it. Viewers that cannot decode AV1 get another codec automatically. Not yet measured on real streams.">
-        <input type="checkbox" bind:checked={store.settings.shareAv1} onchange={set} /> Use AV1 when supported
-      </label>
+      {@render codecPicker('sh-codec')}
       </div>
     </div>
   {:else if desktop && kind === 'watch' && watchMode === 2}
@@ -1065,9 +1101,7 @@
           </select>
         </label>
       {/if}
-      <label class="check" title="Uses the AV1 video codec when this computer's graphics card can encode it. Viewers that cannot decode AV1 get another codec automatically. Not yet measured on real streams.">
-        <input type="checkbox" bind:checked={store.settings.shareAv1} onchange={set} /> Use AV1 when supported
-      </label>
+      {@render codecPicker('sh-codec-w')}
       </div>
     </div>
   {:else if !desktop && kind === 'screen'}
@@ -1081,9 +1115,11 @@
   <!-- A YouTube party encodes nothing; a streamed file is encoded with these -->
   <fieldset class="quality" disabled={kind === 'watch' && (watchMode === 1 || watchMode === 3)}>
     <div>
-      <label for="sh-bitrate">Bitrate limit: {q.bitrate} Mbit/s</label>
-      <input id="sh-bitrate" type="range" min="0" max={SHARE_BITRATES.length - 1} step="1" value={SHARE_BITRATES.indexOf(q.bitrate)}
-        oninput={e => { store.settings.shareBitrate = SHARE_BITRATES[Number(e.currentTarget.value)]; set(); }} />
+      <label for="sh-bitrate">Bitrate limit: {q.unlimited ? 'No limit' : `${q.bitrate} Mbit/s`}<span class="hint" title="A starting point for {q.height}p at {suggestedFps} FPS. Busy video needs more than a mostly still desktop.">suggested {suggested} Mbit/s</span></label>
+      <!-- One step after the last number: No limit (stored as 0) -->
+      <input id="sh-bitrate" type="range" min="0" max={SHARE_BITRATES.length} step="1" value={q.unlimited ? SHARE_BITRATES.length : SHARE_BITRATES.indexOf(q.bitrate)}
+        aria-valuetext={q.unlimited ? 'No limit' : `${q.bitrate} Mbit/s`}
+        oninput={e => { const i = Number(e.currentTarget.value); store.settings.shareBitrate = i >= SHARE_BITRATES.length ? 0 : SHARE_BITRATES[i]; set(); }} />
     </div>
     <div>
       <label for="sh-height">Quality: {q.height}p</label>
@@ -1183,6 +1219,7 @@
   .quality > div { width: 100%; }
   .quality input[type=range] { width: 100%; }
   .quality:disabled { opacity: 0.5; }
+  .hint { margin-left: 10px; font-size: 12px; font-weight: 400; opacity: 0.5; }
   .label { display: block; font-size: 13px; font-weight: 600; color: var(--text-dim); margin: 16px 0 6px; }
   .link { color: var(--link); font-size: 13px; margin-top: 8px; }
   .sources { list-style: none; margin: 0; padding: 0; display: grid; grid-template-columns: repeat(auto-fill, minmax(150px, 1fr)); gap: 8px; max-height: 190px; overflow-y: auto; }

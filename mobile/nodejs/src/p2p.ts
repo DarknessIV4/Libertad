@@ -8,7 +8,7 @@ import {
 } from '../../../electron/p2p-core.ts';
 import { emptyP2pState, parseFriendCode, type P2pState, type FriendProfileData } from '../../../src/core/p2p-wire.ts';
 import { parseBootstrap } from '../../../src/core/bootstrap.ts';
-import { dhtOptions, setNamedBootstrap, warmUp } from '../../../src/core/dht-net.ts';
+import { nodeOptions, setNamedBootstrap, warmUp, withRelay } from '../../../src/core/dht-net.ts';
 import { createPairing, importBundleText, exportBundleText } from '../../../electron/pair-core.ts';
 import { exportGroupsText, importGroupsText } from '../../../electron/group-sync.ts';
 import { toB64, fromB64 } from './connections.ts';
@@ -224,7 +224,7 @@ export function createMobileP2p(opts: MobileP2pOptions) {
     const keyPair = DHT.keyPair(keySeed(id.keyPem));
     const store = await book(id.id);
     // The bootstrap nodes of Settings (when named) over the options tests give: the same for every node the app makes (src/core/dht-net.ts)
-    dht = new DHT(dhtOptions(opts.dhtOptions?.()));
+    dht = withRelay(new DHT(nodeOptions(opts.dhtOptions?.())));
     // A dropped connection reports itself here; nobody needs to hear about it
     (dht as unknown as { on?: (ev: string, fn: () => void) => void }).on?.('error', () => {});
     // What the phone's network allows, once joining has been tried: no bootstrap here means DNS or UDP does not work inside
@@ -447,6 +447,8 @@ export function createMobileP2p(opts: MobileP2pOptions) {
     'p2p.sgHistory': (keep: unknown, limit: unknown) => { setGroupHistory(keep, limit); },
     // Share history with others; pictures cross this bridge as base64 text
     'p2p.sgShare': (on: unknown, messages: unknown, images: unknown) => { setGroupShare(on, messages, images); node?.savedGroupShareChanged(); },
+    'p2p.sgPoll': (id: unknown, question: unknown, opts: unknown, multi: unknown, hide: unknown, end: unknown) => node?.sendSavedGroupPoll(id, question, opts, multi, hide, end) ?? false,
+    'p2p.sgVote': (id: unknown, pollId: unknown, picks: unknown) => node?.voteSavedGroup(id, pollId, picks) ?? false,
     'p2p.sgSendImage': (id: unknown, b64: unknown, text: unknown, re: unknown) => (typeof b64 === 'string' ? node?.sendSavedGroupImage(id, new Uint8Array(Buffer.from(b64, 'base64')), text, re) : false) ?? false,
     'p2p.sgImage': (id: unknown, h: unknown) => { const b = node?.savedGroupImage(id, h); return b ? Buffer.from(b).toString('base64') : null; },
     'p2p.sgFileBegin': (id: unknown, name: unknown, size: unknown, mime: unknown) => node?.beginGroupFile(id, name, size, mime) ?? null,

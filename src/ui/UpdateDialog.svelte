@@ -35,13 +35,22 @@
     // Settings > Developer shows this popup on request, with made-up details
     const onPreview = (e: Event) => show({ ...(e as CustomEvent<Info>).detail, preview: true });
     window.addEventListener('libertad:update-preview', onPreview);
+    // Settings > System > Update: the check already found an update, so the same question (with the Changelog button) is asked here
+    // before anything is downloaded. On Android the event also carries the update itself, which Yes then installs.
+    const onFound = (e: Event) => {
+      const d = (e as CustomEvent<Info & { android?: AndroidUpdate }>).detail;
+      found = d.android ?? null;
+      const { android: _a, ...i } = d;
+      show(i);
+    };
+    window.addEventListener('libertad:update-found', onFound);
     // Android: the start-up check, when Auto update is on (the desktop one comes from the main process)
     let startup: ReturnType<typeof setTimeout> | undefined;
     if (isAndroid() && androidAutoUpdate.get()) {
       startup = setTimeout(() => { checkAndroidUpdate().then(u => { if (u.available) { found = u; show({ current: u.current, latest: u.latest, kind: 'apk', size: u.size, name: u.name, body: u.body }); } }).catch(() => {}); }, 4000);
     }
     return () => {
-      clearTimeout(startup); offAvailable?.(); offProgress?.(); window.removeEventListener('libertad:update-preview', onPreview); };
+      clearTimeout(startup); offAvailable?.(); offProgress?.(); window.removeEventListener('libertad:update-preview', onPreview); window.removeEventListener('libertad:update-found', onFound); };
   });
 
   function show(i: Info) {

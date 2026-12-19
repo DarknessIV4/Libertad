@@ -1024,7 +1024,9 @@ const self = $derived(session.self);
           <!-- Large, your own camera is shown as the others see it; only the small tile is a mirror -->
           <video bind:this={videos[id]} use:media={streamOf(id)} autoplay playsinline muted ondblclick={() => { if (!menuJustClosed()) fullscreen(id); }}></video>
           {#if !isMine && w && w.state !== 'live'}
-            <p class="pending" class:bad={w.state === 'failed'}><span>{w.state === 'failed'
+            <p class="pending" class:bad={w.state === 'failed' && !share.dropped[w.session]}><span>{share.dropped[w.session]
+              ? 'The connection to the stream was lost. Reconnecting...'
+              : w.state === 'failed'
               ? 'Could not connect to the stream. Across the internet both of you need a STUN server; networks that block direct connections need a relay. Both are in Settings, Voice.'
               : 'Connecting to the stream...'}<StunNote session={w.session} /></span></p>
           {/if}
@@ -1189,8 +1191,8 @@ const self = $derived(session.self);
       {:else}
         {@render tiles()}
       {/if}
-      {#if watches.some(w => w.state === 'failed')}
-        <p class="failed">Could not connect to the stream. Across the internet both of you need a STUN server, chosen in Settings, Voice (the person sharing has to restart the stream afterwards).{#each watches.filter(x => x.state === 'failed') as x (x.session)}<StunNote session={x.session} />{/each}</p>
+      {#if watches.some(w => w.state === 'failed' && !share.dropped[w.session])}
+        <p class="failed">Could not connect to the stream. Across the internet both of you need a STUN server, chosen in Settings, Voice (the person sharing has to restart the stream afterwards).{#each watches.filter(x => x.state === 'failed' && !share.dropped[x.session]) as x (x.session)}<StunNote session={x.session} />{/each}</p>
       {/if}
     {/if}
   </section>

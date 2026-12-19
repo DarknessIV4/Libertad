@@ -55,6 +55,9 @@ export interface EngineOptions {
   metadataTimeoutMs?: number;
   // Converts what the page can not play; null/absent when there is no ffmpeg
   transcoder?: Transcoder | null;
+  // The ports the client listens on (peers, and the DHT for finding them); absent: the client picks. onClient tells when it is up or closed.
+  ports?: () => { torrentPort?: number; dhtPort?: number } | Promise<{ torrentPort?: number; dhtPort?: number }>;
+  onClient?: (up: boolean, ports?: { torrentPort?: number; dhtPort?: number }) => void;
 }
 
 // Public trackers added to every torrent here. A magnet link carries only a few trackers, and a joiner that
@@ -161,6 +164,7 @@ export function createTorrentEngine(opts: EngineOptions) {
       if (torrents.size || !clientP) return;
       const p = clientP;
       clientP = null;
+      opts.onClient?.(false);
       closing = p.then(c => new Promise<void>(res => c.destroy(() => res())), () => {}).catch(() => {});
     }, 60000);
     idle.unref?.();
@@ -175,7 +179,9 @@ export function createTorrentEngine(opts: EngineOptions) {
       const Ctor = opts.loadClient ? await opts.loadClient() : ((await import(spec)).default as WtConstructor);
       await fs.rm(opts.root, { recursive: true, force: true });
       await fs.mkdir(opts.root, { recursive: true });
-      const client = new Ctor({ maxConns: 150 });
+      const ports = (await opts.ports?.()) ?? {};
+      const client = new Ctor({ maxConns: 150, ...(ports.torrentPort ? { torrentPort: ports.torrentPort } : {}), ...(ports.dhtPort ? { dhtPort: ports.dhtPort } : {}) });
+      opts.onClient?.(true, ports);
       client.on('error', () => {}); // a failed torrent reports itself to whoever waits for it
       return client;
     })();
@@ -585,6 +591,7 @@ export function createTorrentEngine(opts: EngineOptions) {
     server?.srv.close();
     server?.srv.closeAllConnections();
     torrents.clear();
+    opts.onClient?.(false);
     await new Promise<void>(res => (client ? client.destroy(res) : res()));
     await fs.rm(opts.root, { recursive: true, force: true });
   }

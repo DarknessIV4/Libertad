@@ -434,7 +434,7 @@
         {#if unread}<span class="badge">{unread > 9 ? '9+' : unread}</span>{/if}
       </button>
     </div>
-    <div class="pfp" role="button" tabindex="0" aria-label="Profile of {who}" title="{who} · {clock}"
+    <div class="pfp" role="button" tabindex="0" aria-label="Profile of {who}" title="{who} · {call.reconnecting ? 'Reconnecting…' : clock}"
       onkeydown={e => { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); cardOpen = !cardOpen; } }}>
       <Avatar name={who} size={48} speaking src={p2p.avatarOf(call.key)} />
       {#if p2p.muted || p2p.deafened}<span class="state" aria-hidden="true"><Icon name={p2p.deafened ? 'headphones-off' : 'mic-off'} size={12} /></span>{/if}

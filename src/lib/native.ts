@@ -135,6 +135,10 @@ export interface P2pApi {
   sgShare(on: boolean, messages: boolean, images: boolean): Promise<void>;
   // A picture with a few words (a message of its own); and the bytes of a picture of a message, null when they are not here yet
   sgSendImage(id: string, bytes: Uint8Array, text: string, re?: string): Promise<boolean>;
+  // A poll in a group (the question, 2 to 12 answers, more than one may be picked, who picked what is hidden, and when voting ends in UTC ms, or nothing),
+  // and my vote in one (the indexes of the answers picked; none takes the vote back; a new vote replaces the old)
+  sgPoll(id: string, question: string, opts: string[], multi: boolean, hide: boolean, end?: number): Promise<boolean>;
+  sgVote(id: string, pollId: string, picks: number[]): Promise<boolean>;
   sgImage(id: string, h: string): Promise<Uint8Array | null>;
   // Files of any kind in a group (electron/group-hub.ts). A file is handed over in pieces: sgFileBegin, sgFilePiece (in order), sgFileEnd sends it as a
   // message (with a few words and a reply, as a picture is). sgFileGet asks the others for a file a message names (it goes on from what is here);
@@ -142,6 +146,9 @@ export interface P2pApi {
   // of it (what the phone saves from, and what a small picture is shown from).
   sgFileBegin(id: string, name: string, size: number, mime: string): Promise<string | null>;
   sgFilePiece(up: string, offset: number, bytes: Uint8Array): Promise<boolean>;
+  // Desktop only: the main process reads the picked file itself (null: this File has no path, send it in pieces); sgFileProgress: bytes in so far
+  sgFileLoad?(up: string, file: File): Promise<boolean | null>;
+  sgFileProgress?(up: string): Promise<number>;
   sgFileEnd(up: string, text: string, re?: string): Promise<boolean>;
   sgFileAbort(up: string): Promise<void>;
   sgFileGet(id: string, h: string): Promise<boolean>;
@@ -158,7 +165,7 @@ export interface P2pApi {
   // Add friend, from a member of the group who is not a friend (their call key): my friend code goes to them over the group's link, and theirs is
   // not learned until they accept. Both online. Answers what to tell the person, '' when it was sent.
   sgFriendRequest(id: string, callKey: string): Promise<string>;
-  // Roles of a group (src/core/group-roles.ts): sgRoles makes a change to them ({ t: 'owner' | 'role' | 'delRole' | 'assign' | 'kick' | 'ban' | 'unban', ... }, see
+  // Roles of a group (src/core/group-roles.ts): sgRoles makes a change to them ({ t: 'owner' | 'role' | 'delRole' | 'assign' | 'kick' | 'ban' | 'unban' | 'channelRules', ... }, see
   // GroupHub.rolesAct); sgMod sends a command to a person in the call ('mute' | 'unmute' | 'deafen' | 'undeafen' | 'kickCall'). Both answer what to tell the person, '' when done.
   // The channel the page is in: a chat channel ('text': where my messages go) or a voice channel ('voice': where the call I start or join is); '' is the group's own Chat or Call
   sgChannel(id: string, kind: 'text' | 'voice', ch: string): Promise<boolean>;
@@ -215,6 +222,18 @@ export interface DeveloperLive {
   processes: { type: string; name: string; pid: number; cpu: number; memMB: number }[];
   main: { rss: number; heapUsed: number; heapTotal: number };
   memTotal: number; memFree: number; uptime: number; appUptime: number; load: number[];
+}
+// What the computer is doing while a screen sharing or video test runs (electron/dev-sampler.ts)
+export interface BenchGpu {
+  name: string; vendor: 'nvidia' | 'amd' | 'other';
+  util: number | null; enc: number | null; dec: number | null;
+  vramUsedMB: number | null; vramTotalMB: number | null; powerW: number | null; tempC: number | null;
+}
+export interface BenchSample {
+  sysCpu: number; cores: number;
+  procs: { type: string; name: string; pid: number; cpu: number; memMB: number }[];
+  gpus: BenchGpu[];
+  note: string;
 }
 export interface DeveloperActivity {
   torrents: { started: boolean; port: number; torrents: { name: string; peers: number; down: number; up: number; ready: boolean }[]; transcodeJobs: number } | null;
@@ -351,7 +370,24 @@ interface NativeApi extends PlatformApi {
     setVerbose(on: boolean): Promise<boolean>;
     saveText(name: string, text: string): Promise<string | null>;
     test(kind: 'notification' | 'errorDialog' | 'gpuFailure' | 'gc'): Promise<string>;
+    fileTest(file: File, limit: number): Promise<FileBenchResult | null>;
+    fileTestStage(): Promise<string>;
+    // System CPU, this app's processes and the graphics chips right now (screen sharing and video tests)
+    benchSample(): Promise<BenchSample>;
+    linkStats(): Promise<GroupLinkStat[]>;
     dhtInfo(): Promise<{ running: boolean; bootstrapped: boolean; host: string; port: number; firewalled: boolean; randomized: boolean; online: number; friends: number; nodes?: number }>;
+  };
+  // The firewall for the friend network's UDP port (electron/firewall.ts)
+  net: {
+    firewallInfo(): Promise<{ supported: boolean; platform: string; port: number; done: boolean }>;
+    firewallFix(): Promise<'ok' | 'cancelled' | 'failed' | 'unsupported'>;
+    // Every port the app uses, with whether it works (electron/firewall.ts, Settings > Developer > Network Ports)
+    ports(): Promise<import('../core/firewall-plan.ts').PortRow[]>;
+    setPort(id: string, port: string): Promise<{ ok: boolean; error?: string; firewall?: 'ok' | 'cancelled' | 'failed' | 'unsupported'; port?: number }>;
+    grantPorts(ids: string[]): Promise<'ok' | 'cancelled' | 'failed' | 'unsupported'>;
+    // Linux with ufw: asks for the password once and reads ufw as root, so the statuses are real
+    checkAccess(): Promise<{ result: 'read' | 'cancelled' | 'failed' | 'unsupported' | 'ok'; rules: number }>;
+    onChanged(cb: () => void): () => void;
   };
   // Updates from the latest release of the updates provider (Settings > Add-Ons; GitHub by default): AppImage replaces itself, the Windows installer is opened
   update: {
@@ -361,6 +397,9 @@ interface NativeApi extends PlatformApi {
     // The title and description of the release of the version in use (null: not found or not reachable)
     notes(): Promise<{ version: string; name: string; body: string; page: string } | null>;
     install(): Promise<void>;
+    // The releases older than the one in use (GitHub only), for Settings > System > Downgrade; installVersion fetches one of them by its tag
+    releases(): Promise<{ current: string; releases: { tag: string; version: string; name: string; body: string; date: string; prerelease: boolean; page: string; size: number; kind: 'appimage' | 'windows' | 'manual' }[] }>;
+    installVersion(tag: string): Promise<void>;
     onProgress(fn: (done: number, total: number) => void): () => void;
     // The start-up check found an update (the same info as check)
     onAvailable(fn: (info: { available: boolean; current: string; latest: string; kind: 'appimage' | 'windows' | 'manual'; page: string; size: number; name?: string; body?: string }) => void): () => void;
@@ -432,6 +471,12 @@ interface NativeApi extends PlatformApi {
   youtubeQuality(level: string): Promise<{ method: 'api' | 'menu' | 'none'; quality?: string; error?: string }>;
   // Sets the playback speed inside the YouTube player's frame
   youtubeRate(rate: number): Promise<{ method: 'api' | 'menu' | 'none'; rate?: number; error?: string }>;
+  // What the YouTube picture is really doing (clock, decoded frames, brightness), to notice that it has gone black; null without a player
+  youtubePicture(): Promise<{ video: boolean; time?: number; paused?: boolean; ended?: boolean; ready?: number; width?: number; height?: number; frames?: number; dropped?: number; luma?: number; quality?: string; error?: number; shown?: boolean; failure?: string; buffered?: number; seeking?: boolean } | null>;
+  // The latest failed requests to YouTube's video servers, newest first
+  youtubeNet(): Promise<string[]>;
+  // Writes a line to libertad.log in the data folder
+  youtubeLog(text: string): Promise<void>;
   // The size of the picture the YouTube player plays (null while unknown)
   youtubeVideoSize(): Promise<{ width: number; height: number } | null>;
   // One frame of the YouTube picture as a small JPEG data address (null when there is none)
@@ -517,7 +562,12 @@ export const p2pApi: P2pApi | null = desktop?.p2p ?? androidP2p();
 
 // Settings > Developer: what the page needs from either app (the desktop's `developer` API, or the phone's, see developer-android.ts).
 // Opening folders, DevTools, GPU tests and the like are the desktop's own and are reached through `desktop.developer`.
-export type DeveloperApi = Pick<NativeApi['developer'], 'report' | 'live' | 'saveLogs' | 'storage' | 'environment' | 'ffmpeg' | 'activity' | 'crashes' | 'logTail' | 'setVerbose' | 'saveText' | 'test' | 'dhtInfo'>;
+export type DeveloperApi = Pick<NativeApi['developer'], 'report' | 'live' | 'saveLogs' | 'storage' | 'environment' | 'ffmpeg' | 'activity' | 'crashes' | 'logTail' | 'setVerbose' | 'saveText' | 'test' | 'dhtInfo'> & Partial<Pick<NativeApi['developer'], 'fileTest' | 'fileTestStage' | 'linkStats' | 'benchSample'>>;
+// How a live link to a group member is doing, as the transport reports it (electron/group-hub.ts linkStats)
+export interface GroupLinkStat { group: string; name: string; host: string; port: number; mtu: number; rtt: number; cwnd: number; inflight: number; retransmits: number; timeouts: number; recoveries: number; rx: number; tx: number; queued: number; sending: number }
+// What the file sharing test in Settings > Developer gives back (electron/file-bench.ts)
+export interface FileBenchPhase { name: string; ms: number; mbps: number; lagMaxMs: number; lagP99Ms: number; cpuPct: number; note?: string }
+export interface FileBenchResult { file: string; fileBytes: number; testedBytes: number; chunk: number; phases: FileBenchPhase[]; verified: boolean; peakRssMB: number; cores: number; cpu: string; error?: string }
 export const developerApi: DeveloperApi | null = desktop?.developer ?? androidDeveloper();
 
 // Torrent Together: what the page needs from either app. The desktop app plays the torrent in the page's own <video> (and has

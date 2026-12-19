@@ -23,6 +23,7 @@ import { voice } from './audio/voice.svelte.ts';
 import { sounds } from './audio/sounds.svelte.ts';
 import { mentions } from './mentions.ts';
 import { p2p } from './p2p.svelte.ts';
+import { onNetworkChange } from './netwatch.ts';
 import type { SessionKind } from '../core/seats.ts';
 import { friendTag, parseFriendTag } from '../core/p2p-wire.ts';
 
@@ -74,6 +75,10 @@ let nextId = 1;
 // A chat keeps its newest messages. Without a limit the log, and the page that draws every entry of it, grow for as long as
 // the app stays connected (it is made to sit in the tray for days).
 const MAX_LOG = 1000;
+// After a connection is lost: how long to wait before each new try (the last one repeats until it works or the person disconnects)
+const RETRY_MS = [300, 1000, 2000, 4000, 8000, 15000];
+// Mumble's reject types that go away by themselves: the name is still held by the dead connection (UsernameInUse) and the server is full
+const RETRY_REJECTS = new Set([5, 6]);
 
 export class Session {
   status = $state<'idle' | 'connecting' | 'connected'>('idle');
@@ -120,6 +125,10 @@ export class Session {
   private pendingJoin: number | null = null;
   // A channel to enter as soon as the login is done (connect on start); the name guards against ids that changed
   autoJoin: { id: number; name: string } | null = null;
+  // The connection was lost and a new one is being made by itself (see scheduleRetry)
+  reconnecting = $state(false);
+  private retry: { n: number; timer: ReturnType<typeof setTimeout> | null } | null = null;
+  private rejectType = 0;
   // Mute and deafen the app set by itself (your choice from before connecting, or restored when
   // voice comes back here); the server's confirmation of exactly that plays no sound
   private applied: { mute: boolean; deaf: boolean } | null = null;
@@ -260,16 +269,17 @@ export class Session {
 
   // ─── Connection ─────────────────────────────────────────────────────────────
 
-  async connect(server: SavedServer): Promise<void> {
+  // auto: made by the app after a lost connection, so what was open stays (chat, the share we make) and only the connection is new
+  async connect(server: SavedServer, auto = false): Promise<void> {
     // The voice is for one thing at a time: entering a server ends the call with a friend
     if (p2p.call?.state === 'active') void p2p.hangUp();
     if (p2p.group && p2p.group.state !== 'ringing') void p2p.leaveGroup();
-    this.disconnect();
+    if (auto) this.teardown(true); else this.disconnect();
     const attempt = ++this.attempt;
     this.server = server;
     this.error = '';
-    this.logs = {};
-    this.unread = {};
+    this.rejectType = 0;
+    if (!auto) { this.logs = {}; this.unread = {}; }
     this.expanded = {};
     this.selectedChannel = null;
     this.panel = { kind: 'members' };
@@ -277,7 +287,7 @@ export class Session {
     this.applied = null;
     this.own = null;
     this.serverCert = null;
-    this.disconnectInfo = null;
+    if (!auto) this.disconnectInfo = null;
     this.removedBy = null;
     this.status = 'connecting';
 
@@ -341,12 +351,18 @@ export class Session {
   }
 
   disconnect(): void {
+    this.cancelRetry();
     this.autoJoin = null;
+    this.teardown(false);
+  }
+
+  // keepShare: a lost connection that is being made again: the screen we share goes on (it is announced again once we are back)
+  private teardown(keepShare: boolean): void {
     this.attempt++;
     const client = this.client;
     this.client = null;
     client?.disconnect();
-    share.closed(this);
+    if (!keepShare) share.closed(this);
     thumbs.closed(this);
     textChannels.closed(this);
     files.closed(this);
@@ -364,6 +380,37 @@ export class Session {
   private fail(msg: string): void {
     this.status = 'idle';
     this.error = msg;
+    // A try that could not even connect (still no network, a VPN that is not up yet): the next one comes by itself
+    if (this.retry && !this.certPrompt) this.scheduleRetry();
+  }
+
+  // ─── A lost connection is made again by itself ───
+  // Quickly at first, then every 15 s, for as long as it takes; a network change tries at once (networkChanged). Only for a connection
+  // that was up (or is already being retried): a wrong address or password on a first try is shown, not repeated.
+  private scheduleRetry(): void {
+    const r = this.retry ?? (this.retry = { n: 0, timer: null });
+    this.reconnecting = true;
+    if (r.timer) clearTimeout(r.timer);
+    const wait = RETRY_MS[Math.min(r.n, RETRY_MS.length - 1)]!;
+    r.n++;
+    r.timer = setTimeout(() => { r.timer = null; this.tryAgain(); }, wait);
+  }
+  private tryAgain(): void {
+    if (!this.retry || !this.server) return;
+    if (this.retry.timer) { clearTimeout(this.retry.timer); this.retry.timer = null; }
+    void this.connect($state.snapshot(this.server) as SavedServer, true);
+  }
+  private cancelRetry(): void {
+    if (this.retry?.timer) clearTimeout(this.retry.timer);
+    this.retry = null;
+    this.reconnecting = false;
+  }
+
+  // The network under the app changed (src/lib/netwatch.ts)
+  networkChanged(): void {
+    if (this.retry) { this.tryAgain(); return; }   // being retried: no waiting for the next turn, and a try that hangs on the old network is replaced
+    if (this.status === 'connected') this.client?.checkAlive();
+    share.networkChanged(this);
   }
 
   private wire(client: MumbleClient): void {
@@ -372,6 +419,9 @@ export class Session {
 
     client.on('synced', () => {
       if (!live()) return;
+      const restored = this.reconnecting;
+      this.cancelRetry();
+      this.disconnectInfo = null;
       this.status = 'connected';
       this.view = `ch:${client.self?.channelId ?? 0}`;
       sessions.onSynced(this);
@@ -389,6 +439,7 @@ export class Session {
         const ch = client.channels.get(back.id);
         if (ch && (ch.name || 'Root') === (back.name || 'Root') && client.self?.channelId !== back.id) this.joinChannel(back.id);
       }
+      if (restored) this.system(this.view, 'Connection restored');
       if (client.welcomeText) this.system(this.view, client.welcomeText, true);
       // Your picture, kept on this device (servers drop it when you leave unless you are registered)
       // Your banner, cards and avatar are announced in your description, and fetched from this computer
@@ -541,14 +592,19 @@ export class Session {
       this.system(this.view, escapeHtml(describeDenial(d, ch)));
     });
 
-    client.on('reject', (_type, reason) => {
+    client.on('reject', (type, reason) => {
       if (!live()) return;
+      this.rejectType = type;
       this.removedBy = null;
       this.disconnectInfo = { kind: 'rejected', by: '', reason };
     });
 
     client.on('close', reason => {
       if (this.client !== client) return;
+      const wasSynced = client.synced;
+      const where = client.self ? { id: client.self.channelId, name: client.channels.get(client.self.channelId)?.name ?? '' } : null;
+      // Streams we watched end (the sharers' sessions are over), and are watched again when they are back; our own share goes on
+      share.lost(this);
       if (this.removedBy) this.disconnectInfo = this.removedBy;
       else if (!this.disconnectInfo && reason !== 'Disconnected') this.disconnectInfo = { kind: 'lost', by: '', reason };
       const kind = this.disconnectInfo?.kind;
@@ -561,6 +617,12 @@ export class Session {
       this.status = 'idle';
       this.error = reason === 'Disconnected' ? '' : reason;
       this.tick++;
+      // Lost (not kicked, banned or refused, and not ended by the person): a new connection is made by itself, into the same room
+      const info = this.disconnectInfo?.kind;
+      if ((info === 'lost' && (wasSynced || this.retry)) || (this.retry && info === 'rejected' && RETRY_REJECTS.has(this.rejectType))) {
+        if (where && wasSynced) this.autoJoin = where;
+        this.scheduleRetry();
+      } else this.cancelRetry();
     });
   }
 
@@ -1438,6 +1500,8 @@ class Sessions {
 }
 
 export const sessions = new Sessions();
+// A network change: every connection is checked at once (a dead one is made again), and the streams on it with it
+onNetworkChange(() => { for (const s of sessions.list) s.networkChanged(); });
 // A call with a friend that is on (answered here, or by the friend) leaves every server, connected or still connecting
 p2p.beforeAnswer = () => {
   // One that fails to let go must not keep the others

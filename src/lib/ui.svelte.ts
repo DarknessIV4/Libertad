@@ -48,6 +48,8 @@ class Ui {
   callChoiceCh = $state('');
   // The group whose Roles window is open (its id)
   groupRoles = $state<string | null>(null);
+  // The settings window of a channel of a group (the group's id, and the channel's id as the group's rules know it)
+  channelSettings = $state<{ group: string; channel: string } | null>(null);
   // A group whose Invite picker is to be opened (from the group's menu); the member list takes it and clears it
   groupInvite = $state<string | null>(null);
   serverInfo = $state(false);

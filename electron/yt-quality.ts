@@ -151,6 +151,53 @@ const sizeScript = `(async () => {
   return null;
 })()`;
 
+// What the picture is really doing, for the app's check that it has not gone black (see YouTubePlayer). Read inside the frame:
+// the clock of the video element, how many pictures the decoder has delivered, how bright a tiny copy of the current picture is
+// (-1: nothing to look at yet, -2: the copy could not be read) and whether the page itself hides the element.
+const pictureScript = `(() => {
+  try {
+    const v = document.querySelector('video');
+    if (!v) return { video: false };
+    const q = v.getVideoPlaybackQuality ? v.getVideoPlaybackQuality() : null;
+    let luma = -1;
+    try {
+      if (v.videoWidth > 0 && v.videoHeight > 0 && v.readyState >= 2) {
+        const c = document.createElement('canvas');
+        c.width = 16; c.height = 9;
+        const x = c.getContext('2d', { willReadFrequently: true });
+        x.drawImage(v, 0, 0, 16, 9);
+        const d = x.getImageData(0, 0, 16, 9).data;
+        let s = 0;
+        for (let i = 0; i < d.length; i += 4) s += d[i] * 0.299 + d[i + 1] * 0.587 + d[i + 2] * 0.114;
+        luma = s / (d.length / 4);
+      }
+    } catch (e) { luma = -2; }
+    let buffered = -1;
+    try { buffered = v.buffered.length ? v.buffered.end(v.buffered.length - 1) : 0; } catch (e) {}
+    const cs = getComputedStyle(v);
+    let quality = '';
+    try { quality = document.getElementById('movie_player').getPlaybackQuality(); } catch (e) {}
+    return { video: true, time: v.currentTime, paused: v.paused, ended: v.ended, ready: v.readyState, width: v.videoWidth, height: v.videoHeight,
+      frames: q ? q.totalVideoFrames : -1, dropped: q ? q.droppedVideoFrames : -1, luma, quality, error: v.error ? v.error.code : 0,
+      buffered, seeking: v.seeking, shown: cs.display !== 'none' && cs.visibility !== 'hidden' && Number(cs.opacity) > 0 };
+  } catch (e) { return { video: false, failure: String(e) }; }
+})()`;
+
+export interface PictureInfo {
+  video: boolean; time?: number; paused?: boolean; ended?: boolean; ready?: number; width?: number; height?: number;
+  frames?: number; dropped?: number; luma?: number; quality?: string; error?: number; shown?: boolean; failure?: string; buffered?: number; seeking?: boolean;
+}
+
+export async function getYoutubePicture(): Promise<PictureInfo | null> {
+  const frames = embedFrames();
+  if (!frames.length) return null;
+  try {
+    return await frames[0].executeJavaScript(pictureScript) as PictureInfo;
+  } catch {
+    return null;
+  }
+}
+
 const allFrames = () => webContents.getAllWebContents()
   .filter(wc => !wc.isDestroyed())
   .flatMap(wc => wc.mainFrame.framesInSubtree);

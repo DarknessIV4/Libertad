@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { encodeSupport, type EncodableCodec } from '../lib/encode-support.ts';
   import Help from './Help.svelte';
   import { onMount } from 'svelte';
   import { desktop, developerApi, type DeveloperReport, type DeveloperLive } from '../lib/native.ts';
@@ -103,7 +104,15 @@
   async function testCodecs() {
     codecsBusy = true;
     const out: typeof codecs = [];
-    for (const c of CODECS) out.push({ name: c.name, encode: await probe('encode', c.id), decode: await probe('decode', c.id) });
+    // Encode (Send) is asked of WebRTC itself (a real picture sent and decoded on this computer): the WebCodecs encoder can say No where WebRTC's
+    // own encoder works (H.264 on the graphics chip, for one). HEVC is not offered by WebRTC here: WebCodecs is asked for it.
+    const sendable: Record<string, EncodableCodec> = { 'H.264': 'video/H264', VP8: 'video/VP8', VP9: 'video/VP9', AV1: 'video/AV1' };
+    for (const c of CODECS) {
+      const m = sendable[c.name];
+      let encode: Support | 'n/a';
+      if (m) { const r = await encodeSupport(m); encode = !r.ok ? 'no' : r.hw === true ? 'hardware' : 'software'; } else encode = await probe('encode', c.id);
+      out.push({ name: c.name, encode, decode: await probe('decode', c.id) });
+    }
     codecs = out;
     codecsBusy = false;
   }

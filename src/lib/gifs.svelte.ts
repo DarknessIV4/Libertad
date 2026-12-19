@@ -2,7 +2,8 @@
 import { load, save } from './storage.ts';
 import { desktop } from './native.ts';
 
-export interface Gif { id: string; preview: string; url: string }
+// `at`: when it was last sent or made a favourite (the lists of stickers and GIFs together are ordered by it)
+export interface Gif { id: string; preview: string; url: string; at?: number }
 
 const MAX_RECENT = 30;
 const list = (key: string): Gif[] => load<{ list: Gif[] }>(key, { list: [] }).list.filter(g => g.id && g.url);
@@ -14,7 +15,7 @@ class GifStore {
   isFav = (g: Gif) => this.favs.some(f => f.id === g.id);
 
   toggleFav(g: Gif) {
-    this.favs = this.isFav(g) ? this.favs.filter(f => f.id !== g.id) : [g, ...this.favs];
+    this.favs = this.isFav(g) ? this.favs.filter(f => f.id !== g.id) : [{ ...g, at: Date.now() }, ...this.favs];
     save('libertad.gifFavs', { list: $state.snapshot(this.favs) });
   }
 
@@ -29,7 +30,7 @@ class GifStore {
   }
 
   used(g: Gif) {
-    this.recent = [g, ...this.recent.filter(r => r.id !== g.id)].slice(0, MAX_RECENT);
+    this.recent = [{ ...g, at: Date.now() }, ...this.recent.filter(r => r.id !== g.id)].slice(0, MAX_RECENT);
     save('libertad.gifRecent', { list: $state.snapshot(this.recent) });
   }
 }

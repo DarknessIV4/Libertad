@@ -1,6 +1,6 @@
 // Authenticity for the swarm (spec R1): the sharer signs a manifest for every frame, and a viewer forwards or decodes a
 // piece only after it matches that manifest. Uses WebCrypto only (Node and browsers), no other imports.
-import { encodeManifest, manifestBody, parseManifest, pieceCountOf, HASH_LEN, PIECE_PAYLOAD, type Manifest } from './swarm-frames.ts';
+import { encodeManifest, manifestBody, parseManifest, pieceCountOf, pieceLengthOf, validPieceSize, HASH_LEN, PIECE_PAYLOAD, type Manifest } from './swarm-frames.ts';
 
 // Ed25519 where the runtime has it, ECDSA P-256 otherwise (both give 64-byte signatures here)
 export type Alg = 'Ed25519' | 'ECDSA';
@@ -31,13 +31,19 @@ export async function pieceHash(data: Uint8Array): Promise<Uint8Array> {
   return new Uint8Array(await globalThis.crypto.subtle.digest('SHA-256', data as Uint8Array<ArrayBuffer>)).slice(0, HASH_LEN);
 }
 
+// What a frame is signed with: everything of the manifest but what the frame itself gives. `pieceSize` is the size of the pieces
+// (PIECE_PAYLOAD when it is left out, which makes a version 1 manifest that every client reads).
+export type ManifestBase = Omit<Manifest, 'length' | 'hashes' | 'pieceSize'> & { pieceSize?: number };
+
 // Cuts a frame into pieces and builds its signed manifest. The sender sends the manifest and the pieces.
-export async function signFrame(key: StreamKey, base: Omit<Manifest, 'length' | 'hashes'>, frame: Uint8Array): Promise<{ manifest: Uint8Array; pieces: Uint8Array[] }> {
-  const count = pieceCountOf(frame.length);
+export async function signFrame(key: StreamKey, base: ManifestBase, frame: Uint8Array): Promise<{ manifest: Uint8Array; pieces: Uint8Array[] }> {
+  const pieceSize = base.pieceSize ?? PIECE_PAYLOAD;
+  if (!validPieceSize(pieceSize)) throw new RangeError(`piece size ${pieceSize}`);
+  const count = pieceCountOf(frame.length, pieceSize);
   const pieces: Uint8Array[] = [];
-  for (let i = 0; i < count; i++) pieces.push(frame.subarray(i * PIECE_PAYLOAD, (i + 1) * PIECE_PAYLOAD));
+  for (let i = 0; i < count; i++) pieces.push(frame.subarray(i * pieceSize, (i + 1) * pieceSize));
   const hashes = await Promise.all(pieces.map(pieceHash));
-  const m: Manifest = { ...base, length: frame.length, hashes };
+  const m: Manifest = { ...base, pieceSize, length: frame.length, hashes };
   return { manifest: encodeManifest(m, await key.sign(manifestBody(m))), pieces };
 }
 
@@ -92,9 +98,7 @@ export class StreamVerifier {
 export async function pieceMatches(m: Manifest, index: number, data: Uint8Array): Promise<boolean> {
   const want = m.hashes[index];
   if (!want || index >= m.hashes.length) return false;
-  const last = index === m.hashes.length - 1;
-  const size = last ? m.length - index * PIECE_PAYLOAD : PIECE_PAYLOAD;
-  if (data.length !== (m.length === 0 ? 0 : size)) return false;
+  if (data.length !== (m.length === 0 ? 0 : pieceLengthOf(m.length, index, m.hashes.length, m.pieceSize))) return false;
   return same(await pieceHash(data), want);
 }
 
@@ -122,6 +126,13 @@ export class PieceBuffer {
     return mine;
   }
   get size(): number { return this.bytes; }
+  // The frames that have pieces waiting, with when the first came and a neighbor that sent one (to ask for the manifest)
+  waiting(now: number): { frameId: number; since: number; from: number }[] {
+    this.expire(now);
+    const seen = new Map<number, { frameId: number; since: number; from: number }>();
+    for (const i of this.items) if (!seen.has(i.frameId)) seen.set(i.frameId, { frameId: i.frameId, since: i.at, from: i.from });
+    return [...seen.values()];
+  }
 }
 
 // Three strikes within 10 seconds drop the link; the neighbor is remembered for the rest of the stream

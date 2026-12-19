@@ -1,6 +1,7 @@
 import { putBlob, getBlob, deleteBlob } from './blobstore.ts';
 import { load, save } from './storage.ts';
 import type { Crop } from './image-edit.ts';
+import { isAnimatedImage } from '../core/image-anim.ts';
 
 // Pictures, GIFs and videos used as the app's background, kept on this computer only (nothing is sent to
 // anyone). 'whole' is one background spread over the left panel, the middle and the right panel, cut
@@ -18,8 +19,12 @@ const MAX_BYTES = 300 * 1024 * 1024;
 const key = (slot: Slot) => `custom-bg-${slot}`;
 
 // crop: the part of a GIF or video that shows (0 to 1 of the picture), cut when it is drawn; null shows all of it
-interface Entry { kind: MediaKind; darkness: number; blur: number; crop: Crop | null; url: string | null }
+// animated: a picture that moves (GIF, animated WebP or PNG), found out when the file is read; a stream freezes it (CustomBg.svelte)
+interface Entry { kind: MediaKind; darkness: number; blur: number; crop: Crop | null; url: string | null; animated: boolean }
 type Saved = Record<Slot, { kind: MediaKind; darkness: number; blur: number; crop?: Crop | null }>;
+
+// Whether a file holds a picture that moves, from its first bytes
+const moves = async (b: Blob): Promise<boolean> => { try { return isAnimatedImage(new Uint8Array(await b.slice(0, 65536).arrayBuffer())); } catch { return false; } };
 
 const clamp = (v: unknown, max: number) => Math.min(max, Math.max(0, Math.round(Number(v)) || 0));
 
@@ -46,7 +51,7 @@ class CustomBackground {
     const out = {} as Record<Slot, Entry>;
     for (const s of KEPT) {
       const e = saved[s] ?? empty;
-      out[s] = { kind: e.kind === 'image' || e.kind === 'video' ? e.kind : 'none', darkness: clamp(e.darkness, 95), blur: clamp(e.blur, 40), crop: validCrop(e.crop), url: null };
+      out[s] = { kind: e.kind === 'image' || e.kind === 'video' ? e.kind : 'none', darkness: clamp(e.darkness, 95), blur: clamp(e.blur, 40), crop: validCrop(e.crop), url: null, animated: false };
     }
     return out;
   }
@@ -55,7 +60,10 @@ class CustomBackground {
     for (const s of KEPT) {
       if (this.slots[s].kind === 'none') continue;
       const blob = await getBlob(key(s));
-      if (blob && !this.slots[s].url) this.slots[s].url = URL.createObjectURL(blob);
+      if (blob && !this.slots[s].url) {
+        this.slots[s].animated = this.slots[s].kind === 'image' && await moves(blob);
+        this.slots[s].url = URL.createObjectURL(blob);
+      }
       else if (!blob) this.slots[s].kind = 'none';
     }
   }
@@ -87,6 +95,7 @@ class CustomBackground {
     try { await putBlob(key(slot), file); } catch { return 'This computer could not keep the file.'; }
     const e = this.slots[slot];
     if (e.url) URL.revokeObjectURL(e.url);
+    e.animated = kind === 'image' && await moves(file);
     e.url = URL.createObjectURL(file);
     e.kind = kind;
     e.crop = validCrop(crop);
@@ -99,6 +108,7 @@ class CustomBackground {
     if (e.url) URL.revokeObjectURL(e.url);
     e.url = null;
     e.kind = 'none';
+    e.animated = false;
     e.crop = null;
     await deleteBlob(key(slot)).catch(() => {});
     this.persist();

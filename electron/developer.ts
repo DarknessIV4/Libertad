@@ -9,6 +9,8 @@ import { listGpus } from './gpu.ts';
 import { findAllBinaries, findHardware } from './transcode.ts';
 import { pipewireAvailable, VIRTUAL_MIC } from './pipewire.ts';
 import { windowsBuild, windowsExcludeSupported } from './win-audio.ts';
+import { runFileBench, benchStage } from './file-bench.ts';
+import { benchSample } from './dev-sampler.ts';
 
 // Counters the main process bumps (see main.ts) and verbose logging
 export const devStats = { audioRestarts: 0, uncaught: 0, verbose: false };
@@ -283,6 +285,13 @@ export function registerDeveloper(o: Options): void {
     await fs.writeFile(res.filePath, String(text ?? ''));
     return res.filePath;
   });
+
+  // File sharing test: the path comes from the File the person picked (electron/preload.ts); the files made for the test are removed after
+  ipcMain.handle('developer:fileTest', (_e, file: unknown, limit: unknown) => runFileBench(file, limit));
+  ipcMain.handle('developer:fileTestStage', () => benchStage());
+
+  // Screen sharing and video tests: system CPU, the processes of this app and the graphics chips, once a second while a test runs
+  ipcMain.handle('developer:benchSample', () => benchSample());
 
   // Test helpers: each only shows or simulates something
   ipcMain.handle('developer:test', async (e, kind: unknown) => {

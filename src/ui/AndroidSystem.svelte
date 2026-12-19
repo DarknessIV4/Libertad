@@ -8,9 +8,9 @@
   import { setAndroidSpeakerphone } from '../lib/native-android.ts';
   import { rawPipPlugin, enterPip, watchPip, pipProblem } from '../lib/android-pip.ts';
   import { withTimeout } from '../lib/capacitor-plugin.ts';
-  import { checkAndroidUpdate, installAndroidUpdate, androidAutoUpdate } from '../lib/android-update.ts';
+  import { checkAndroidUpdate, androidAutoUpdate } from '../lib/android-update.ts';
 
-  // Updates: the same as on the desktop (Auto update asks at start-up; the Update button checks and installs right away)
+  // Updates: the same as on the desktop (Auto update asks at start-up; the Update button checks and then shows the update window, with its changelog, before installing)
   let autoUpdate = $state(androidAutoUpdate.get());
   let updBusy = $state(false);
   let updMsg = $state('');
@@ -19,10 +19,10 @@
     try {
       const u = await checkAndroidUpdate();
       if (!u.available) { updMsg = `Libertad ${u.current} is up to date.`; return; }
-      updMsg = `Found ${u.latest} (${u.flavor}). Downloading...`;
-      await installAndroidUpdate(u, (done, total) => { updMsg = total ? `Downloading... ${Math.round(done / total * 100)}%` : 'Downloading...'; });
-      updMsg = 'The installer is open; follow it to finish.';
-    } catch (e) { updMsg = `Update failed: ${(e as Error).message}`; }
+      updMsg = `Libertad ${u.latest} (${u.flavor}) is available.`;
+      // The update window (with its Changelog button) asks before anything is downloaded
+      window.dispatchEvent(new CustomEvent('libertad:update-found', { detail: { current: u.current, latest: u.latest, kind: 'apk', size: u.size, name: u.name, body: u.body, android: u } }));
+    } catch (e) { updMsg = `Update check failed: ${(e as Error).message}`; }
     finally { updBusy = false; }
   }
 
@@ -129,7 +129,8 @@
 <div class="actions">
   <label class="check"><input type="checkbox" bind:checked={autoUpdate} onchange={() => androidAutoUpdate.set(autoUpdate)} /> Auto update</label>
   <button class="btn" disabled={updBusy} onclick={updateNow}>Update</button>
-  <Help>Checks GitHub when Libertad starts (it compares the release file's checksum with yours) and asks before downloading it. It installs the same kind of APK you have now (universal, arm64-v8a or armeabi-v7a), checked against its published checksum. The Update button checks and installs right away. The first time, Android asks you to allow installing from Libertad.</Help>
+  <button class="btn" onclick={() => window.dispatchEvent(new CustomEvent('libertad:downgrade-open'))}>Downgrade</button>
+  <Help>Checks GitHub when Libertad starts (it compares the release file's checksum with yours) and asks before downloading it. The Update button checks the same way and shows the update window, with its changelog, first. Downgrade lists the older releases on GitHub so you can go back to one. It installs the same kind of APK you have now (universal, arm64-v8a or armeabi-v7a), checked against its published checksum. The first time, Android asks you to allow installing from Libertad.</Help>
 </div>
 {#if updMsg}<p class="help">{updMsg}</p>{/if}
 

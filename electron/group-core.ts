@@ -26,6 +26,7 @@
 // This file may import nothing network-related but the DHT handle it is given (test/group.test.ts checks it).
 import { createHash, createHmac, createPrivateKey, createPublicKey, randomBytes, sign, timingSafeEqual, verify } from 'node:crypto';
 import type { Dht, DhtServer, DhtSocket } from './p2p-core.ts';
+import { probeLink } from '../src/core/dht-net.ts';
 import { P2P, MAX_SIGNAL, encodeJson, type P2pGroupCall, type P2pGroupEndReason, type P2pGroupInvite } from '../src/core/p2p-wire.ts';
 import {
   GROUP, MAX_GROUP, AUDIO_FLAG, AUDIO_HEADER, AUDIO_TAG, MAX_GROUP_OPUS, MAX_MLS_BODY, MLS_KIND, PROBE, ActiveSet, FrameReader, decodeJson, cleanCallKey, encodeGroupFrame, encodeGroupJson, cleanMemberName, toHex, unhex,
@@ -144,14 +145,20 @@ export interface GroupTune {
   migrateMs: number;       // how long a better relay has to stay 30% better before the call moves (10 s)
   probeEveryMs: number;    // at most one upload probe in this time (5 min)
   probeMs: number;         // how long a probe burst lasts (1 s)
-  attachMs: number;        // how long a try at attaching to a relay may take (1.5 s)
+  attachMs: number;        // how long the answer of a relay over a link that is open may take (1.5 s)
+  dialMs: number;          // how long a first connection to a relay may take, the hole punch through the routers included (4.5 s)
   testEveryMs: number;     // how long a reach test of a candidate holds (30 s)
 }
-const defaultTune = (): GroupTune => ({ capsMs: 10000, beatMs: 250, deadMs: 1500, planMs: 1000, migrateMs: 10000, probeEveryMs: 300000, probeMs: 1000, attachMs: 1500, testEveryMs: 30000 });
+const defaultTune = (): GroupTune => ({ capsMs: 10000, beatMs: 250, deadMs: 1500, planMs: 1000, migrateMs: 10000, probeEveryMs: 300000, probeMs: 1000, attachMs: 1500, dialMs: 4500, testEveryMs: 30000 });
 
-// A listener whose stream holds more than this is skipped (about 150 ms at three speakers); the member's own upload is allowed a little more
-const LISTENER_QUEUE = 2048;
-const UPLOAD_QUEUE = 4096;
+// A listener whose stream holds more than this is skipped (about 300 ms at three speakers); the member's own upload is allowed a little more.
+// These were 2048 and 4096 (about 100 ms): the stream is reliable, so a short stall of the line (a Wi-Fi retry, a lost packet being sent again)
+// fills the queue for a moment and every packet made meanwhile was thrown away for good, which is heard as a gap of 10 to 30 ms or more. A packet that
+// waits is only late, and the player's buffer (src/lib/audio/playback.worklet.ts) takes lateness in; one that is skipped is gone.
+const LISTENER_QUEUE = 6144;
+const UPLOAD_QUEUE = 8192;
+// The bitrate the voice settings go up to (kbit/s): what one sender may use is counted from at least this, whatever the room is told
+const MAX_AUDIO_KBPS = 128;
 // A talk burst that pauses this long in the middle gets a silence keepalive, so listeners do not take it for gone
 const KEEPALIVE_AFTER_MS = 400;
 
@@ -394,6 +401,14 @@ export class GroupCalls {
   busy(): boolean { return !!this.s || this.starting; }
 
   // ─── Admin: starting the call and inviting ──────────────────────────────────
+
+  // The network changed (see p2p-core): every link of the call is held to a shorter silence for a moment, so that a dead one closes and
+  // is dialed again (or its relay replaced) within seconds
+  probeLinks(): void {
+    const s = this.s;
+    if (!s) return;
+    for (const l of [s.link, s.media, s.standby, ...s.links.values(), ...s.rlinks.values(), ...s.peers.values()]) probeLink(l?.socket);
+  }
 
   // Starts a call and invites friends. The call server is up before the first invite goes out, so the relay is reachable by the
   // time anyone rings. False when there is nobody to invite (a friend who is offline, or has not greeted yet, cannot be).
@@ -1220,7 +1235,8 @@ export class GroupCalls {
     s.audioAt = now;
     if (from === 'local') {
       // Each sender may use 1.5 times the nominal bitrate plus the header and the tag, with half a second of slack for bursts
-      const perSecond = 1.5 * ((this.o.audioKbps ?? 64) * 125 + (AUDIO_HEADER + AUDIO_TAG) * 100);
+      // Counted from the highest bitrate a person can pick (it was 64 kbit/s: someone who set 96 or 128 was cut short, a packet in every few, for as long as they talked)
+      const perSecond = 1.5 * (Math.max(this.o.audioKbps ?? 0, MAX_AUDIO_KBPS) * 125 + (AUDIO_HEADER + AUDIO_TAG) * 100);
       let b = s.buckets.get(sender);
       if (!b) s.buckets.set(sender, b = { tokens: perSecond / 2, at: now });
       b.tokens = Math.min(perSecond / 2, b.tokens + (now - b.at) * perSecond / 1000);
@@ -2116,7 +2132,11 @@ export class GroupCalls {
 
   // Opens a link to a relay and attaches with a role; resolves when the relay says attachOk, null when it does not (or is full).
   // register runs before anything else is read from the link, so no packet that follows the answer is lost.
-  private dialRelay(s: Session, key: string, role: AttachRole, dead = '', register?: (l: Link) => void): Promise<Link | null> {
+  // ms: how long it may take. Opening a link to a relay is a DHT connection: finding it, hole punching through both routers, the
+  // encrypted handshake, and only then the attach. That takes 1 to 4 seconds behind a strict router or on a slow line, and a limit of
+  // 1.5 s for all of it cut the punch off half way: the link never came, the relay was written down as unreachable (and left out of
+  // the election, as a relay that "cannot be reached" from someone who only had a slow start), and the next try began the punch again.
+  private dialRelay(s: Session, key: string, role: AttachRole, dead = '', register?: (l: Link) => void, ms = this.tune.dialMs): Promise<Link | null> {
     return new Promise(resolve => {
       let socket: DhtSocket;
       try { socket = this.o.dht.connect(unhex(key), { keyPair: this.o.keyPair }); } catch { return resolve(null); }
@@ -2129,7 +2149,7 @@ export class GroupCalls {
         if (l) { s.deadRelays.delete(key); register?.(l); } else if (!socket.destroyed) socket.destroy();
         resolve(l);
       };
-      const timer = unref(setTimeout(() => settle(null), this.tune.attachMs));
+      const timer = unref(setTimeout(() => settle(null), ms));
       socket.on('error', () => {});
       socket.on('data', (chunk: Buffer) => {
         link.heard = this.now();
@@ -2301,7 +2321,7 @@ export class GroupCalls {
           if (s.link && !s.link.socket.destroyed) { s.viaControl = true; s.link.socket.write(encodeGroupJson(GROUP.attach, { callId: s.callId, role: 'member', epoch: s.assign?.epoch ?? 0, dead, muted: this.mine.muted, deafened: this.mine.deafened })); return; }
           continue;
         }
-        const l = await this.dialRelay(s, key, 'member', key === dead ? '' : dead, nl => { s.media = nl; s.viaControl = false; });
+        const l = await this.dialRelay(s, key, 'member', key === dead ? '' : dead, nl => { s.media = nl; s.viaControl = false; }, this.tune.attachMs * 2);
         if (l) return;
         this.markDead(s, key, 5000);
       }

@@ -1,8 +1,11 @@
-// A viewer's side of a swarm: the node that verifies and forwards, the links to other viewers (WebRTC data channels, never
-// through a relay), the decoder, and the timers that send the viewer back to the direct stream when nothing works.
+// A viewer's side of a swarm: the node that verifies and forwards (in an engine of its own, a worker where there is one:
+// swarm-engine.ts), the links to other viewers (WebRTC data channels, never through a relay), the decoder, and the timers that send
+// the viewer back to the direct stream when nothing works. The data channels, the decoder and the sound stay on the page; the
+// browser's decoder already works off the page's thread, and the sound and the picture are lined up on the page.
 // NOT TESTED in a running app. The node, the neighbor choice and the setup pacing are unit tested.
-import { SwarmNode, type Link, type Frame } from '../core/swarm.ts';
-import { StreamVerifier } from '../core/swarm-auth.ts';
+import type { Frame } from '../core/swarm.ts';
+import type { NodeClient, PageLink } from '../core/node-bridge.ts';
+import { EngineHandle } from './swarm-engine.ts';
 import { SWARM_LABEL } from '../core/swarm-frames.ts';
 import { chooseNeighbors, Unreachable } from '../core/swarm-setup.ts';
 import { degree, reportInterval, setupJitter } from '../core/seats.ts';
@@ -39,14 +42,29 @@ export interface ViewerDeps {
   name?(id: number): string;
 }
 
-const LINK_TIMEOUT = 5000;
-const FIRST_PICTURE_MS = 15_000;
+// A link gets this long from the moment its description has gone out (offerer) or its answer has (answerer). The old 5 s started when
+// the connection was made, so the two waits for ICE gathering (up to 3 s each side) and the signaling round trip ate it and
+// slow networks never got a link up.
+const LINK_TIMEOUT = 9000;
+// Whatever the state, a link that is not open this long after it was started is dropped
+const LINK_HARD_MS = 25_000;
+// Patience before the viewer gives up on the swarm and asks for the direct stream
+const FIRST_PICTURE_MS = 22_000;   // overall
+const NO_LINK_MS = 11_000;         // no link has opened at all
+// a seed waits for the sharer's own connection, which has the sharer's wait and ours in it
+const SEED_NO_LINK_MS = 16_000;
+const OPEN_NO_PICTURE_MS = 8000;   // a link is open but no picture has come
+const NOBODY_MS = 3500;            // nothing open, nothing being set up, nobody left to try
 const STALL_MS = 4000;
+// A pair that did not connect is tried again after this (it was 60 s: with a handful of viewers that left nobody to try)
+const RETRY_PAIR_MS = 12_000;
 
-interface LinkRec { pc: RTCPeerConnection | null; dc: RTCDataChannel | null; timer: ReturnType<typeof setTimeout> | null; open: boolean; inbound: boolean }
+interface LinkRec { pc: RTCPeerConnection | null; dc: RTCDataChannel | null; timer: ReturnType<typeof setTimeout> | null; open: boolean; inbound: boolean; born: number }
 
 export class SwarmViewer {
-  readonly node: SwarmNode;
+  // The page's side of the node (the node itself is in the engine)
+  readonly node: NodeClient;
+  readonly engine: EngineHandle;
   readonly decoder: SwarmDecoder;
   readonly audio: AudioPlayer;
   readonly out: MediaStream;
@@ -66,6 +84,8 @@ export class SwarmViewer {
   private lastSentReport = '';
   // the sharer fed us directly at some point (we were a seed)
   private wasSeed = false;
+  private firstOpenAt = 0;
+  private emptySince = 0;
 
   constructor(deps: ViewerDeps, roster: Roster, out: MediaStream) {
     this.deps = deps;
@@ -80,12 +100,14 @@ export class SwarmViewer {
     }, this.sync);
     // The sound's track joins the stream when the first sound is decoded
     this.audio = new AudioPlayer(() => { if (!this.closed && this.audio.track && !this.out.getTracks().includes(this.audio.track)) this.out.addTrack(this.audio.track); }, this.sync);
-    this.node = new SwarmNode({
-      now: () => Date.now(), streamId: stream, verifier: new StreamVerifier(stream, roster.alg, pub), forwardBps: this.budget(),
+    this.engine = EngineHandle.start({ role: 'view', stream, alg: roster.alg, pub, forwardBps: this.budget() }, null, {
       onFrame: f => { if (f.audio) this.audio.push(f.data, f.ts); else this.decoder.push(f as Frame); },
       onDrop: id => this.dropLink(id, true),
-      onStrike: id => { this.strikes.push(id); this.deps.onStrike?.(id); }
+      onStrike: id => { this.strikes.push(id); this.deps.onStrike?.(id); },
+      onOverload: why => this.fail(`engine: ${why}`),
+      onFailed: why => this.fail(`engine: ${why}`)
     });
+    this.node = this.engine.client;
     this.timer = setInterval(() => this.tick(), 50);
     this.applyRoster(roster);
   }
@@ -125,24 +147,29 @@ export class SwarmViewer {
   // The sharer's own connection to us (a seed): a channel that came up on the connection made for our direct link
   attachSeed(dc: RTCDataChannel): void {
     if (this.closed) return;
-    this.links.set(this.deps.sharer, { pc: null, dc, timer: null, open: false, inbound: false });
+    this.links.set(this.deps.sharer, { pc: null, dc, timer: null, open: false, inbound: false, born: Date.now() });
     this.wire(this.deps.sharer, dc, 3);
   }
 
   private wire(id: number, dc: RTCDataChannel, cap: number): void {
     dc.binaryType = 'arraybuffer';
-    const link: Link = { id, send: b => dc.send(b as Uint8Array<ArrayBuffer>), buffered: () => dc.bufferedAmount };
+    const link: PageLink = {
+      send: b => dc.send(b as Uint8Array<ArrayBuffer>), buffered: () => dc.bufferedAmount,
+      // what the node held back for this link goes as the channel's buffer goes down
+      onLow: cb => { dc.bufferedAmountLowThreshold = 200_000; dc.addEventListener('bufferedamountlow', cb); }
+    };
     const up = () => {
       const rec = this.links.get(id);
       if (!rec || this.closed || rec.open) return;
       rec.open = true;
+      if (!this.firstOpenAt) this.firstOpenAt = Date.now();
       if (rec.timer) { clearTimeout(rec.timer); rec.timer = null; }
-      this.node.addLink(link, cap);
+      this.node.addLink(id, link, cap);
       // Ask for what we need to start: neighbors answer from their cache
       this.node.askKey();
     };
     dc.addEventListener('open', up);
-    dc.addEventListener('message', e => { if (e.data instanceof ArrayBuffer) void this.node.receive(id, new Uint8Array(e.data)); });
+    dc.addEventListener('message', e => { if (e.data instanceof ArrayBuffer) this.node.receive(id, e.data); });
     dc.addEventListener('close', () => this.dropLink(id, false));
     dc.addEventListener('error', () => this.dropLink(id, false));
     if (dc.readyState === 'open') up();
@@ -156,7 +183,7 @@ export class SwarmViewer {
     if (rec.timer) clearTimeout(rec.timer);
     try { rec.dc?.close(); } catch { /* closed */ }
     try { rec.pc?.close(); } catch { /* closed */ }
-    if (!rec.open || bad) this.unreachable.mark(this.deps.self, id, Date.now());
+    if (!rec.open || bad) this.unreachable.mark(this.deps.self, id, Date.now(), RETRY_PAIR_MS);
   }
 
   // Keep about D neighbors, from the seeds and forwarders of the roster (a leaf is no use as a parent)
@@ -172,8 +199,9 @@ export class SwarmViewer {
     for (const id of picks) {
       if (this.links.size >= want + 2) break;
       // Spread the setups over a window that grows with the swarm, so a flash crowd does not flood the signaling
-      const delay = Math.random() * setupJitter(this.size) * 1000;
-      this.links.set(id, { pc: null, dc: null, timer: setTimeout(() => void this.offer(id), delay), open: false, inbound: false });
+      // (a small swarm has nothing to flood: no wait there)
+      const delay = Math.random() * (this.size <= 8 ? 0.25 : setupJitter(this.size)) * 1000;
+      this.links.set(id, { pc: null, dc: null, timer: setTimeout(() => void this.offer(id), delay), open: false, inbound: false, born: Date.now() });
     }
   }
 
@@ -183,14 +211,18 @@ export class SwarmViewer {
     try {
       const pc = new RTCPeerConnection(await this.deps.rtcConfig());
       rec.pc = pc;
+      pc.addEventListener('iceconnectionstatechange', () => { if (pc.iceConnectionState === 'failed' && this.links.get(id) === rec && !rec.open) this.dropLink(id, false); });
       const dc = pc.createDataChannel(SWARM_LABEL, { ordered: false, maxRetransmits: 0 });
       rec.dc = dc;
       this.wire(id, dc, this.roster.caps[id] ?? 3);
-      rec.timer = setTimeout(() => this.dropLink(id, false), LINK_TIMEOUT);
+      rec.timer = setTimeout(() => this.dropLink(id, false), LINK_HARD_MS);
       await pc.setLocalDescription(await pc.createOffer());
       await gathered(pc);
       if (this.links.get(id) !== rec || !pc.localDescription) return;
       this.deps.signal(id, 'offer', JSON.stringify({ s: this.roster.stream, sdp: await unmaskLocal(pc.localDescription.sdp) }));
+      // the clock for the other side's answer and the connection starts now
+      if (rec.timer) clearTimeout(rec.timer);
+      rec.timer = setTimeout(() => this.dropLink(id, false), LINK_TIMEOUT);
     } catch { this.dropLink(id, false); }
   }
 
@@ -207,12 +239,13 @@ export class SwarmViewer {
     if (mine && this.deps.self < from) return;
     if (mine) this.dropLink(from, false);
     if (this.links.size >= 2 * degree(this.size)) return;
-    const rec: LinkRec = { pc: null, dc: null, timer: null, open: false, inbound: true };
+    const rec: LinkRec = { pc: null, dc: null, timer: null, open: false, inbound: true, born: Date.now() };
     this.links.set(from, rec);
     try {
       const pc = new RTCPeerConnection(await this.deps.rtcConfig());
       rec.pc = pc;
-      rec.timer = setTimeout(() => this.dropLink(from, false), LINK_TIMEOUT);
+      pc.addEventListener('iceconnectionstatechange', () => { if (pc.iceConnectionState === 'failed' && this.links.get(from) === rec && !rec.open) this.dropLink(from, false); });
+      rec.timer = setTimeout(() => this.dropLink(from, false), LINK_HARD_MS);
       pc.addEventListener('datachannel', e => {
         if (e.channel.label !== SWARM_LABEL || this.links.get(from) !== rec || rec.dc) { if (e.channel.label !== SWARM_LABEL) e.channel.close(); return; }
         rec.dc = e.channel;
@@ -223,6 +256,8 @@ export class SwarmViewer {
       await gathered(pc);
       if (this.links.get(from) !== rec || !pc.localDescription) return;
       this.deps.signal(from, 'answer', JSON.stringify({ s: this.roster.stream, sdp: await unmaskLocal(pc.localDescription.sdp) }));
+      if (rec.timer) clearTimeout(rec.timer);
+      rec.timer = setTimeout(() => this.dropLink(from, false), LINK_TIMEOUT);
     } catch { this.dropLink(from, false); }
   }
 
@@ -239,15 +274,22 @@ export class SwarmViewer {
 
   private tick(): void {
     if (this.closed) return;
-    this.node.tick();
     const now = Date.now();
     if (now - this.lastNeighborCheck >= 1000) {
       this.lastNeighborCheck = now;
       this.decoder.measure();
       this.ensureNeighbors();
       // no picture in time, or the picture stopped
-      if (!this.live && now - this.started > FIRST_PICTURE_MS) this.fail('no picture');
-      else if (this.live && now - this.decoder.lastPicture > STALL_MS) this.fail('picture stopped');
+      if (!this.live) {
+        const open = this.neighbors;
+        const waiting = this.links.size > 0;
+        if (open || waiting) this.emptySince = 0; else if (!this.emptySince) this.emptySince = now;
+        if (now - this.started > FIRST_PICTURE_MS) this.fail('no picture');
+        else if (!this.firstOpenAt && now - this.started > (this.role() === 'seed' ? SEED_NO_LINK_MS : NO_LINK_MS)) this.fail('no link to anybody came up');
+        else if (this.firstOpenAt && open && now - this.firstOpenAt > OPEN_NO_PICTURE_MS) this.fail('connected, but no picture came');
+        // nothing is open or being set up, and every possible neighbor was tried: waiting longer changes nothing
+        else if (this.role() !== 'seed' && this.emptySince && now - this.emptySince > NOBODY_MS && now - this.started > NOBODY_MS) this.fail('nobody to get the picture from');
+      } else if (this.live && now - this.decoder.lastPicture > STALL_MS) this.fail('picture stopped');
     }
     if (now - this.lastReport >= reportInterval(this.size) * 1000) {
       this.lastReport = now;
@@ -284,7 +326,8 @@ export class SwarmViewer {
     const pending = [...this.links.entries()].filter(([, l]) => !l.open).map(([id]) => name(id));
     return [
       ['Video', `shared between viewers, decoded here (${this.roster.enc.toUpperCase()})`],
-      ['Picture', `${this.decoder.picture}, ${this.decoder.rate.fps} fps`],
+      ['Engine', this.engine.where === 'worker' ? 'in a worker (piece checks and forwarding are off the page\'s thread)' : 'on the page (no worker available)'],
+      ['Picture', `${this.decoder.picture}, ${this.decoder.rate.fps} fps, ${this.decoder.hardware ? 'decoder asked for the graphics card' : 'decoder on the processor (the graphics card decoder failed)'}`],
       ['Video bitrate', `${this.decoder.rate.kbit} kbit/s`],
       ['Sound', this.audio.played ? `playing, ${this.audio.late} packets late or dropped` : this.audio.error ? `not playing: ${this.audio.error}` : 'none yet'],
       ['Sound and picture', this.syncRow()],
@@ -314,7 +357,7 @@ export class SwarmViewer {
     this.closed = true;
     clearInterval(this.timer);
     for (const id of [...this.links.keys()]) this.dropLink(id, false);
-    this.node.close();
+    this.engine.close();
     this.decoder.close();
     this.audio.close();
   }

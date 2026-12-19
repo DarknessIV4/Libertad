@@ -141,11 +141,25 @@ const HISTORY_PINGS = ['youtube.com', 'youtube-nocookie.com'].flatMap(h =>
 // sign-in window must not send Chromium's client hints. One listener does both: a session has only one.
 const EMBEDS = /^https:\/\/(www\.youtube-nocookie\.com\/|www\.youtube\.com\/embed\/)/;
 
+// The latest failed requests to YouTube's video servers, newest first (Settings > Developer > YouTube Together shows them)
+const mediaFailures: string[] = [];
+
 // Call once the app is ready
 export function registerYoutubeAccount(mainWindow: () => BrowserWindow | null) {
   loadPrefs();
   const ses = session.defaultSession;
   ses.webRequest.onBeforeRequest({ urls: HISTORY_PINGS }, (_details, cb) => cb({ cancel: prefs.noHistory }));
+  // Evidence for a video that stops: the stream's own requests that fail. Only the first lines of each run are written.
+  let mediaLogged = 0;
+  const mediaLog = (what: string) => {
+    mediaFailures.unshift(`${new Date().toLocaleTimeString()} ${what}`);
+    mediaFailures.length = Math.min(mediaFailures.length, 12);
+    if (mediaLogged++ < 40) { try { console.log('[yt-net]', what); } catch { /* no console */ } }
+  };
+  ses.webRequest.onCompleted({ urls: ['*://*.googlevideo.com/*'] }, d => {
+    if (d.statusCode >= 400) mediaLog(`${d.statusCode} ${d.method} ${new URL(d.url).pathname} ${new URL(d.url).search.match(/[?&](itag|mime|c|clen)=[^&]*/g)?.join('') ?? ''}`);
+  });
+  ses.webRequest.onErrorOccurred({ urls: ['*://*.googlevideo.com/*'] }, d => mediaLog(`error ${d.error} ${new URL(d.url).pathname}`));
   ses.webRequest.onBeforeSendHeaders({ urls: ['<all_urls>'] }, (details, cb) => {
     const h = details.requestHeaders;
     if (details.webContentsId !== undefined && spoofed.has(details.webContentsId)) {
@@ -164,6 +178,7 @@ export function registerYoutubeAccount(mainWindow: () => BrowserWindow | null) {
     const found = parseYoutubeResults(html);
     return found;
   });
+  ipcMain.handle('yt:net', () => mediaFailures.slice());
   ipcMain.handle('youtube:account', () => account());
   ipcMain.handle('youtube:signIn', async () => { await openSignIn(mainWindow()); return account(); });
   ipcMain.handle('youtube:browserSignIn', async () => { const error = await browserSignIn(); return { ...(await account()), error }; });

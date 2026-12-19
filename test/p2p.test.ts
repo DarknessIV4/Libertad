@@ -69,7 +69,7 @@ async function peer(bootstrap: unknown, name: string, dir: string, seed?: Uint8A
   await store.load();
   const p: Peer = { states: [], signals: [], audio: [], dht, latest: () => p.states.at(-1)!, node: null as unknown as P2p };
   p.node = new P2p({
-    dht, keyPair, store, name, retryMs: [200, 400], ringMs: 3000,
+    dht, keyPair, store, name, retryMs: [200, 400], ringMs: 3000, callGraceMs: 2500,
     onState: s => p.states.push(s),
     onAudio: (key, frame, last, opus) => p.audio.push({ key, frame, last, opus }),
     onSignal: (key, channel, packet) => p.signals.push({ key, channel, packet })
@@ -228,6 +228,9 @@ test('strangers can only ask; declining blocks them; a lost connection ends the 
     ann.node.acceptCall();
     await until('active', () => bob.latest().call?.state === 'active');
     await ann.node.stop();
+    // The call is held while the link would be made again, and ends as lost when it is not
+    await until('Bob holds the call', () => bob.latest().call?.reconnecting === true);
+    assert.equal(bob.latest().call?.state, 'active');
     await until('Bob notices', () => !bob.latest().call);
     assert.equal(bob.latest().lastEnd?.reason, 'lost');
     await until('Ann shows offline', () => bob.latest().friends[0]?.online === false);

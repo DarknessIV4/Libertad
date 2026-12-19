@@ -19,13 +19,16 @@ import { fetchPublicListWith, pingServer } from './publist.ts';
 import { openTls } from './tls-transport.ts';
 import { registerP2p } from './p2p.ts';
 import { registerDevices } from './devices.ts';
+import { registerFirewall, ensureFirewallAtStart } from './firewall.ts';
+import { reportPort } from './port-state.ts';
+import { watchNetwork } from './netwatch.ts';
 import { registerDeveloper, devStats } from './developer.ts';
 import { listGpus, planGpu } from './gpu.ts';
 import { udpChannel } from './udp-voice.ts';
 import { registerYoutubeAccount } from './youtube-account.ts';
 import { registerOpensubtitlesAccount } from './opensubtitles-account.ts';
-import { setYoutubeQuality, setYoutubeRate, getYoutubeVideoSize, getYoutubeFrame, hideYoutubeIndicator } from './yt-quality.ts';
-import { checkForUpdate, installUpdate, checkOnStartup, setUpdateSource, currentReleaseNotes } from './updater.ts';
+import { setYoutubeQuality, setYoutubeRate, getYoutubeVideoSize, getYoutubeFrame, getYoutubePicture, hideYoutubeIndicator } from './yt-quality.ts';
+import { checkForUpdate, installUpdate, listReleases, installVersion, checkOnStartup, setUpdateSource, currentReleaseNotes } from './updater.ts';
 import { cleanUpdateUrl } from '../src/core/addons.ts';
 import { ShareAudio, pipewireAvailable, descendsFrom, VIRTUAL_MIC_LABEL, type AudioTarget } from './pipewire.ts';
 import { WindowsShareAudio, windowsExcludeSupported } from './win-audio.ts';
@@ -184,7 +187,7 @@ function serveDist(): Promise<string> {
   });
   const listen = (port: number) => new Promise<string>((resolve, reject) => {
     server.once('error', reject);
-    server.listen(port, '127.0.0.1', () => resolve(`http://127.0.0.1:${(server.address() as { port: number }).port}/`));
+    server.listen(port, '127.0.0.1', () => { const bound = (server.address() as { port: number }).port; reportPort('app', bound); resolve(`http://127.0.0.1:${bound}/`); });
   });
   // If the fixed port is taken, any free one still works (only the saved localStorage starts over)
   return listen(APP_PORT).catch(() => listen(0));
@@ -234,6 +237,42 @@ const readSystem = (): { displayServer?: 'x11' | 'wayland'; hardwareAcceleration
 let gpuTrial = false;
 let extraFeatures: string[] = [];
 let softwareVideo = false;
+
+// ─── Experiments with Chromium's video switches, without editing code ───
+// LIBERTAD_CHROMIUM_FLAGS="--use-gl=angle --use-angle=gl --enable-features=VaapiIgnoreDriverChecks" npm run dev
+//   Any --switch[=value] in the variable is given to Chromium. enable-features and disable-features are MERGED with the app's own
+//   lists (a second --enable-features switch would replace the first). enable-features is only used on Linux with hardware
+//   acceleration on and the video work not on the processor; the other switches are always set. Meant for finding out why Chromium
+//   finds no hardware encoder (Settings > Developer shows the result); nothing is saved.
+// LIBERTAD_VIDEO_LOG=1 npm run dev
+//   Makes libva and Chromium's VA-API code say, in the terminal, which video decoders and encoders they found and why one was
+//   refused (look for lines with "vaapi", "VAProfile" and "encode"). Set before Chromium starts its graphics process. In an installed
+//   app Chromium's lines go to video-debug.log in the data folder (libva's still to stderr).
+const userFeatures: string[] = [];
+const userFlags: string[] = [];
+for (const f of (process.env.LIBERTAD_CHROMIUM_FLAGS ?? '').split(/\s+/).filter(a => a.startsWith('--') && a.length > 2)) {
+  const eq = f.indexOf('=');
+  const name = f.slice(2, eq < 0 ? undefined : eq), value = eq < 0 ? '' : f.slice(eq + 1);
+  if (name === 'enable-features') userFeatures.push(...value.split(',').filter(Boolean));
+  else if (name === 'disable-features') disabledFeatures.push(...value.split(',').filter(Boolean));
+  else if (name) app.commandLine.appendSwitch(name, value || undefined);
+  userFlags.push(f);
+}
+if (process.env.LIBERTAD_VIDEO_LOG === '1') {
+  process.env.LIBVA_MESSAGING_LEVEL = process.env.LIBVA_MESSAGING_LEVEL ?? '2';
+  // A development run has a terminal. An installed app (or one that restarts itself under X11, which has none) writes Chromium's lines
+  // to a file in its data folder; libva's own lines always go to stderr, so start the installed app from a terminal to see them.
+  if (app.isPackaged) {
+    const videoLog = path.join(app.getPath('userData'), 'video-debug.log');
+    app.commandLine.appendSwitch('enable-logging', 'file');
+    app.commandLine.appendSwitch('log-file', videoLog);
+    console.log('[gpu] video log:', videoLog);
+  } else {
+    app.commandLine.appendSwitch('enable-logging', 'stderr');
+  }
+  app.commandLine.appendSwitch('v', '0');
+  app.commandLine.appendSwitch('vmodule', '*vaapi*=2,gpu_video_encode_accelerator_factory=2,gpu_video_decode_accelerator_factory=1');
+}
 const hardwareAcceleration = readSystem().hardwareAcceleration !== false;
 // In a development run, what Chromium made of the graphics (is video encoding and decoding on the card?) goes to the terminal
 if (!app.isPackaged) app.whenReady().then(() => setTimeout(() => console.log('[gpu] features', JSON.stringify(app.getGPUFeatureStatus()), 'LIBVA_DRIVER_NAME=', process.env.LIBVA_DRIVER_NAME ?? '(unset)'), 6000));
@@ -266,7 +305,7 @@ if (!hardwareAcceleration) {
     }
   }
   // One switch with all of them (a second one would replace the first)
-  if (!softwareVideo) app.commandLine.appendSwitch('enable-features', ['AcceleratedVideoEncoder', 'AcceleratedVideoDecodeLinuxGL', 'VaapiVideoEncoder', 'VaapiVideoDecodeLinuxGL', ...extraFeatures].join(','));
+  if (!softwareVideo) app.commandLine.appendSwitch('enable-features', ['AcceleratedVideoEncoder', 'AcceleratedVideoDecodeLinuxGL', 'VaapiVideoEncoder', 'VaapiVideoDecodeLinuxGL', ...extraFeatures, ...userFeatures].join(','));
 }
 app.commandLine.appendSwitch('disable-features', disabledFeatures.join(','));
 // A log file for the installed app: an AppImage started from a menu has no terminal to read. It is kept small (the old half is
@@ -282,7 +321,7 @@ const log = (...parts: unknown[]): void => {
 // What this run is (the first things to ask when something works from npm run dev and not from the AppImage)
 log('start', { version: app.getVersion(), electron: process.versions.electron, packaged: app.isPackaged, appimage: !!process.env.APPIMAGE,
   session: process.env.XDG_SESSION_TYPE ?? '', waylandDisplay: !!process.env.WAYLAND_DISPLAY, ozone: app.commandLine.getSwitchValue('ozone-platform'),
-  startedAsX11ByApp: startedByUsAsX11, args: process.argv.slice(1) });
+  startedAsX11ByApp: startedByUsAsX11, args: process.argv.slice(1), chromiumFlags: userFlags.concat(userFeatures.length ? [`(enable-features) ${userFeatures.join(',')}`] : []), videoLog: process.env.LIBERTAD_VIDEO_LOG === '1' });
 // A helper process of Chromium that died (the audio service is the one that carries every microphone and speaker stream of the page)
 app.on('child-process-gone', (_e, d) => {
   log('child-process-gone', { type: d.type, name: d.name ?? '', reason: d.reason, exitCode: d.exitCode });
@@ -459,6 +498,8 @@ ipcMain.handle('update:setSource', (_e, link: unknown) => setUpdateSource(cleanU
 ipcMain.handle('update:check', () => checkForUpdate());
 ipcMain.handle('update:notes', () => currentReleaseNotes());
 ipcMain.handle('update:install', () => installUpdate(updateProgress));
+ipcMain.handle('update:releases', () => listReleases());
+ipcMain.handle('update:installVersion', (_e, tag: unknown) => installVersion(String(tag), updateProgress));
 ipcMain.handle('system:relaunch', () => { relaunchApp(); });
 ipcMain.handle('system:quit', () => { tray.quitApp(); });
 // Chromium writes localStorage to disk a few seconds after a change, or on a clean quit; killing the app
@@ -505,6 +546,7 @@ const torrentEngine = registerTorrent(hardwareAcceleration);
 // A call with a friend (no Mumble connection) still needs the page: see applyHidden and armSleep
 const p2pCall = registerP2p(identities, () => { log('friend call', p2pCall.inCall() ? 'active' : 'ended'); applyHidden('friend call'); }, line => log('group', line));
 registerDevices();
+registerFirewall();
 // Settings > Developer: logs, device and graphics details, test helpers
 registerDeveloper({
   logFile, log, readSystem, hardwareAcceleration, systemFile,
@@ -627,6 +669,9 @@ ipcMain.handle('yt:thumbnail', async (_e, id: string) => {
   return null;
 });
 ipcMain.handle('yt:rate', (_e, rate: number) => setYoutubeRate(Number(rate)));
+// Whether the YouTube picture is really being drawn (the page checks this while a video plays), and a line for libertad.log when it was not
+ipcMain.handle('yt:picture', () => getYoutubePicture());
+ipcMain.handle('yt:log', (_e, text: string) => { log('[yt]', String(text).slice(0, 600)); });
 ipcMain.handle('gif:search', (e, q: string, page: number) => searchGiphy(String(q), Number(page), BrowserWindow.fromWebContents(e.sender)));
 ipcMain.handle('gif:fetch', (_e, url: string) => fetchGif(String(url).slice(0, 2048)));
 ipcMain.handle('preview:fetch', (_e, url: string) => fetchLinkPreview(String(url).slice(0, 2048)));
@@ -895,6 +940,8 @@ function createWindow(woke = false): BrowserWindow {
     frame: !customFrame,
     autoHideMenuBar: true,
     webPreferences: {
+      // Compiled code is cached from the first load on, not only after repeated visits: the next start skips that compile
+      v8CacheOptions: 'bypassHeatCheck',
       preload: path.join(__dirname, 'preload.cjs'),
       contextIsolation: true,
       sandbox: false,
@@ -1060,6 +1107,7 @@ function createWindow(woke = false): BrowserWindow {
 app.userAgentFallback = app.userAgentFallback.replace(/\s(Electron|Libertad)\/\S+/g, '');
 
 app.whenReady().then(async () => {
+  watchNetwork();
   // macOS asks once per app for microphone access
   if (process.platform === 'darwin') await systemPreferences.askForMediaAccess('microphone').catch(() => false);
   hideYoutubeIndicator();
@@ -1083,6 +1131,9 @@ app.whenReady().then(async () => {
     cb(['media', 'display-capture', 'clipboard-sanitized-write', 'notifications'].includes(permission));
   });
   createWindow();
+  // Every port the app uses is chosen now and, when it is not allowed through the firewall yet, asked for once: the system's own
+  // permission prompt (UAC on Windows, the password dialog on Linux). See electron/firewall.ts.
+  setTimeout(() => { void ensureFirewallAtStart().catch(e => console.warn('[firewall] start-up check failed:', e)); }, 1500);
   if (readSystem().autoUpdate !== false) setTimeout(() => { void checkOnStartup(() => mainWindow, updateProgress); }, 4000);
   await tray.setupTray(() => mainWindow, action => mainWindow?.webContents.send('tray:action', action), reviveWindow);
   app.on('activate', () => { if (BrowserWindow.getAllWindows().length === 0) createWindow(deepSleeping); });

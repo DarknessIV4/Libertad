@@ -17,6 +17,7 @@ export interface EditParams {
   crop: Crop;         // 0 to 1, of the box around the turned picture
   darkness: number;   // 0 to 95 (percent)
   blur: number;       // 0 to 40 (px on a card)
+  clear?: boolean;    // keep the see-through parts (a sticker); otherwise the background is filled
 }
 export interface Drawable { source: CanvasImageSource; width: number; height: number }
 
@@ -47,8 +48,8 @@ export function renderCrop(src: Drawable, p: EditParams, outW: number, outH: num
   canvas.width = outW + pad * 2;
   canvas.height = outH + pad * 2;
   const ctx = canvas.getContext('2d')!;
-  ctx.fillStyle = FILL;
-  ctx.fillRect(0, 0, canvas.width, canvas.height);
+  // A sticker keeps the see-through parts of its picture; the rest is drawn on the editor's own background
+  if (!p.clear) { ctx.fillStyle = FILL; ctx.fillRect(0, 0, canvas.width, canvas.height); }
   ctx.imageSmoothingQuality = 'high';
   if (blurPx) ctx.filter = `blur(${blurPx}px)`;
   ctx.translate(pad, pad);
@@ -78,12 +79,13 @@ export function renderCrop(src: Drawable, p: EditParams, outW: number, outH: num
 }
 
 // The result at full quality: a JPEG no longer than maxSide on its long side
-export async function renderFile(bmp: ImageBitmap, p: EditParams, maxSide: number): Promise<File | null> {
+export async function renderFile(bmp: ImageBitmap, p: EditParams, maxSide: number, type: 'image/jpeg' | 'image/webp' = 'image/jpeg'): Promise<File | null> {
   const box = rotatedSize(bmp.width, bmp.height, p.rotation);
   const cw = p.crop.w * box.w, ch = p.crop.h * box.h;
   const k = Math.min(1, maxSide / Math.max(cw, ch));
   const outW = Math.max(1, Math.round(cw * k)), outH = Math.max(1, Math.round(ch * k));
   const canvas = renderCrop({ source: bmp, width: bmp.width, height: bmp.height }, p, outW, outH);
-  const blob = await new Promise<Blob | null>(res => canvas.toBlob(res, 'image/jpeg', 0.92));
-  return blob ? new File([blob], 'picture.jpg', { type: 'image/jpeg' }) : null;
+  const blob = await new Promise<Blob | null>(res => canvas.toBlob(res, type, 0.92));
+  // A browser that can not write WebP gives a PNG: that keeps the see-through parts as well
+  return blob ? new File([blob], blob.type === 'image/webp' ? 'picture.webp' : blob.type === 'image/png' ? 'picture.png' : 'picture.jpg', { type: blob.type || type }) : null;
 }

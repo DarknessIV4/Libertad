@@ -2,6 +2,7 @@
 // NOT TESTED in a running app. [VERIFY] AV1 decoding in the WebView of Android phones varies by device.
 import type { Frame } from '../core/swarm.ts';
 import { HoldQueue, type PlayoutSync } from '../core/swarm-sync.ts';
+import { DecodeGate } from '../core/decode-gate.ts';
 
 export interface DecoderHandlers {
   // the first picture is on screen
@@ -11,6 +12,9 @@ export interface DecoderHandlers {
   // the stream cannot be shown here
   fail(why: string): void;
 }
+
+// How often the decoder says that it needs a keyframe while it is waiting for one
+const ASK_KEY_EVERY_MS = 500;
 
 export async function canDecode(codec: string): Promise<boolean> {
   try {
@@ -49,6 +53,12 @@ export class SwarmDecoder {
   private sync: PlayoutSync | null;
   private queue = new HoldQueue<Frame>();
   private timer: ReturnType<typeof setTimeout> | null = null;
+  // After a skipped frame or a decoder error only a keyframe is taken (src/core/decode-gate.ts)
+  private gate = new DecodeGate();
+  private lastAsk = -Infinity;
+  // The graphics card decodes when it can (the processor is busy with the page, the capture and the game). A decoder that fails with
+  // that setting is replaced by one that may use the processor, so a card that cannot do this stream does not end the swarm.
+  private accel: NonNullable<VideoDecoderConfig['hardwareAcceleration']> = 'prefer-hardware';
 
   constructor(codec: string, handlers: DecoderHandlers, sync: PlayoutSync | null = null) {
     this.codec = codec;
@@ -89,22 +99,58 @@ export class SwarmDecoder {
 
   private decode(f: Frame): void {
     if (this.closed) return;
-    if (!this.decoder) {
-      // A decoder starts on a keyframe
-      if (!f.key) { this.handlers.needKey(); return; }
-      this.decoder = new VideoDecoder({ output: v => this.show(v), error: e => this.fail(`decoder: ${e.message}`) });
-      this.decoder.configure({ codec: this.codec, optimizeForLatency: true });
+    const queue = this.decoder && this.decoder.state === 'configured' ? this.decoder.decodeQueueSize : 0;
+    const action = this.gate.admit(f.key, queue);
+    if (action === 'drop') {
+      // The chain is broken (a frame was skipped, the decoder failed, or nothing started yet): ask for a keyframe, decode nothing
+      // in between (frames predicted from a picture that was never made only show blocks). Every frame until the key comes lands
+      // here, 60 a second, and the node answers one request in 2 seconds at most: the asking is paced so it is not a message to
+      // the engine for each of them.
+      const now = performance.now();
+      if (now - this.lastAsk >= ASK_KEY_EVERY_MS) { this.lastAsk = now; this.handlers.needKey(); }
+      return;
     }
-    if (this.decoder.state !== 'configured') return;
-    // A decoder that cannot keep up only adds delay: skip to the next keyframe
-    if (!f.key && this.decoder.decodeQueueSize > 8) { this.handlers.needKey(); return; }
+    if (action === 'restart' && this.decoder && this.decoder.state !== 'closed') {
+      // Far behind and a keyframe is here: what the decoder holds is old picture
+      try { this.decoder.close(); } catch { /* closing */ }
+      this.decoder = null;
+    }
+    if (!this.decoder || this.decoder.state === 'closed') this.start();
+    const d = this.decoder;
+    if (!d || d.state !== 'configured') return;
     this.bytes += f.data.length;
     try {
-      this.decoder.decode(new EncodedVideoChunk({ type: f.key ? 'key' : 'delta', timestamp: f.ts * 1000, data: f.data }));
+      d.decode(new EncodedVideoChunk({ type: f.key ? 'key' : 'delta', timestamp: f.ts * 1000, data: f.data }));
     } catch (e) {
-      this.fail(`decode: ${(e as Error).message}`);
+      this.broke(d, `decode: ${(e as Error).message}`);
     }
   }
+
+  // A new decoder (the first one, after an error, or after a restart); it begins at a keyframe, which the gate has seen to
+  private start(): void {
+    const d: VideoDecoder = new VideoDecoder({ output: v => this.show(v), error: e => this.broke(d, `decoder: ${e.message}`) });
+    this.decoder = d;
+    try { d.configure({ codec: this.codec, optimizeForLatency: true, hardwareAcceleration: this.accel }); } catch (e) { this.broke(d, `decoder: ${(e as Error).message}`); }
+  }
+
+  // The decoder failed. It is replaced at the next keyframe; only when that keeps failing is the stream given up (the caller then
+  // asks the sharer for the direct stream, which costs far more than a keyframe)
+  private broke(d: VideoDecoder, why: string): void {
+    if (this.closed || d !== this.decoder) return;
+    try { if (d.state !== 'closed') d.close(); } catch { /* closed already */ }
+    this.decoder = null;
+    // The next decoder may use the processor
+    this.accel = 'no-preference';
+    if (this.gate.failed(Date.now())) { this.handlers.needKey(); return; }
+    this.fail(why);
+  }
+
+  // Whether the decoder was asked for the graphics card (false after it failed once)
+  get hardware(): boolean { return this.accel === 'prefer-hardware'; }
+
+  // For the stats: frames not decoded because the chain was broken, and how many times the decoder started over
+  get skipped(): number { return this.gate.skipped; }
+  get restarts(): number { return this.gate.restarts; }
 
   private show(frame: VideoFrame): void {
     this.lastPicture = Date.now();

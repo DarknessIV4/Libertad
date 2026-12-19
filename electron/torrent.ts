@@ -2,6 +2,8 @@ import { app, BrowserWindow, dialog, ipcMain, type IpcMainInvokeEvent } from 'el
 import { promises as fs } from 'node:fs';
 import path from 'node:path';
 import { createTorrentEngine, type TorrentEngine } from './torrent-core.ts';
+import { claimTorrentPorts } from './firewall.ts';
+import { reportPort } from './port-state.ts';
 import { createTranscoder, findAllBinaries, findHardware, type Binaries, type Transcoder } from './transcode.ts';
 import { absoluteEpisodeOf, fetchLimited, fetchSubtitle, findSubtitles } from './subtitles.ts';
 import { normalizeMagnet, MAX_MAGNET, MAX_QUEUE } from '../src/core/torrent-meta.ts';
@@ -26,7 +28,13 @@ export function registerTorrent(hardware = true): TorrentEngine {
   const transcoderReady = pick().then(
     bin => { console.log(bin ? `[transcode] using ${bin.ffmpeg} and ${bin.ffprobe}` : '[transcode] no working ffmpeg + ffprobe pair was found'); if (bin) engineOpts.transcoder = createTranscoder({ bin, root: path.join(app.getPath('userData'), 'transcode'), hardware }); },
     e => { console.warn('[transcode] looking for ffmpeg failed:', e); });
-  const engine = createTorrentEngine(engineOpts);
+  // Fixed ports (electron/firewall.ts), so the firewall rules for them stay valid
+  const engine = createTorrentEngine({
+    get root() { return engineOpts.root; },
+    get transcoder() { return engineOpts.transcoder; },
+    ports: claimTorrentPorts,
+    onClient: (up, p) => { reportPort('torrent', up ? p?.torrentPort ?? 0 : 0); reportPort('torrentDht', up ? p?.dhtPort ?? 0 : 0); }
+  });
 
   // Everything a window asked for goes when the window does
   const watched = new WeakSet<object>();

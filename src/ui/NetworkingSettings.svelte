@@ -87,6 +87,20 @@
     store.saveSettings();
   }
 
+  // ─── Firewall: friends need the app's UDP port to be open (electron/firewall.ts) ───
+  let fw = $state<{ supported: boolean; platform: string; port: number; done: boolean } | null>(null);
+  let fwBusy = $state(false);
+  let fwText = $state('');
+  void desktop?.net?.firewallInfo().then(i => { fw = i; }).catch(() => {});
+  async function fixFirewall() {
+    if (!desktop?.net || fwBusy) return;
+    fwBusy = true; fwText = '';
+    const r = await desktop.net.firewallFix().catch(() => 'failed' as const);
+    fwBusy = false;
+    fwText = r === 'ok' ? 'Done. Going online again (or restarting the app) applies it.' : r === 'cancelled' ? 'Cancelled: nothing was changed.' : r === 'unsupported' ? 'No supported firewall was found.' : 'It did not work. Open the port by hand (see the help text).';
+    fw = await desktop.net.firewallInfo().catch(() => fw);
+  }
+
   // ─── Advanced: DHT bootstrap nodes. What is typed is checked when it is left, and the bad entries are named. ───
   let bootText = $state(s.dhtBootstrap);
   let bootProblem = $state('');
@@ -188,6 +202,15 @@
     </label>
     <Help>Pass a shared stream on at up to 1.5 times the host's bitrate setting, whatever the limit above says. Turning it off can make you a receive-only viewer, which can lower the quality for part of the swarm.</Help>
   </div>
+{/if}
+
+{#if fw?.supported}
+  <h3>Firewall</h3>
+  <div class="hfield">
+    <button type="button" onclick={fixFirewall} disabled={fwBusy}>{fwBusy ? 'Waiting for permission...' : fw.done ? 'Allow through the firewall again' : 'Allow Libertad through the firewall'}</button>
+    <Help>Friends reach you over UDP. If your friends and you are both online but do not see each other, a firewall is usually blocking it. {fw.platform === 'win32' ? 'This adds one Windows Firewall rule for Libertad (Windows asks for permission).' : `This opens UDP ${fw.port}-${fw.port + 1} in ufw or firewalld (you are asked for your password). By hand: sudo ufw allow ${fw.port}:${fw.port + 1}/udp`}</Help>
+  </div>
+  {#if fwText}<p class="help">{fwText}</p>{/if}
 {/if}
 
 <h3>Advanced</h3>

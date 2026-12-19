@@ -96,32 +96,62 @@ export async function logIceFailure(tag: string, pc: RTCPeerConnection, what = '
 // STUN and the relay of a Libertad relay server, for screen sharing. The relay needs credentials,
 // which the server hands out for a few hours at a time.
 const relays = new Map<string, { servers: RTCIceServer[]; until: number }>();
-export async function relayIce(address: string): Promise<RTCIceServer[]> {
-  // A plain TURN server (coturn) named directly, with its user and password
-  const turn = parseTurn(address);
-  if (turn) return turn as RTCIceServer[];
-  let url: URL;
-  try { url = new URL(/^https?:\/\//i.test(address) ? address : `https://${address}`); } catch { return []; }
-  const root = url.href.replace(/\/*$/, '/');
-  const known = relays.get(root);
-  if (known && known.until > Date.now()) return known.servers;
+const relayBusy = new Map<string, Promise<RTCIceServer[]>>();
+// A relay server that did not answer is not asked again for a while: every connection used to wait for the full timeout first
+const relayDown = new Map<string, number>();
+const RELAY_FETCH_MS = 3000;
+const RELAY_DOWN_MS = 60_000;
+
+function relayRoot(address: string): { url: URL; root: string } | null {
   try {
-    const res = await fetch(`${root}api/relay`, { signal: AbortSignal.timeout(8000) });
-    if (!res.ok) return [];
+    const url = new URL(/^https?:\/\//i.test(address) ? address : `https://${address}`);
+    return { url, root: url.href.replace(/\/*$/, '/') };
+  } catch { return null; }
+}
+
+async function fetchRelay(url: URL, root: string): Promise<RTCIceServer[]> {
+  try {
+    const res = await fetch(`${root}api/relay`, { signal: AbortSignal.timeout(RELAY_FETCH_MS) });
+    if (!res.ok) throw new Error(String(res.status));
     const c = await res.json() as { port: number; username?: string; credential?: string; ttl?: number; urls?: string[] };
     const servers: RTCIceServer[] = [{ urls: `stun:${url.hostname}:${c.port}` }];
     // UDP where it is allowed, TCP for networks that forbid it; the operator may name other ways in,
     // such as a TLS front on port 443 for networks that allow nothing else
     const direct = [`turn:${url.hostname}:${c.port}?transport=udp`, `turn:${url.hostname}:${c.port}?transport=tcp`];
     if (c.username) servers.push({ urls: [...direct, ...(c.urls ?? [])], username: c.username, credential: c.credential });
-    relays.set(root, { servers, until: Date.now() + Math.max(60, (c.ttl ?? 3600) - 3000) * 1000 });
+    // refreshed well before the credentials run out
+    relays.set(root, { servers, until: Date.now() + Math.max(60, (c.ttl ?? 3600) * 0.7) * 1000 });
+    relayDown.delete(root);
     return servers;
   } catch {
-    return [];
+    relayDown.set(root, Date.now() + RELAY_DOWN_MS);
+    return relays.get(root)?.servers ?? [];
   }
 }
 
-export async function iceServers(): Promise<RTCIceServer[]> {
+// wait: false never waits for the network (the swarm links, which only want the STUN part): what is known is returned
+// and a refresh runs in the background
+export async function relayIce(address: string, wait = true): Promise<RTCIceServer[]> {
+  // A plain TURN server (coturn) named directly, with its user and password
+  const turn = parseTurn(address);
+  if (turn) return turn as RTCIceServer[];
+  const r = relayRoot(address);
+  if (!r) return [];
+  const known = relays.get(r.root);
+  const fresh = !!known && known.until > Date.now();
+  if (fresh) return known!.servers;
+  if ((relayDown.get(r.root) ?? 0) > Date.now()) return known?.servers ?? [];
+  let job = relayBusy.get(r.root);
+  if (!job) {
+    job = fetchRelay(r.url, r.root).finally(() => relayBusy.delete(r.root));
+    relayBusy.set(r.root, job);
+  }
+  // Credentials that are a little old still work for a while: use them and refresh in the background
+  if (!wait || (known && known.until + 600_000 > Date.now())) return known?.servers ?? [];
+  return job;
+}
+
+export async function iceServers(wait = true): Promise<RTCIceServer[]> {
   const stun = store.settings.stunServer.trim();
   // Empty contacts nobody, as the setting says. Connections ask only the chosen server: behind a router that gives every
   // destination its own port (symmetric NAT) a connection that asks many STUN servers at once reports no public address at all,
@@ -131,14 +161,14 @@ export async function iceServers(): Promise<RTCIceServer[]> {
   // A Libertad relay server adds its STUN and its relay, which takes over by itself when no direct
   // connection comes up (mobile and company networks). It is the one set in Settings.
   const relay = store.settings.relayServer.trim();
-  return [...chosen, ...(relay ? await relayIce(relay) : [])];
+  return [...chosen, ...(relay ? await relayIce(relay, wait) : [])];
 }
 
 // For testing the relay: localStorage libertad.iceDebug = "relay" uses only relayed routes,
 // "relay-tcp" only the relay reached over TCP (what a browser without direct UDP is left with)
 export async function rtcConfig(opts: { relay?: boolean } = {}): Promise<RTCConfiguration> {
   await refreshAddresses();
-  const servers = opts.relay === false ? withoutRelay(await iceServers()) : await iceServers();
+  const servers = opts.relay === false ? withoutRelay(await iceServers(false)) : await iceServers();
   // A swarm link never asks for relayed routes, even when the relay is being tested for the other connections
   if (opts.relay === false) return { iceServers: servers };
   let debug = '';
@@ -164,21 +194,38 @@ export const GRACE_MS = 350;
 // With a relay server in the settings the description now waits for its address as well, up to this long.
 export const RELAY_GRACE_MS = 1800;
 const usesTurn = (pc: RTCPeerConnection) => (pc.getConfiguration().iceServers ?? []).some(s => [s.urls].flat().some(u => /^turns?:/i.test(u)));
+// How long the STUN server took to report an address in earlier gatherings (smoothed), and how many gatherings in a row got no
+// public address at all. A network where STUN works answers in tens of milliseconds; waiting the full GATHER_MS on one where it
+// never does cost every connection 3 seconds on each side for nothing.
+let srflxEma = 0;
+let noSrflxRuns = 0;
+function waitFor(ms: number, wantRelay: boolean): number {
+  if (wantRelay) return Math.max(ms, RELAY_GRACE_MS + 1000);
+  if (noSrflxRuns >= 2) return Math.min(ms, 1200);
+  if (srflxEma > 0) return Math.min(ms, Math.max(1500, Math.round(srflxEma * 4 + 600)));
+  return ms;
+}
 export function gathered(pc: RTCPeerConnection, ms = GATHER_MS): Promise<void> {
   if (pc.iceGatheringState === 'complete') return Promise.resolve();
   const relayOnly = pc.getConfiguration().iceTransportPolicy === 'relay';
   const wantRelay = usesTurn(pc);
+  const t0 = performance.now();
+  let sawPublic = false;
   return new Promise(resolve => {
     let grace: ReturnType<typeof setTimeout> | undefined;
     const done = () => {
       clearTimeout(timer); clearTimeout(grace);
       pc.removeEventListener('icegatheringstatechange', check);
       pc.removeEventListener('icecandidate', onCandidate);
+      if (!relayOnly) noSrflxRuns = sawPublic ? 0 : Math.min(noSrflxRuns + 1, 5);
       resolve();
     };
     const check = () => { if (pc.iceGatheringState === 'complete') done(); };
     const onCandidate = (e: RTCPeerConnectionIceEvent) => {
       const type = e.candidate?.type;
+      if (type === 'srflx' || type === 'relay') {
+        if (!sawPublic) { sawPublic = true; if (type === 'srflx') { const took = performance.now() - t0; srflxEma = srflxEma ? srflxEma * 0.6 + took * 0.4 : took; } }
+      }
       if (type === 'relay') {
         // The slowest address has come: only a moment for the rest
         clearTimeout(grace);
@@ -188,7 +235,7 @@ export function gathered(pc: RTCPeerConnection, ms = GATHER_MS): Promise<void> {
       if (grace || !(type === 'srflx' && !relayOnly)) return;
       grace = setTimeout(done, wantRelay ? RELAY_GRACE_MS : GRACE_MS);
     };
-    const timer = setTimeout(done, wantRelay ? Math.max(ms, RELAY_GRACE_MS + 1000) : ms);
+    const timer = setTimeout(done, waitFor(ms, wantRelay));
     pc.addEventListener('icegatheringstatechange', check);
     pc.addEventListener('icecandidate', onCandidate);
   });

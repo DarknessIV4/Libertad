@@ -7,7 +7,12 @@ export const MAX_BOOTSTRAP = 16;
 // "host:port" with a name, an IPv4 address or an IPv6 address in brackets, and a port from 1 to 65535
 const HOST = /^(?:\[[0-9a-f:.]+\]|[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)*)$/i;
 
+// "relay:<64 hex digits>" names a blind relay (scripts/relay.mjs) instead of a bootstrap node
+export const RELAY_ENTRY = /^relay:([0-9a-f]{64})$/i;
+
 export function cleanBootstrapEntry(v: string): string | null {
+  const relay = RELAY_ENTRY.exec(v.trim());
+  if (relay) return `relay:${relay[1]!.toLowerCase()}`;
   const t = v.trim().replace(/^[a-z]+:\/\//i, '');
   const at = t.lastIndexOf(':');
   if (at < 1) return null;

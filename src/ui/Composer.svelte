@@ -267,11 +267,11 @@
         onchange={() => { session.sendFiles([...(picker.files ?? [])], target); picker.value = ''; }} />
       <input bind:this={imagePicker} type="file" accept="image/*" hidden
         onchange={() => { session.sendFiles([...(imagePicker.files ?? [])], target); imagePicker.value = ''; }} />
+      <button class="icon-btn gif-btn" title="GIFs" aria-label="GIFs" aria-expanded={gifOpen} {disabled}
+        onmousedown={e => e.preventDefault()} onclick={() => (gifOpen = !gifOpen)}><Icon name="gif" /></button>
       <div class="input" class:blank={empty} bind:this={input} data-draft={target} contenteditable={!disabled}
         role="textbox" aria-multiline="true" aria-label="Message" tabindex="0" data-placeholder={placeholder}
         oninput={sync} onkeyup={sync} onmouseup={sync} {onkeydown} {onpaste}></div>
-      <button class="icon-btn gif-btn" title="GIFs" aria-label="GIFs" aria-expanded={gifOpen} {disabled}
-        onmousedown={e => e.preventDefault()} onclick={() => (gifOpen = !gifOpen)}><Icon name="gif" /></button>
       <button class="icon-btn fmt" class:on={formatting} title="Text formatting" aria-label="Text formatting" aria-pressed={formatting}
         {disabled} onmousedown={e => e.preventDefault()} onclick={toggleFormatting}>Aa</button>
       <button class="icon-btn send" title="Send" disabled={disabled || empty} onclick={submit}><Icon name="send" size={18} /></button>

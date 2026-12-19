@@ -9,11 +9,13 @@
   import CertDialog from './ui/CertDialog.svelte';
   import CertViewer from './ui/CertViewer.svelte';
   import GroupRoles from './ui/GroupRoles.svelte';
+  import GroupChannelSettings from './ui/GroupChannelSettings.svelte';
   import PromptDialog from './ui/PromptDialog.svelte';
   import NotificationsDialog from './ui/NotificationsDialog.svelte';
   import { notifications } from './lib/notifications.svelte.ts';
   import CallChoice from './ui/CallChoice.svelte';
   import UpdateDialog from './ui/UpdateDialog.svelte';
+  import DowngradeDialog from './ui/DowngradeDialog.svelte';
   import RoomPicker from './ui/RoomPicker.svelte';
   import TitleBar from './ui/TitleBar.svelte';
   import { titlebar } from './lib/titlebar.svelte.ts';
@@ -61,6 +63,7 @@
   import { session, sessions } from './lib/session.svelte.ts';
   import { ui } from './lib/ui.svelte.ts';
   import { store, type SavedServer } from './lib/settings.svelte.ts';
+  import { streamLite } from './lib/stream-lite.svelte.ts';
   import { onMount } from 'svelte';
 
   // Connect on start: once per launch, back to the server and channel you were last in
@@ -157,6 +160,9 @@
     root.toggleAttribute('data-btn-glass', bt > 0);
     root.toggleAttribute('data-win-glass', wt > 0);
   });
+
+  // A stream is on and the look is simplified for it (Settings > Appearance): src/stream-lite.css and the moving backgrounds read this
+  $effect(() => { document.documentElement.toggleAttribute('data-stream-lite', streamLite.active); });
 
   // A color chosen for one panel (custom scheme only)
   $effect(() => {
@@ -296,6 +302,7 @@
 {#if share.dialog}<ShareDialog onclose={() => (share.dialog = null)} />{/if}
 {#if ui.roomPicker}<RoomPicker serverId={ui.roomPicker.serverId} onclose={() => (ui.roomPicker = null)} />{/if}
 <UpdateDialog />
+<DowngradeDialog />
 <ProfileCard />
 <ChatDragOverlay />
 {#if p2p.open}<Friends />{/if}
@@ -303,6 +310,7 @@
 <!-- After the windows it can be opened from (Friends, ...), so it is drawn over them -->
 {#if ui.callChoice}<CallChoice id={ui.callChoice} onclose={() => (ui.callChoice = null)} />{/if}
 {#if ui.groupRoles}<GroupRoles id={ui.groupRoles} onclose={() => (ui.groupRoles = null)} />{/if}
+{#if ui.channelSettings}<GroupChannelSettings gid={ui.channelSettings.group} channel={ui.channelSettings.channel} onclose={() => (ui.channelSettings = null)} />{/if}
 {#if ui.prompt}<PromptDialog {...ui.prompt} onclose={() => { const p = ui.prompt; ui.prompt = null; p?.oncancel?.(); }} />{/if}
 <!-- A friend call: its own screen on a phone, the floating bar on a computer -->
 {#if isAndroid()}<CallScreen />{:else}<CallBar />{/if}

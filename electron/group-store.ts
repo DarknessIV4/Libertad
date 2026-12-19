@@ -250,7 +250,7 @@ export class GroupStore {
     const i = list ? list.findIndex(x => x.id === m.id) : -1;
     if (!list || i < 0 || this.isDead(id, m.id, m.author)) return false;
     const held = list[i];
-    if (!m.edited || m.edited <= (held.edited ?? 0) || held.author !== m.author || held.at !== m.at || held.img?.h !== m.img?.h || held.file?.h !== m.file?.h || held.re !== m.re || held.ch !== m.ch) return false;
+    if (!m.edited || m.edited <= (held.edited ?? 0) || held.author !== m.author || held.at !== m.at || held.img?.h !== m.img?.h || held.file?.h !== m.file?.h || held.re !== m.re || held.ch !== m.ch || JSON.stringify(held.poll) !== JSON.stringify(m.poll) || !held.vote !== !m.vote) return false;
     list[i] = m;
     this.saveMsgs(id);
     return true;

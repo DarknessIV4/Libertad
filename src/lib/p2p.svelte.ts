@@ -2,6 +2,7 @@
 // this keeps what the windows show, and connects a call to the voice engine.
 import { groupFiles } from './group-files.svelte.ts';
 import { p2pApi } from './native.ts';
+import { onNetworkChange } from './netwatch.ts';
 import { voice, type CallLink } from './audio/voice.svelte.ts';
 import { sounds } from './audio/sounds.svelte.ts';
 import { identities } from './identities.svelte.ts';
@@ -178,6 +179,8 @@ class P2pStore {
     window.addEventListener('online', nudge);
     (navigator as unknown as { connection?: EventTarget }).connection?.addEventListener?.('change', nudge);
     document.addEventListener('visibilitychange', () => { if (document.visibilityState === 'visible') nudge(); });
+    // Also the main process's view of it: a VPN turned on or off, or a new network, that the page's own events do not report
+    onNetworkChange(nudge);
   }
 
   async start(): Promise<void> {
@@ -464,6 +467,17 @@ class P2pStore {
       return sent;
     } catch { return false; }
   };
+  // A poll in the chat on screen: end is the moment voting stops (UTC ms), or nothing
+  sendGroupPoll = async (id: string, question: string, opts: string[], multi: boolean, hide: boolean, end?: number): Promise<boolean> => {
+    try {
+      await this.useChannel(id, 'text', groups.textChannel(id));
+      const sent = (await p2pApi?.sgPoll(id, question, opts, multi, hide, end)) === true;
+      if (sent) void sounds.play('groupMessageSent');
+      return sent;
+    } catch { return false; }
+  };
+  // My vote in a poll: the indexes of the answers picked (none takes it back)
+  voteGroup = async (id: string, pollId: string, picks: number[]): Promise<boolean> => { try { return (await p2pApi?.sgVote(id, pollId, picks)) === true; } catch { return false; } };
   sendGroupImage = async (id: string, bytes: Uint8Array, text = '', re?: string): Promise<boolean> => { try { await this.useChannel(id, 'text', groups.textChannel(id)); return (await p2pApi?.sgSendImage(id, bytes, text, re)) === true; } catch { return false; } };
   groupImage = async (id: string, h: string): Promise<Uint8Array | null> => { try { return (await p2pApi?.sgImage(id, h)) ?? null; } catch { return null; } };
   editGroupMessage = async (id: string, msgId: string, text: string): Promise<boolean> => { try { return (await p2pApi?.sgEdit(id, msgId, text)) === true; } catch { return false; } };

@@ -2,6 +2,7 @@ import { DEFAULT_MAX_FILE } from '../core/file-size.ts';
 import { load, loadList, save } from './storage.ts';
 import { cleanColors, CUSTOM_DEFAULTS, isHex, type CustomColors } from './theme.ts';
 import { isAndroid } from './platform.ts';
+import { cleanPref, type CodecPref } from '../core/codec-pref.ts';
 import { cleanGone, mergeServers, type ServersChange, type ServersWire } from '../core/servers-sync.ts';
 import { cleanProviderList, cleanUpdateUrl, cleanAddonTimes, mergeAddons, DEFAULT_UPDATE_URL, type AddonsState, type AddonsChange } from '../core/addons.ts';
 
@@ -55,6 +56,7 @@ export interface Settings {
   // standard: the channel tree, chat and members side by side. rooms: one screen at a time, made for phones.
   interface: 'standard' | 'rooms';
   rounded: boolean;       // rounded corners on menus, windows, server icons and cards
+  streamLite: boolean;    // while a screen is shared or watched, the blur is off and moving backgrounds stand still, so the graphics chip is left to the stream
   roundness: number;      // how round, 0 to 200 percent (only used while rounded is on)
   // See-through surfaces (Settings > Appearance): each of windows and menus, buttons and the bars and title
   // panels has how see-through it is (0 to 100 percent), and while it is, how dark and how blurred
@@ -68,7 +70,7 @@ export interface Settings {
   panelTransparency: number;
   panelDarkness: number;
   panelBlurPx: number;
-  shareBitrate: number;   // upper limit of our stream's bitrate, Mbit/s
+  shareBitrate: number;   // upper limit of our stream's bitrate, Mbit/s; 0: no limit
   shareHeight: number;    // largest picture height of our stream, in pixels (never above what the source has)
   shareFps: number;       // frame rate of our stream
   shareMode: 'fps' | 'quality'; // when the connection is tight: keep the frame rate (smooth) or the sharpness
@@ -94,7 +96,8 @@ export interface Settings {
   groupRelayMaxUploadKbps: number; // the cascade's own limit, used only while relaySync is off
   groupNoticeSeen: boolean; // the note that a group call shows your IP address to the relay, and to members, was accepted
   dhtBootstrap: string;     // DHT bootstrap nodes (host:port, separated by spaces or new lines) used for friends and group calls; empty: HyperDHT's public ones
-  shareAv1: boolean;      // try AV1 first when this computer's graphics card can encode it; viewers that cannot decode it get another codec
+  shareAv1: boolean;      // old "Use AV1 when supported" checkbox, only read once to fill shareCodec (see cleanPref)
+  shareCodec: CodecPref | ''; // the video codec of the Share dialog (direct shares and the swarm); '' until chosen, then read through cleanPref
   shareSound: string;     // the Sound choice of the screen share dialog, kept for next time: '' (no sound), 'all', or 'app:<name>'
   shareDynamicFps: boolean; // a screen share that shows nothing new is sent at 1 frame per second until something moves
   shareVolume: number;    // volume of streams we watch, 0 to 1
@@ -157,6 +160,7 @@ const defaults: Settings = {
   // The Android app starts in Rooms, which was made for phones; everywhere else in standard. A saved choice wins (see load).
   interface: isAndroid() ? 'rooms' : 'standard',
   rounded: false,
+  streamLite: true,
   roundness: 50,
   glassSync: false,
   windowTransparency: 0,
@@ -195,6 +199,7 @@ const defaults: Settings = {
   groupNoticeSeen: false,
   dhtBootstrap: '',
   shareAv1: true,
+  shareCodec: '',
   shareSound: '',
   shareDynamicFps: true,
   shareVolume: 1,
@@ -239,7 +244,7 @@ class SettingsStore {
   settings = $state<Settings>(this.fix(load('libertad.settings', defaults)));
 
   private fix(s: Settings): Settings {
-    return { ...s, messageStyle: MESSAGE_STYLES.some(m => m.id === s.messageStyle) ? s.messageStyle : 'bubbles', theme: normalizeTheme(s.theme), customColors: cleanColors(s.customColors), torrentProviders: cleanProviderList(s.torrentProviders), updatesUrl: cleanUpdateUrl(s.updatesUrl) || DEFAULT_UPDATE_URL, addonTimes: { providers: cleanAddonTimes(s.addonTimes?.providers), updatesAt: Math.max(0, Math.floor(Number(s.addonTimes?.updatesAt)) || 0) }, panelColors: cleanPanelColors(s.panelColors), bannerMaxMbit: Math.min(1000, Math.max(0, Number(s.bannerMaxMbit) || 0)), shareMaxViewers: Math.min(256, Math.max(8, Math.round(Number(s.shareMaxViewers)) || 16)), relayMaxUploadKbps: Math.min(1_000_000, Math.max(0, Math.round(Number(s.relayMaxUploadKbps)) || 0)), relaySync: s.relaySync !== false, groupRelayMaxUploadKbps: Math.min(1_000_000, Math.max(0, Math.round(Number(s.groupRelayMaxUploadKbps ?? s.relayMaxUploadKbps)) || 0)), groupHistoryLimit: Math.min(10_000_000, Math.max(0, Math.round(Number(s.groupHistoryLimit)) || 0)), shareSound: typeof s.shareSound === 'string' && (s.shareSound === 'all' || (s.shareSound.startsWith('app:') && s.shareSound.length < 200)) ? s.shareSound : '', groupShowLimit: s.groupShowLimit !== false, groupShowCount: Math.min(10_000, Math.max(1, Math.round(Number(s.groupShowCount)) || 30)), roundness: Math.min(200, Math.max(0, Math.round(Number(s.roundness)) || 0)), ...glassFix(s) };
+    return { ...s, messageStyle: MESSAGE_STYLES.some(m => m.id === s.messageStyle) ? s.messageStyle : 'bubbles', theme: normalizeTheme(s.theme), customColors: cleanColors(s.customColors), torrentProviders: cleanProviderList(s.torrentProviders), updatesUrl: cleanUpdateUrl(s.updatesUrl) || DEFAULT_UPDATE_URL, addonTimes: { providers: cleanAddonTimes(s.addonTimes?.providers), updatesAt: Math.max(0, Math.floor(Number(s.addonTimes?.updatesAt)) || 0) }, panelColors: cleanPanelColors(s.panelColors), bannerMaxMbit: Math.min(1000, Math.max(0, Number(s.bannerMaxMbit) || 0)), shareCodec: cleanPref(s.shareCodec, s.shareAv1), shareMaxViewers: Math.min(256, Math.max(8, Math.round(Number(s.shareMaxViewers)) || 16)), relayMaxUploadKbps: Math.min(1_000_000, Math.max(0, Math.round(Number(s.relayMaxUploadKbps)) || 0)), relaySync: s.relaySync !== false, streamLite: s.streamLite !== false, groupRelayMaxUploadKbps: Math.min(1_000_000, Math.max(0, Math.round(Number(s.groupRelayMaxUploadKbps ?? s.relayMaxUploadKbps)) || 0)), groupHistoryLimit: Math.min(10_000_000, Math.max(0, Math.round(Number(s.groupHistoryLimit)) || 0)), shareSound: typeof s.shareSound === 'string' && (s.shareSound === 'all' || (s.shareSound.startsWith('app:') && s.shareSound.length < 200)) ? s.shareSound : '', groupShowLimit: s.groupShowLimit !== false, groupShowCount: Math.min(10_000, Math.max(1, Math.round(Number(s.groupShowCount)) || 30)), roundness: Math.min(200, Math.max(0, Math.round(Number(s.roundness)) || 0)), developerMenu: false, ...glassFix(s) };
   }
   servers = $state<SavedServer[]>(loadList('libertad.servers'));
   // Servers that were removed here, and when: a sync passes the removal on, and does not bring back one that was removed later than it was saved

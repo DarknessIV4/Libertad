@@ -9,14 +9,14 @@ test('old viewers and old sharers read each other: missing fields mean legacy', 
   assert.deepEqual(parseCaps(undefined), LEGACY);
   assert.deepEqual(parseCaps(''), LEGACY);
   assert.deepEqual(parseCaps('not json'), LEGACY);
-  assert.deepEqual(parseCaps('{"raw":1}'), { raw: true, enc: [], swarm: false, consent: false, v: 0 });
+  assert.deepEqual(parseCaps('{"raw":1}'), { raw: true, enc: [], swarm: false, consent: false, v: 0, small: false, dec: [] });
   // what an old sharer does with the new text: it only reads raw
   assert.equal(JSON.parse(encodeCaps({ raw: true, enc: ['av1'], swarm: true }))?.raw === 1, true);
 });
 
 test('capabilities round trip, and junk inside them is dropped', () => {
   const c = parseCaps(encodeCaps({ enc: ['av1', 'h264'], swarm: true, consent: true }));
-  assert.deepEqual(c, { raw: false, enc: ['av1', 'h264'], swarm: true, consent: true, v: 1 });
+  assert.deepEqual(c, { raw: false, enc: ['av1', 'h264'], swarm: true, consent: true, v: 1, small: false, dec: [] });
   // consent without being able to take part means nothing
   assert.equal(parseCaps('{"v":1,"enc":[],"swarm":0,"consent":1}').consent, false);
   assert.deepEqual(parseCaps('{"v":1,"enc":["av1","evil",7,"av1"],"swarm":1}').enc, ['av1']);
@@ -40,6 +40,35 @@ test('the path a viewer gets: matrix of old and new', () => {
   assert.equal(pathFor(android, on, false), 'raw');        // Android keeps its path
   assert.equal(pathFor(newV, on, true), 'direct');         // capped viewers get the ordinary track
   assert.equal(pathFor(parseCaps(encodeCaps({ enc: ['h264'], swarm: true, consent: true })), on, false), 'direct'); // cannot decode AV1
+});
+
+test('small pieces: only viewers that say they read them are put on a stream that uses them', () => {
+  const v2 = parseCaps(encodeCaps({ enc: ['av1'], swarm: true, consent: true, small: true }));
+  const v1 = parseCaps(encodeCaps({ enc: ['av1'], swarm: true, consent: true }));
+  assert.equal(v2.small, true);
+  assert.equal(v1.small, false);
+  const small = { swarm: true, enc: 'av1' as const, small: true }, big = { swarm: true, enc: 'av1' as const };
+  assert.equal(pathFor(v2, small, false), 'swarm');
+  assert.equal(pathFor(v1, small, false), 'direct');   // a viewer from before the change gets the direct stream
+  assert.equal(pathFor(v1, big, false), 'swarm');      // and still takes a stream that is not cut into small pieces
+  assert.equal(pathFor(v2, big, false), 'swarm');
+  // the flag means nothing without the swarm fields (it is a swarm flag)
+  assert.equal(parseCaps('{"ps":1}').small, false);
+  // an old sharer reads only raw from the text
+  assert.equal(JSON.parse(encodeCaps({ enc: ['av1'], swarm: true, small: true, dec: ['vp9'] })).raw, undefined);
+});
+
+test('decoders a viewer reports are read from any viewer, and junk in them is dropped', () => {
+  const c = parseCaps(encodeCaps({ dec: ['vp9', 'av1', 'vp9'] }));
+  assert.deepEqual(c.dec, ['vp9', 'av1']);
+  assert.equal(c.v, 0);
+  assert.deepEqual(parseCaps('{"dec":["av1","evil",3]}').dec, ['av1']);
+  assert.deepEqual(parseCaps('{"dec":"av1"}').dec, []);
+  assert.equal(encodeCaps({ dec: [] }), '{}');
+  // the Android raw request keeps working next to it
+  const a = parseCaps(encodeCaps({ raw: true, dec: ['h264'] }));
+  assert.equal(a.raw, true);
+  assert.equal(pathFor(a, { swarm: true, enc: 'av1' }, false), 'raw');
 });
 
 test('the new SHARE types do not collide with the old ones', () => {
