@@ -30,6 +30,23 @@ contextBridge.exposeInMainWorld('libertadNative', {
     export: (id: string, name: string, hash: string) => ipcRenderer.invoke('files:export', id, name, hash),
     saveFrame: (name: string, bytes: Uint8Array) => ipcRenderer.invoke('files:saveFrame', name, bytes),
   },
+  // The effects: copied into the app's own data (see electron/soundboard.ts)
+  effects: {
+    folders: true,
+    add: (kind: 'folder' | 'file') => ipcRenderer.invoke('effects:add', kind === 'folder' ? 'folder' : 'file'),
+    list: () => ipcRenderer.invoke('effects:list'),
+    read: (file: string) => ipcRenderer.invoke('effects:read', file),
+    remove: (target: string) => ipcRenderer.invoke('effects:remove', target)
+  },
+  // The soundboard's playlist: music on this computer (see electron/soundboard.ts)
+  soundboard: {
+    pick: (kind: 'folder' | 'file') => ipcRenderer.invoke('soundboard:pick', kind === 'folder' ? 'folder' : 'file'),
+    scan: (folders: string[]) => ipcRenderer.invoke('soundboard:scan', folders),
+    exist: (files: string[]) => ipcRenderer.invoke('soundboard:exist', files),
+    read: (file: string) => ipcRenderer.invoke('soundboard:read', file),
+    meta: (files: string[]) => ipcRenderer.invoke('soundboard:meta', files),
+    folders: true,
+  },
   // Torrent Together: the torrent is downloaded here and played from a local address (see electron/torrent.ts)
   torrent: {
     inspect: (input: string) => ipcRenderer.invoke('torrent:inspect', String(input)),
@@ -153,6 +170,23 @@ contextBridge.exposeInMainWorld('libertadNative', {
   },
   youtube: {
     search: (query: string) => ipcRenderer.invoke('youtube:search', String(query)),
+    audio: (id: string, title?: string) => ipcRenderer.invoke('youtube:audio', String(id), String(title ?? '')),
+    library: {
+      list: () => ipcRenderer.invoke('youtube:libraryList'),
+      remove: (file: string) => ipcRenderer.invoke('youtube:libraryRemove', String(file)),
+      openFolder: () => ipcRenderer.invoke('youtube:libraryOpen')
+    },
+    ytdlp: {
+      status: () => ipcRenderer.invoke('youtube:ytdlpStatus'),
+      download: () => ipcRenderer.invoke('youtube:ytdlpDownload'),
+      check: () => ipcRenderer.invoke('youtube:ytdlpCheck'),
+      remove: () => ipcRenderer.invoke('youtube:ytdlpRemove'),
+      onProgress: (fn: (pct: number) => void) => {
+        const l = (_e: unknown, pct: number) => fn(pct);
+        ipcRenderer.on('youtube:ytdlpProgress', l);
+        return () => { ipcRenderer.removeListener('youtube:ytdlpProgress', l); };
+      }
+    },
     account: () => ipcRenderer.invoke('youtube:account'),
     signIn: () => ipcRenderer.invoke('youtube:signIn'),
     browserSignIn: () => ipcRenderer.invoke('youtube:browserSignIn'),
@@ -179,6 +213,9 @@ contextBridge.exposeInMainWorld('libertadNative', {
   youtubeRate: (rate: number) => ipcRenderer.invoke('yt:rate', rate),
   youtubePicture: () => ipcRenderer.invoke('yt:picture'),
   youtubeNet: () => ipcRenderer.invoke('yt:net'),
+  youtubeCompat: () => ipcRenderer.invoke('yt:compat'),
+  youtubeSetCompat: (next: { identity?: string; codecs?: string }) => ipcRenderer.invoke('yt:setCompat', next),
+  youtubeCompatTry: (who: string | null) => ipcRenderer.invoke('yt:compatTry', who),
   youtubeLog: (text: string) => ipcRenderer.invoke('yt:log', String(text)),
   youtubeVideoSize: () => ipcRenderer.invoke('yt:size'),
   youtubeFrame: (full?: boolean) => ipcRenderer.invoke('yt:frame', !!full),
@@ -207,6 +244,11 @@ contextBridge.exposeInMainWorld('libertadNative', {
     ipcRenderer.on('audio:serviceGone', on);
     return () => { ipcRenderer.removeListener('audio:serviceGone', on); };
   },
+  pointerShow: (pointer: unknown) => ipcRenderer.send('share:pointerShow', pointer),
+  pointerProbe: (round: number | null) => ipcRenderer.invoke('share:pointerProbe', round),
+  pointerAsk: () => ipcRenderer.invoke('share:pointerAsk'),
+  pointerDisplays: () => ipcRenderer.invoke('share:pointerDisplays'),
+  pointerHide: (id: number) => ipcRenderer.send('share:pointerHide', id),
   screenSources: (thumbnails: boolean) => ipcRenderer.invoke('share:sources', !!thumbnails),
   pickScreenSource: (id: string) => ipcRenderer.send('share:pick', id),
   shareInfo: () => ipcRenderer.invoke('share:info'),
@@ -361,8 +403,11 @@ contextBridge.exposeInMainWorld('libertadNative', {
     setMute: (muted: boolean, deafened: boolean) => ipcRenderer.send('p2p:mute', !!muted, !!deafened),
     sendAudio: (frame: number, last: boolean, opus: Uint8Array) => ipcRenderer.send('p2p:audio', frame, !!last, opus),
     groupAudio: (frame: number, last: boolean, level: number, opus: Uint8Array) => ipcRenderer.send('p2p:groupAudio', frame, !!last, level, opus),
-    onGroupAudio: (fn: (id: number, frame: number, last: boolean, opus: Uint8Array) => void) => {
-      const l = (_e: unknown, id: number, frame: number, last: boolean, opus: Uint8Array) => fn(id, frame, last, opus);
+    groupMusic: (frame: number, last: boolean, opus: Uint8Array) => ipcRenderer.send('p2p:groupMusic', frame, !!last, opus),
+    groupFx: (frame: number, last: boolean, opus: Uint8Array) => ipcRenderer.send('p2p:groupFx', frame, !!last, opus),
+    setGroupMusic: (name: string) => ipcRenderer.send('p2p:groupMusicName', String(name ?? '')),
+    onGroupAudio: (fn: (id: number, frame: number, last: boolean, opus: Uint8Array, music?: boolean, fx?: boolean) => void) => {
+      const l = (_e: unknown, id: number, frame: number, last: boolean, opus: Uint8Array, music?: boolean, fx?: boolean) => fn(id, frame, last, opus, !!music, !!fx);
       ipcRenderer.on('p2p:groupAudio', l);
       return () => { ipcRenderer.removeListener('p2p:groupAudio', l); };
     },

@@ -22,7 +22,7 @@ const RATE = 48000;
 const MAX_PACKET = 4000;
 // The longest Opus frame is 120 ms
 const MAX_SAMPLES = 5760;
-const APPLICATION_VOIP = 2048, SET_BITRATE = 4002, SET_COMPLEXITY = 4010, SET_INBAND_FEC = 4012, SET_PACKET_LOSS = 4014, SET_SIGNAL = 4024, SIGNAL_VOICE = 3001;
+const APPLICATION_VOIP = 2048, APPLICATION_AUDIO = 2049, SIGNAL_MUSIC = 3002, SET_BITRATE = 4002, SET_COMPLEXITY = 4010, SET_INBAND_FEC = 4012, SET_PACKET_LOSS = 4014, SET_SIGNAL = 4024, SIGNAL_VOICE = 3001;
 
 // bytes: the contents of opus.wasm (fetched by opus-load.ts in the app, read from disk in tests)
 export async function instantiateOpus(bytes: BufferSource): Promise<Opus> {
@@ -46,20 +46,21 @@ export class WasmEncoder {
   private filled = 0;
   private output: (packet: Uint8Array) => void;
 
-  constructor(opus: Opus, bitrate: number, frameMs: number, output: (packet: Uint8Array) => void) {
+  // music: tuned for music (the soundboard's) and not for a voice: no loss protection, which costs bits a music stream cannot spare
+  constructor(opus: Opus, bitrate: number, frameMs: number, output: (packet: Uint8Array) => void, music = false) {
     const w = this.wasm = opus.wasm;
     this.output = output;
     this.samples = RATE * frameMs / 1000;
     this.ptr = w.malloc(w.opus_encoder_get_size(1));
     this.pcm = w.malloc(this.samples * 2);
     this.out = w.malloc(MAX_PACKET);
-    if (w.opus_encoder_init(this.ptr, RATE, 1, APPLICATION_VOIP) < 0) { this.close(); throw new Error('Could not start the Opus encoder'); }
+    if (w.opus_encoder_init(this.ptr, RATE, 1, music ? APPLICATION_AUDIO : APPLICATION_VOIP) < 0) { this.close(); throw new Error('Could not start the Opus encoder'); }
     w.opus_encoder_ctl_set(this.ptr, SET_BITRATE, Math.round(bitrate));
     // A notch below the maximum: phones are the ones without a codec of their own
     w.opus_encoder_ctl_set(this.ptr, SET_COMPLEXITY, 8);
-    w.opus_encoder_ctl_set(this.ptr, SET_INBAND_FEC, 1);
-    w.opus_encoder_ctl_set(this.ptr, SET_PACKET_LOSS, 10);
-    w.opus_encoder_ctl_set(this.ptr, SET_SIGNAL, SIGNAL_VOICE);
+    w.opus_encoder_ctl_set(this.ptr, SET_INBAND_FEC, music ? 0 : 1);
+    w.opus_encoder_ctl_set(this.ptr, SET_PACKET_LOSS, music ? 0 : 10);
+    w.opus_encoder_ctl_set(this.ptr, SET_SIGNAL, music ? SIGNAL_MUSIC : SIGNAL_VOICE);
   }
 
   push(frame: Float32Array): void {

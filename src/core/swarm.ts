@@ -100,6 +100,8 @@ interface Held { bytes: Uint8Array; at: number; frameId: number; idx: number }
 const HOLD_MAX_BYTES = 2 * 1024 * 1024;
 const HOLD_AGE_HI_MS = 1000;
 const HOLD_AGE_LO_MS = 400;
+// Sound is still put on a link that is too full for more picture, up to this much waiting on it
+const SOUND_HIGH = 1_000_000;
 
 interface FrameState {
   manifest: Manifest;
@@ -240,12 +242,16 @@ export class SwarmNode {
   private pushFromSharer(id: number, fs: FrameState): void {
     const layer = fs.manifest.layer;
     const key = (fs.manifest.flags & FLAG_KEY) !== 0;
+    // Sound is a few kB a second and a gap is heard at once: it gets the second copy a keyframe gets, and it is not held back
+    // behind the picture
+    const audio = (fs.manifest.flags & FLAG_AUDIO) !== 0;
+    const room = audio ? SOUND_HIGH : this.high();
     const eligible = [...this.links.values()].filter(st => this.eff(st) >= layer);
     for (const st of eligible) { this.send(st, fs.manifestBytes); st.sentManifest.add(id); }
     // A keyframe that is lost breaks the chain of every viewer and costs another keyframe, so it gets a second copy where there is a
     // second link; the base layer and keyframes also go out first when a link is full
     const base = this.o.rho ?? 1.25;
-    const rho = key ? Math.max(base, 2) : base;
+    const rho = key || audio ? Math.max(base, 2) : base;
     const hi = key || layer === 0;
     const units: { idx: number; bytes: Uint8Array }[] = [];
     fs.pieces.forEach((p, i) => units.push({ idx: i, bytes: encodePiece({ streamId: this.o.streamId, frameId: id, index: i, count: fs.pieces.length, layer, data: p! }) }));
@@ -258,7 +264,7 @@ export class SwarmNode {
       for (const st of order) {
         if (used.size >= copies) break;
         // Not while something is held back: it would go past what is waiting
-        if (st.hold.bytes === 0 && st.link.buffered() <= this.high()) { this.send(st, u.bytes); st.has.add(unit(id, u.idx)); st.sentAt.set(unit(id, u.idx), this.now); used.add(st); }
+        if ((audio || st.hold.bytes === 0) && st.link.buffered() <= room) { this.send(st, u.bytes); st.has.add(unit(id, u.idx)); st.sentAt.set(unit(id, u.idx), this.now); used.add(st); }
       }
       // Every piece has to go somewhere: no link had room, so it waits for the emptiest one. (Extra copies are not held: they are
       // only worth sending where there is room.)
@@ -520,13 +526,15 @@ export class SwarmNode {
     if (this.closed || !this.canForward()) return;
     const live = this.live;
     const recent = live.length > 16 ? live.slice(live.length - 16).reverse() : live.slice().reverse();
+    // Sound goes out before the picture's pieces: it takes next to nothing of the budget, and waiting behind them it stutters
+    const soundFirst = [...recent.filter(id => this.isSound(id)), ...recent.filter(id => !this.isSound(id))];
     for (const st of shuffle([...this.links.values()], this.o.rand)) {
       // The sharer pushes new frames itself (pushFromSharer); here it only serves neighbors being brought up from a keyframe
       if (this.isSharer && st.gopFrom == null) continue;
       if (st.link.buffered() > this.high()) continue;
       // A neighbor being brought up from a keyframe is served oldest first, then it joins the newest-first rule
       const gop = st.gopFrom != null;
-      const order = gop ? live.filter(id => id >= st.gopFrom! && id <= st.gopTo && !((this.frames.get(id)!.manifest.flags) & FLAG_AUDIO)) : recent;
+      const order = gop ? live.filter(id => id >= st.gopFrom! && id <= st.gopTo && !this.isSound(id)) : soundFirst;
       let sentAny = false;
       let behind = false;
       for (const id of order) {
@@ -567,6 +575,8 @@ export class SwarmNode {
       if (st.gopFrom != null && !behind && !sentAny) st.gopFrom = null;
     }
   }
+
+  private isSound(id: number): boolean { return (this.frames.get(id)!.manifest.flags & FLAG_AUDIO) !== 0; }
 
   // Keeps `live` (the frames that have a piece or are whole) in order, oldest first
   private markLive(id: number): void {
@@ -677,7 +687,9 @@ export class SwarmNode {
       this.o.requestEncoderKey?.();
       return;
     }
-    if (this.now - this.lastKeyAsk < 400) return;
+    // With no neighbor yet there is nobody to ask: the pause must not start, or the request made the moment the first link
+    // opens would be swallowed by it
+    if (!this.links.size || this.now - this.lastKeyAsk < 400) return;
     this.lastKeyAsk = this.now;
     this.stats.keyAsks++;
     const ups = shuffle([...this.links.values()].filter(s => s.link.id !== except), this.o.rand);

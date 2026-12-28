@@ -34,7 +34,8 @@
   };
   const KIND: Record<string, string> = { host: 'direct', srflx: 'direct, through a router (STUN)', prflx: 'direct, through a router', relay: 'relayed (TURN)' };
 
-  function describe(report: RTCStatsReport, key: string): Row[] {
+  // swarm: the sound of a connection with no media tracks comes with the swarm's data, listed in the swarm block
+  function describe(report: RTCStatsReport, key: string, swarm: boolean): Row[] {
     const all = [...report.values()];
     const rows: Row[] = [];
     const rtp = (type: string, kind: string) => all.find(s => s.type === type && s.kind === kind);
@@ -62,7 +63,7 @@
       rows.push(['Audio codec', codecName(report, audio.codecId)]);
       rows.push(['Audio bitrate', kbit(`${key}a`, own ? audio.bytesSent : audio.bytesReceived, audio.timestamp)]);
       if (!own) rows.push(['Audio packets lost', String(audio.packetsLost ?? 0)]);
-    } else rows.push(['Audio', 'none']);
+    } else rows.push(['Audio', swarm && !video ? 'with the swarm data (see Sound under Swarm)' : 'none']);
     if (own) {
       // What the viewer reports back about our packets
       const back = all.find(s => s.type === 'remote-inbound-rtp' && s.kind === 'video');
@@ -98,7 +99,8 @@
       const user = r.viewer != null ? session.user(r.viewer) : undefined;
       // The picture of a raw stream is not in the connection's video statistics
       const picture = raws.find(x => x.viewer === r.viewer)?.rows ?? [];
-      return { title: r.viewer == null ? '' : `To ${user ? store.displayName(user) : `#${r.viewer}`}`, rows: [...picture, ...describe(r.report, String(r.viewer))] };
+      const swarm = raws.some(x => x.viewer == null && x.rows.some(([k]) => k === 'Sound'));
+      return { title: r.viewer == null ? '' : `To ${user ? store.displayName(user) : `#${r.viewer}`}`, rows: [...picture, ...describe(r.report, String(r.viewer), swarm)] };
     }), ...extra.map((x, i) => ({ title: own ? (i ? `Swarm ${i + 1}` : 'Shared between viewers (swarm)') : (i ? `Swarm ${i + 1}` : 'Swarm'), rows: x.rows }))];
   }
   read();

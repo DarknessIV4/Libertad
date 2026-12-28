@@ -5,6 +5,7 @@
 // frame itself: first through the player's own API, and when that does not take, the way a person
 // would, through the player's settings menu (Settings > Quality > the entry).
 import { app, webContents, type WebContents } from 'electron';
+import { recentMediaErrors } from './yt-compat.ts';
 
 const LEVELS = new Set(['auto', 'highres', 'hd2880', 'hd2160', 'hd1440', 'hd1080', 'hd720', 'large', 'medium', 'small', 'tiny']);
 const EMBED = /^https:\/\/www\.youtube(-nocookie)?\.com\/embed\//;
@@ -186,13 +187,16 @@ const pictureScript = `(() => {
 export interface PictureInfo {
   video: boolean; time?: number; paused?: boolean; ended?: boolean; ready?: number; width?: number; height?: number;
   frames?: number; dropped?: number; luma?: number; quality?: string; error?: number; shown?: boolean; failure?: string; buffered?: number; seeking?: boolean;
+  // Requests to YouTube's video servers that were refused or failed in the last 15 seconds (added here, not read inside the frame)
+  netErrors?: number;
 }
 
 export async function getYoutubePicture(): Promise<PictureInfo | null> {
   const frames = embedFrames();
   if (!frames.length) return null;
   try {
-    return await frames[0].executeJavaScript(pictureScript) as PictureInfo;
+    const info = await frames[0].executeJavaScript(pictureScript) as PictureInfo;
+    return info ? { ...info, netErrors: recentMediaErrors(15000) } : info;
   } catch {
     return null;
   }

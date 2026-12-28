@@ -3,6 +3,8 @@
   import Icon from './Icon.svelte';
   import { notifications, type MentionItem } from '../lib/notifications.svelte.ts';
   import { groups } from '../lib/groups.svelte.ts';
+  import { sessions } from '../lib/session.svelte.ts';
+  import { replies } from '../lib/server-reply.svelte.ts';
   import ReleaseNotes from './ReleaseNotes.svelte';
 
   const n = notifications;
@@ -10,6 +12,19 @@
 
   // Opening what someone told you: that group, at that message
   function go(m: MentionItem) {
+    if (m.server) {
+      const at = m.server, s = sessions.list.find(x => x.server?.id === at.id);
+      if (!s) { gone = `Connect to the server to see this message (${m.group}).`; return; }
+      groups.close();
+      sessions.select(at.id);
+      s.selectView(at.key as typeof s.view);
+      n.readMention(m.id);
+      n.open = false;
+      // The reply itself when it has an id, otherwise the message it answered
+      const log = s.logs[at.key] ?? [];
+      replies.jump = (log.find(e => !!at.from && e.msgId === at.from) ?? replies.find(log, at.ref))?.id ?? null;
+      return;
+    }
     if (!groups.byId(m.groupId)) { gone = `You are no longer in ${m.group}.`; return; }
     n.readMention(m.id);
     n.open = false;

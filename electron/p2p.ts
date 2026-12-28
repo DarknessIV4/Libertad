@@ -11,7 +11,10 @@ import { exportGroupsText, importGroupsText } from './group-sync.ts';
 import { emptyP2pState, parseFriendCode, type P2pState, type FriendProfileData } from '../src/core/p2p-wire.ts';
 import { parseBootstrap } from '../src/core/bootstrap.ts';
 import { nodeOptions, setNamedBootstrap, warmUp, withRelay } from '../src/core/dht-net.ts';
-import { chooseUdpPort, offerFirewall } from './firewall.ts';
+import { startDirect } from './dht-direct.ts';
+import { withTunnels } from './dht-tunnel.ts';
+import { withTcp } from './dht-tcp.ts';
+import { chooseUdpPort, claimPort, offerFirewall, setDirectWanted } from './firewall.ts';
 import { portReader, reportPort } from './port-state.ts';
 
 interface DhtModule {
@@ -32,6 +35,7 @@ export function registerP2p(identities: () => IdentityStore, onCallChange?: () =
   let callOn = false;
   let dht: Dht | null = null;
   let identityId = '';
+  let stopDirect: (() => Promise<void>) | null = null;
   let loading: Promise<DhtModule> | null = null;
   // One saved friend list per identity, shared by the node and by what arrives while offline
   // The load is kept, not the finished store: two callers at start-up (the idle state and the node) must get the same one, not each their own
@@ -131,6 +135,9 @@ export function registerP2p(identities: () => IdentityStore, onCallChange?: () =
     const n = node, d = dht;
     generation++;
     node = null; dht = null; identityId = '';
+    const direct = stopDirect;
+    stopDirect = null;
+    await within(3000, direct?.());
     if (callOn) { callOn = false; try { onCallChange?.(); } catch { /* not ready */ } }
     await within(6000, n?.stop());
     await within(3000, (d as unknown as { destroy(o?: { force?: boolean }): Promise<void> } | null)?.destroy({ force: true }));
@@ -156,7 +163,9 @@ export function registerP2p(identities: () => IdentityStore, onCallChange?: () =
     if (gen !== generation) throw new Error(STOPPED);
     // [port, port + 1] is the range HyperDHT tries to bind: a single number would let it settle on one of the next five ports when the
     // first is taken, which the firewall rule is not for (the Developer tab then showed a port other than the one that was set)
-    dht = withRelay(new DHT(nodeOptions(port ? { port: [port, port + 1] } : undefined)));
+    dht = withTunnels(withTcp(withRelay(new DHT(nodeOptions(port ? { port: [port, port + 1] } : undefined))), {
+      keyPair, make: udx => withRelay(new DHT({ ...nodeOptions(), udx, ephemeral: true }))
+    }));
     const mine = dht;
     // Friends saved, joined, nobody online and the node firewalled: offer once to open the firewall for this app
     setTimeout(() => {
@@ -186,10 +195,16 @@ export function registerP2p(identities: () => IdentityStore, onCallChange?: () =
         if (on !== callOn) { callOn = on; try { onCallChange?.(); } catch { /* not ready */ } }
       },
       onAudio: (key, frame, isLast, opus) => broadcast('p2p:audio', key, frame, isLast, opus),
-      onGroupAudio: (id, frame, isLast, opus) => broadcast('p2p:groupAudio', id, frame, isLast, opus),
+      onGroupAudio: (id, frame, isLast, opus, music, fx) => broadcast('p2p:groupAudio', id, frame, isLast, opus, !!music, !!fx),
       onSignal: (key, channel, packet) => broadcast('p2p:signal', key, channel, packet),
       onGroupSignal: (id, channel, packet) => broadcast('p2p:groupSignal', id, channel, packet),
       onLog
+    });
+    const made = node;
+    stopDirect = startDirect({
+      self: [keyPair.publicKey, DHT.keyPair(callKeySeed(id.keyPem)).publicKey], friends: () => store.data.friends,
+      found: () => made.networkChanged(), log: onLog,
+      port: () => claimPort('direct'), listening: p => reportPort('direct', p)
     });
     if (ownProfile) node.setProfile(ownProfile);
     node.setPictureLimit(pictureLimit);
@@ -386,7 +401,8 @@ export function registerP2p(identities: () => IdentityStore, onCallChange?: () =
     const next = parseBootstrap(typeof text === 'string' ? text : '').list;
     const changed = next.join(' ') !== bootstrap.join(' ');
     bootstrap = next;
-    setNamedBootstrap(next);   // linked devices and pairing start from the same nodes (src/core/dht-net.ts)
+    setNamedBootstrap(next);
+    void setDirectWanted(next.some(e => e.startsWith('direct:'))).catch(() => {});   // linked devices and pairing start from the same nodes (src/core/dht-net.ts)
     return changed && !!dht;
   });
   // The network under the app changed (the page saw it go offline and online, or switch networks): the node announces itself again and
@@ -407,6 +423,18 @@ export function registerP2p(identities: () => IdentityStore, onCallChange?: () =
     if (!(opus instanceof Uint8Array) || opus.length > 4000 || typeof frame !== 'number') return;
     node?.sendGroupAudio(frame, !!isLast, level, opus);
   });
+
+  // My music in a group call, and the name of the song
+  ipcMain.on('p2p:groupMusic', (_e, frame: unknown, isLast: unknown, opus: unknown) => {
+    if (!(opus instanceof Uint8Array) || opus.length > 4000 || typeof frame !== 'number') return;
+    node?.sendGroupMusic(frame, !!isLast, opus);
+  });
+  // A sound effect I play in a group call (no name)
+  ipcMain.on('p2p:groupFx', (_e, frame: unknown, isLast: unknown, opus: unknown) => {
+    if (!(opus instanceof Uint8Array) || opus.length > 4000 || typeof frame !== 'number') return;
+    node?.sendGroupFx(frame, !!isLast, opus);
+  });
+  ipcMain.on('p2p:groupMusicName', (_e, name: unknown) => node?.setGroupMusic(name));
 
   app.on('will-quit', () => { flushGroupStores(); void shutdown(); void pairing.close(); });
   process.on('exit', flushGroupStores);

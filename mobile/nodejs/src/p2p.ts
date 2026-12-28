@@ -9,6 +9,8 @@ import {
 import { emptyP2pState, parseFriendCode, type P2pState, type FriendProfileData } from '../../../src/core/p2p-wire.ts';
 import { parseBootstrap } from '../../../src/core/bootstrap.ts';
 import { nodeOptions, setNamedBootstrap, warmUp, withRelay } from '../../../src/core/dht-net.ts';
+import { startDirect } from '../../../electron/dht-direct.ts';
+import { withTunnels } from '../../../electron/dht-tunnel.ts';
 import { createPairing, importBundleText, exportBundleText } from '../../../electron/pair-core.ts';
 import { exportGroupsText, importGroupsText } from '../../../electron/group-sync.ts';
 import { toB64, fromB64 } from './connections.ts';
@@ -120,6 +122,7 @@ export function createMobileP2p(opts: MobileP2pOptions) {
   let pictureLimit = 8_000_000;
   // DHT bootstrap nodes named in Settings, Advanced; none means the ones in opts.dhtOptions (tests) or the public ones
   let bootstrap: string[] = [];
+  let stopDirect: (() => Promise<void>) | null = null;
   // Pieces of pictures being uploaded by the page, by upload name; and the last friend profile read, for the page to fetch by offset
   const uploads = new Map<string, Buffer[]>();
   let reading: { key: string; data: FriendProfileData; timer: ReturnType<typeof setTimeout> } | null = null;
@@ -153,8 +156,8 @@ export function createMobileP2p(opts: MobileP2pOptions) {
     inbox = [];
     if (batch.length) emit('groupAudio', batch);
   };
-  const groupAudioIn = (id: number, frame: number, last: boolean, opus: Uint8Array) => {
-    inbox.push({ id, frame, last, b64: toB64(opus) });
+  const groupAudioIn = (id: number, frame: number, last: boolean, opus: Uint8Array, music?: boolean, fx?: boolean) => {
+    inbox.push({ id, frame, last, b64: toB64(opus), ...(music && { music: true }), ...(fx && { fx: true }) });
     if (inbox.length >= 64) { if (inboxTimer) clearTimeout(inboxTimer); flushInbox(); }
     else inboxTimer ??= setTimeout(flushInbox, 20);
   };
@@ -208,6 +211,9 @@ export function createMobileP2p(opts: MobileP2pOptions) {
     node = null; dht = null; identityId = '';
     setCall(false);
     try { opts.onRing?.(null); } catch { /* not ready */ }
+    const direct = stopDirect;
+    stopDirect = null;
+    await direct?.();
     await n?.stop();
     await d?.destroy().catch(() => {});
   }
@@ -224,7 +230,7 @@ export function createMobileP2p(opts: MobileP2pOptions) {
     const keyPair = DHT.keyPair(keySeed(id.keyPem));
     const store = await book(id.id);
     // The bootstrap nodes of Settings (when named) over the options tests give: the same for every node the app makes (src/core/dht-net.ts)
-    dht = withRelay(new DHT(nodeOptions(opts.dhtOptions?.())));
+    dht = withTunnels(withRelay(new DHT(nodeOptions(opts.dhtOptions?.()))));
     // A dropped connection reports itself here; nobody needs to hear about it
     (dht as unknown as { on?: (ev: string, fn: () => void) => void }).on?.('error', () => {});
     // What the phone's network allows, once joining has been tried: no bootstrap here means DNS or UDP does not work inside
@@ -267,6 +273,11 @@ export function createMobileP2p(opts: MobileP2pOptions) {
       onGroupAudio: groupAudioIn,
       onSignal: (key, channel, packet) => emit('signal', key, channel, toB64(packet)),
       onGroupSignal: (id, channel, packet) => emit('groupSignal', id, channel, toB64(packet))
+    });
+    const made = node;
+    stopDirect = startDirect({
+      self: [keyPair.publicKey, DHT.keyPair(callKeySeed(id.keyPem)).publicKey], friends: () => store.data.friends,
+      found: () => made.networkChanged(), log: line => console.log(line)
     });
     if (ownProfile) node.setProfile(ownProfile);
     node.setPictureLimit(pictureLimit);
@@ -536,7 +547,22 @@ export function createMobileP2p(opts: MobileP2pOptions) {
         if (bytes.length > 4000) continue;
         node?.sendGroupAudio(p.frame, !!p.last, p.level, bytes);
       }
-    }
+    },
+    // One packet of my music in the group call (sent whatever my mute and deafen are), and the name of the song ('' for none)
+    p2pGroupMusic: (frame: unknown, isLast: unknown, opus: unknown) => {
+      if (typeof frame !== 'number' || typeof opus !== 'string') return;
+      const bytes = fromB64(opus);
+      if (bytes.length > 4000) return;
+      node?.sendGroupMusic(frame, !!isLast, bytes);
+    },
+    // One packet of a sound effect I play in the group call (a stream of its own, no name)
+    p2pGroupFx: (frame: unknown, isLast: unknown, opus: unknown) => {
+      if (typeof frame !== 'number' || typeof opus !== 'string') return;
+      const bytes = fromB64(opus);
+      if (bytes.length > 4000) return;
+      node?.sendGroupFx(frame, !!isLast, bytes);
+    },
+    p2pGroupMusicName: (name: unknown) => { node?.setGroupMusic(typeof name === 'string' ? name : ''); }
   };
 
   // Settings > Developer: is the DHT up, and can other phones and computers reach this one directly (hole punching)

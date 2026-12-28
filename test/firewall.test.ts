@@ -36,7 +36,7 @@ test('Linux: a port that was changed is closed, and one that stays is not', () =
 });
 test('Every port the app uses is listed once, and only those with a box can change', () => {
   assert.equal(new Set(PORT_DEFS.map(d => d.id)).size, PORT_DEFS.length);
-  assert.deepEqual(PORT_DEFS.filter(d => d.editable).map(d => d.id), ['friends', 'devices', 'torrent', 'torrentDht']);
+  assert.deepEqual(PORT_DEFS.filter(d => d.editable).map(d => d.id), ['friends', 'devices', 'direct', 'torrent', 'torrentDht']);
   assert.ok(PORT_DEFS.find(d => d.id === 'friends')!.protos.join() === 'udp');
   assert.ok(PORT_DEFS.every(d => d.editable ? !d.fixed : d.fixed > 0));
 });

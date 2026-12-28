@@ -23,6 +23,10 @@ export async function canDecode(codec: string): Promise<boolean> {
   } catch { return false; }
 }
 
+// The codecs the graphics card turned out not to decode. Asking it anyway fails at the first keyframe, and the picture then waits
+// for the next one (up to 2 seconds of black for every stream joined).
+const noHardware = new Set<string>();
+
 let decodables: Promise<('av1' | 'h264')[]> | null = null;
 // The encodings this device can decode from a swarm, best first (asked once)
 export function decodableEncodings(): Promise<('av1' | 'h264')[]> {
@@ -64,6 +68,10 @@ export class SwarmDecoder {
     this.codec = codec;
     this.sync = sync;
     this.handlers = handlers;
+    // Asked now: the answer is there long before the first keyframe
+    if (noHardware.has(codec)) this.accel = 'no-preference';
+    else void VideoDecoder.isConfigSupported({ codec, hardwareAcceleration: 'prefer-hardware' })
+      .then(r => { if (!r.supported) { noHardware.add(codec); this.accel = 'no-preference'; } }).catch(() => {});
     const Generator = (globalThis as unknown as { MediaStreamTrackGenerator?: new (init: { kind: 'video' }) => MediaStreamTrack & { writable: WritableStream<VideoFrame> } }).MediaStreamTrackGenerator;
     if (Generator) {
       const g = new Generator({ kind: 'video' });
@@ -139,7 +147,8 @@ export class SwarmDecoder {
     if (this.closed || d !== this.decoder) return;
     try { if (d.state !== 'closed') d.close(); } catch { /* closed already */ }
     this.decoder = null;
-    // The next decoder may use the processor
+    // The next decoder may use the processor; a card that never showed a picture is not asked again
+    if (!this.gotFirst && this.accel === 'prefer-hardware') noHardware.add(this.codec);
     this.accel = 'no-preference';
     if (this.gate.failed(Date.now())) { this.handlers.needKey(); return; }
     this.fail(why);

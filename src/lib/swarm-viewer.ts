@@ -34,6 +34,8 @@ export interface ViewerDeps {
   forwardKbps(streamKbps: number): number;
   // the picture is up (the stream holds the video track)
   onLive(): void;
+  // the sound's track joined the stream. A track added by script fires no addtrack event, so the screen has to be told
+  onSound?(): void;
   // the swarm does not work for this viewer: the caller asks the sharer for the direct stream
   onFail(why: string): void;
   // a neighbor was dropped for misbehavior
@@ -99,7 +101,11 @@ export class SwarmViewer {
       fail: why => this.fail(`decoder: ${why}`)
     }, this.sync);
     // The sound's track joins the stream when the first sound is decoded
-    this.audio = new AudioPlayer(() => { if (!this.closed && this.audio.track && !this.out.getTracks().includes(this.audio.track)) this.out.addTrack(this.audio.track); }, this.sync);
+    this.audio = new AudioPlayer(() => {
+      if (this.closed || !this.audio.track || this.out.getTracks().includes(this.audio.track)) return;
+      this.out.addTrack(this.audio.track);
+      this.deps.onSound?.();
+    }, this.sync);
     this.engine = EngineHandle.start({ role: 'view', stream, alg: roster.alg, pub, forwardBps: this.budget() }, null, {
       onFrame: f => { if (f.audio) this.audio.push(f.data, f.ts); else this.decoder.push(f as Frame); },
       onDrop: id => this.dropLink(id, true),
@@ -327,9 +333,9 @@ export class SwarmViewer {
     return [
       ['Video', `shared between viewers, decoded here (${this.roster.enc.toUpperCase()})`],
       ['Engine', this.engine.where === 'worker' ? 'in a worker (piece checks and forwarding are off the page\'s thread)' : 'on the page (no worker available)'],
-      ['Picture', `${this.decoder.picture}, ${this.decoder.rate.fps} fps, ${this.decoder.hardware ? 'decoder asked for the graphics card' : 'decoder on the processor (the graphics card decoder failed)'}`],
+      ['Picture', `${this.decoder.picture}, ${this.decoder.rate.fps} fps, ${this.decoder.hardware ? 'decoder asked for the graphics card' : 'decoder on the processor (no graphics card decoder for this stream)'}`],
       ['Video bitrate', `${this.decoder.rate.kbit} kbit/s`],
-      ['Sound', this.audio.played ? `playing, ${this.audio.late} packets late or dropped` : this.audio.error ? `not playing: ${this.audio.error}` : 'none yet'],
+      ['Sound', this.audio.error ? `not playing: ${this.audio.error}` : this.audio.played ? `playing, buffered ${this.audio.cushionMs} ms, ${this.audio.late} packs late or repeated` : this.audio.received ? `${this.audio.received} packs received, none decoded yet` : 'nothing received from the sharer yet'],
       ['Sound and picture', this.syncRow()],
       ['Role', role ?? 'waiting'],
       ['Direct to sharer', direct],

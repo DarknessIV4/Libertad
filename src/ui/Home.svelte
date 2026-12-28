@@ -1,6 +1,5 @@
 <script lang="ts">
   import Icon from './Icon.svelte';
-  import UserBar from './UserBar.svelte';
   import { session, sessions } from '../lib/session.svelte.ts';
   import { store, type SavedServer } from '../lib/settings.svelte.ts';
   import { ui } from '../lib/ui.svelte.ts';
@@ -145,7 +144,6 @@
   </div>
   {#if desktop}<Friends panel />{/if}
   </div>
-  <UserBar inline />
 </section>
 
 {#if messaging}<QuickMessage server={messaging} onclose={() => (messaging = null)} />{/if}

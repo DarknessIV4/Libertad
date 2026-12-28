@@ -2,6 +2,7 @@
   import { onDestroy } from 'svelte';
   import Modal from './Modal.svelte';
   import Icon from './Icon.svelte';
+  import { FULL_SIZE, noteSize } from '../lib/share-screen.ts';
   import { isAndroid } from '../lib/platform.ts';
   import { share, cameraConstraints, shareSettings, SHARE_BITRATES, SHARE_HEIGHTS, SHARE_FPS, SHARE_MODES, type ShareMode, type ShareKind } from '../lib/share.svelte.ts';
   import { watchTogether, type WatchMode } from '../lib/watch-together.svelte.ts';
@@ -22,6 +23,10 @@
     memoOpen = !memoOpen;
     if (memoOpen) memoMax = Math.floor((memoEl?.closest('[aria-modal="true"]')?.clientHeight ?? 480) / 2);
   }
+  import { drawRoom } from '../lib/draw-room.svelte.ts';
+  import { voiceGroup } from '../lib/draw-host.ts';
+  import Dropdown from './Dropdown.svelte';
+  import { DRAW_PRESETS, DRAW_MIN, DRAW_MAX, clampSide, presetFor, screenSize, sizeOf } from '../lib/draw-size.ts';
   import { ui } from '../lib/ui.svelte.ts';
   import { sessions } from '../lib/session.svelte.ts';
   import { native } from '../lib/native.ts';
@@ -100,6 +105,22 @@
 
   // Watch together state
   let watchMode = $state<WatchMode>(isTest ? 3 : 1);
+  // Draw Together (Settings > Add-Ons turns it on): a tab beside the modes above, with a page to draw on. It is not a party yet: the page opens
+  // for the host alone.
+  let drawTab = $state(false);
+  // The size of the page, in pixels. It starts as the window's own size, so the page fills the window.
+  const drawStart = screenSize();
+  let drawW = $state(drawStart.w), drawH = $state(drawStart.h);
+  const drawPreset = $derived(presetFor(clampSide(drawW), clampSide(drawH, 1080)));
+  const drawSizes = $derived([
+    { value: 'screen', label: 'Screen' },
+    ...DRAW_PRESETS.map(p => ({ value: p.value, label: p.label })),
+    { value: 'custom', label: 'Custom', disabled: true }
+  ]);
+  const pickDrawSize = (v: string) => { const z = sizeOf(v); if (z) { drawW = z.w; drawH = z.h; } };
+  const fixDrawSize = () => { drawW = clampSide(drawW); drawH = clampSide(drawH, 1080); };
+  // Turned off in Add-Ons while the menu is open: back to the first tab
+  $effect(() => { if (!store.settings.drawTogether && drawTab) { drawTab = false; } });
   let youtubeUrl = $state('');
   let youtubeVideoId = $state('');
   let watchFile = $state<File | null>(null);
@@ -349,6 +370,10 @@
   }
   const loadApps = async () => { if (desktop && info.audio === 'pipewire') apps = await desktop.shareAudioApps(); };
 
+  // Several screens, and the system will not say which one it gives (Wayland): their sizes may tell them apart
+  let measure = false;
+  if (!isTest) void desktop?.pointerDisplays?.().then(d => (measure = d.length > 1));
+
   // (the test needs no screen sources, and asking for them can bring up a permission prompt)
   if (desktop && !isTest) {
     desktop.shareInfo().then(async i => {
@@ -375,11 +400,12 @@
     try {
       // The Android capture encodes natively at the size it is asked for (there is no system picker to take it from)
       const h = shareSettings().height;
-      stream = await ask(isAndroid() ? { frameRate: { ideal: fps() }, width: { ideal: Math.round(h * 16 / 9) }, height: { ideal: h } } : { frameRate: { ideal: fps() } });
+      stream = await ask(isAndroid() ? { frameRate: { ideal: fps() }, width: { ideal: Math.round(h * 16 / 9) }, height: { ideal: h } } : { frameRate: { ideal: fps() }, ...(measure && FULL_SIZE) });
     } catch (e) {
       if (['NotAllowedError', 'AbortError', 'SecurityError'].includes((e as Error).name)) throw e;
       stream = await ask(true);
     }
+    if (measure) await noteSize(stream.getVideoTracks()[0]);
     for (const t of stream.getVideoTracks()) t.applyConstraints({ frameRate: { ideal: fps() } }).catch(() => {});
     return stream;
   }
@@ -743,7 +769,7 @@
 
 <Modal title={test ? 'Torrent together (test)' : kind === 'camera' ? 'Share your camera' : kind === 'watch' ? 'Watch together' : 'Share your screen'} {onclose} width={760}>
   {#if test}<p class="help">A test: choose and look up a torrent exactly as for a party, then press Start. It plays in the preview on the Developer tab, on this computer only. Nobody is told and nothing is shared.</p>
-  {:else}<p class="help">Libertad users in your channel can watch (and, with Cross-Room Watching on, other rooms too). Nothing is sent until you press Start sharing.</p>{/if}
+  {:else}<p class="help">Libertad users in your channel can watch (and, with Cross-Room Watching on, other rooms too). Nothing is sent until you press Start sharing.{#if kind === 'screen'}{' '}People watching can point at your screen: they hold Shift and the right mouse button.{/if}</p>{/if}
 
   {#if !test}
   <div class="kinds">
@@ -764,15 +790,38 @@
     <!-- Watch together mode selection -->
     <div class="watch-modes" role="tablist" aria-label="Watch together mode">
       {#if !test}
-        <button role="tab" aria-selected={watchMode === 1} class:active={watchMode === 1} onclick={() => { watchMode = 1; error = ''; }}>YouTube together</button>
-        <button role="tab" aria-selected={watchMode === 2} class:active={watchMode === 2} onclick={() => { watchMode = 2; error = ''; }}>Stream from host</button>
+        <button role="tab" aria-selected={!drawTab && watchMode === 1} class:active={!drawTab && watchMode === 1} onclick={() => { watchMode = 1; drawTab = false; error = ''; }}>YouTube together</button>
+        <button role="tab" aria-selected={!drawTab && watchMode === 2} class:active={!drawTab && watchMode === 2} onclick={() => { watchMode = 2; drawTab = false; error = ''; }}>Stream from host</button>
       {/if}
       {#if torrentApi}
-        <button role="tab" aria-selected={watchMode === 3} class:active={watchMode === 3} onclick={() => { watchMode = 3; error = ''; }}>Torrent together</button>
+        <button role="tab" aria-selected={!drawTab && watchMode === 3} class:active={!drawTab && watchMode === 3} onclick={() => { watchMode = 3; drawTab = false; error = ''; }}>Torrent together</button>
+      {/if}
+      {#if store.settings.drawTogether && !test}
+        <button role="tab" aria-selected={drawTab} class:active={drawTab} onclick={() => { drawTab = true; error = ''; }}>Draw Together</button>
       {/if}
     </div>
 
-    {#if watchMode === 1}
+    {#if drawTab}
+      <div class="watch-panel">
+        <div class="draw-size">
+          <span class="draw-size-label" id="draw-size-l">Canvas size</span>
+          <div class="draw-size-row" role="group" aria-labelledby="draw-size-l">
+            <input type="number" inputmode="numeric" min={DRAW_MIN} max={DRAW_MAX} step="1" bind:value={drawW} onchange={fixDrawSize} aria-label="Width in pixels" />
+            <span aria-hidden="true">&times;</span>
+            <input type="number" inputmode="numeric" min={DRAW_MIN} max={DRAW_MAX} step="1" bind:value={drawH} onchange={fixDrawSize} aria-label="Height in pixels" />
+            <span class="draw-px">px</span>
+            <div class="draw-preset"><Dropdown value={drawPreset} options={drawSizes} onchange={pickDrawSize} label="Size presets" /></div>
+          </div>
+        </div>
+        <div class="draw-cards">
+          <button class="draw-card" onclick={() => { drawRoom.start(voiceGroup(), clampSide(drawW), clampSide(drawH, 1080)); onclose(); }}>
+            <svg width="28" height="28" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 20l1-4L16 5l3 3L8 19l-4 1zM14 7l3 3" /></svg>
+            <span class="draw-text"><strong>Draw On The Same Page</strong><span>One white page to draw on. Others here can join from your card.</span></span>
+          </button>
+        </div>
+        <p class="help">For now the page opens on your computer only: nobody else sees it.</p>
+      </div>
+    {:else if watchMode === 1}
       <div class="watch-panel">
         {#if canSearchYoutube}
           <div class="tsearch">
@@ -1014,7 +1063,7 @@
   {/if}
 
   <!-- Torrent together has nothing to preview: the torrent only starts loading after sharing starts -->
-  {#if !(kind === 'watch' && watchMode === 3)}
+  {#if !(kind === 'watch' && (watchMode === 3 || drawTab))}
   <span class="label">Preview</span>
   <div class="preview">
     {#if kind === 'watch'}
@@ -1087,7 +1136,7 @@
       {@render codecPicker('sh-codec')}
       </div>
     </div>
-  {:else if desktop && kind === 'watch' && watchMode === 2}
+  {:else if desktop && kind === 'watch' && watchMode === 2 && !drawTab}
     <!-- The same swarm and codec choices as a shared screen: they are one setting each, used by both -->
     <div class="row">
       <div class="toggles">
@@ -1113,6 +1162,7 @@
   {/if}
 
   <!-- A YouTube party encodes nothing; a streamed file is encoded with these -->
+  {#if !(kind === 'watch' && drawTab)}
   <fieldset class="quality" disabled={kind === 'watch' && (watchMode === 1 || watchMode === 3)}>
     <div>
       <label for="sh-bitrate">Bitrate limit: {q.unlimited ? 'No limit' : `${q.bitrate} Mbit/s`}<span class="hint" title="A starting point for {q.height}p at {suggestedFps} FPS. Busy video needs more than a mostly still desktop.">suggested {suggested} Mbit/s</span></label>
@@ -1138,6 +1188,7 @@
     </div>
     {#if kind === 'watch' && (watchMode === 1 || watchMode === 3)}<p class="help">These apply to screen, camera and file streaming, not to YouTube or torrents.</p>{/if}
   </fieldset>
+  {/if}
 
   {#if error}<p class="err">{error}</p>{/if}
   {#if kind === 'camera' && error}<div class="row">
@@ -1146,8 +1197,10 @@
   </div>{/if}
 
   {#snippet footer()}
-    <button class="btn" onclick={onclose}>Cancel</button>
-    <button class="btn primary" disabled={(kind === 'watch' ? !watchReady : !preview) || busy} onclick={start}>{busy ? 'Starting...' : test ? 'Start test' : 'Start sharing'}</button>
+    <button class="btn" onclick={onclose}>{kind === 'watch' && drawTab ? 'Close' : 'Cancel'}</button>
+    {#if !(kind === 'watch' && drawTab)}
+      <button class="btn primary" disabled={(kind === 'watch' ? !watchReady : !preview) || busy} onclick={start}>{busy ? 'Starting...' : test ? 'Start test' : 'Start sharing'}</button>
+    {/if}
   {/snippet}
 </Modal>
 
@@ -1242,6 +1295,18 @@
   .watch-modes button { padding: 6px 14px; color: var(--text-dim); font-weight: 600; font-size: 13px; }
   .watch-modes button.active { color: var(--text); box-shadow: inset 0 -2px 0 var(--accent); }
   .watch-panel { margin-top: 12px; }
+  .draw-size { display: flex; flex-direction: column; gap: 6px; margin-bottom: 12px; }
+  .draw-size-label { font-size: 13px; color: var(--text-dim); }
+  .draw-size-row { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+  .draw-size-row input { width: 96px; font-variant-numeric: tabular-nums; }
+  .draw-px { color: var(--text-dim); font-size: 12px; }
+  .draw-preset { width: 140px; }
+  .draw-cards { display: flex; flex-wrap: wrap; gap: 10px; }
+  .draw-card { flex: 1 1 260px; display: flex; align-items: center; gap: 14px; padding: 16px; text-align: left; color: var(--text); background: var(--bg-3); border: 1px solid var(--line); cursor: pointer; transition: background 120ms var(--ease), border-color 120ms var(--ease); }
+  .draw-card:hover { background: var(--bg-hover); border-color: var(--accent); }
+  .draw-card svg { flex: none; color: var(--accent); }
+  .draw-text { display: flex; flex-direction: column; gap: 3px; min-width: 0; }
+  .draw-text span { font-size: 12px; color: var(--text-dim); }
   .watch-panel label { display: block; font-size: 13px; font-weight: 600; color: var(--text-dim); margin-bottom: 6px; }
   .watch-panel input[type="text"] { width: 100%; padding: 8px 10px; border: 1px solid var(--line); background: var(--bg-0); color: var(--text); font-size: 13px; }
   .watch-panel input[type="text"]:focus { outline: none; border-color: var(--accent); }

@@ -38,6 +38,12 @@ class Ui {
   quickAudio = $state<{ kind: 'input' | 'output'; x: number; y: number } | null>(null);
   // Sound of the screen share, from right-clicking (or holding, on a phone) the screen button while sharing
   shareSound = $state<{ x: number; y: number } | null>(null);
+  // The soundboard's menu, opened by the Soundboard button in the group's bottom bar (x, y: the top of that button)
+  soundboardMenu = $state<{ x: number; y: number } | null>(null);
+  // The tab the soundboard's menu shows (kept while a window opens over it and it is put back)
+  soundboardTab = $state<'playlist' | 'effects'>('playlist');
+  // The soundboard's settings window (opened by the gear in the soundboard menu)
+  soundboardSettings = $state(false);
   settingsTab = $state<'quick' | 'voice' | 'groups' | 'sounds' | 'appearance' | 'accessibility' | 'files' | 'addons' | 'system' | 'developer' | 'devices' | 'identities' | 'voice-input' | 'themes' | 'interface' | 'shortcuts' | 'networking' | 'accounts' | 'customization'>('quick');
   publicServers = $state(false);
   // The New group window

@@ -2,7 +2,7 @@ import { Emitter } from './emitter.ts';
 import { FrameReader, frame, type Codec, type MessageName } from './proto.ts';
 import type { Transport } from './transport.ts';
 
-export const CLIENT_RELEASE = 'Libertad 0.7.2';
+export const CLIENT_RELEASE = 'Libertad 0.7.3';
 const VERSION = { major: 1, minor: 5, patch: 0 };
 const PING_INTERVAL_MS = 15000;
 // A connection that died without a close (the network changed, a VPN, a Wi-Fi that dropped) never says so. When nothing at all has

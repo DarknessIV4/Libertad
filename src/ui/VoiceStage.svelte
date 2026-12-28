@@ -8,6 +8,7 @@
   import { onDestroy, untrack } from 'svelte';
   import Icon from './Icon.svelte';
   import MediaFill from './MediaFill.svelte';
+  import CallTimer from './CallTimer.svelte';
   import Avatar from './Avatar.svelte';
   import { session as shown_session, type Session } from '../lib/session.svelte.ts';
   import type { StageView } from '../lib/stage-view.ts';
@@ -34,6 +35,7 @@
   import { mountPopoutBar, mountVideoPopoutBar, POPOUT_BAR_CSS } from '../lib/popout-bar.ts';
   import { spotState } from '../lib/spot-state.svelte.ts';
   import { zoomable } from '../lib/zoom.ts';
+  import { sharePointer, type PointTarget } from '../lib/share-pointer.svelte.ts';
   import { menuJustClosed } from '../lib/overlay.ts';
   import { canSaveFrame, saveVideoFrame } from '../lib/save-frame.ts';
   import { stills, bgPause } from '../lib/still.svelte.ts';
@@ -45,10 +47,11 @@
   // fill: take all the room the parent gives, without a height of its own (the voice screen)
   // group: the call of a saved group instead of the voice channel of the server on screen: the same stage, over the call's stand-in
   // session (see lib/group-media.svelte.ts), with the people known the way the group knows them. actions: more buttons for the bar.
-  let { fill = false, group = null, actions }: { fill?: boolean; group?: StageView | null; actions?: Snippet } = $props();
+  let { fill = false, group = null, actions, since }: { fill?: boolean; group?: StageView | null; actions?: Snippet; since?: number } = $props();
 
   // The session this stage is about: the call's, or the server on screen
   const session = $derived<Session>(group?.session ?? shown_session);
+  import { drawRoom } from '../lib/draw-room.svelte.ts';
   const owner = $derived<Session>(group?.session ?? sessions.active);
   const nameOf = (u: { hash: string; name: string; session?: number }) => group && 'session' in u ? group.name(u as never) : store.displayName(u);
   const avatarOf = (n: number): string | null => group ? group.avatar(n) : session.avatar(n);
@@ -431,8 +434,8 @@ const self = $derived(session.self);
 
   // Sound comes from hidden players, one per stream that has any, so it plays once however
   // many pictures are shown. They all follow the stream volume.
-  // A MediaStream is not reactive. The swarm adds the sound track to the stream when its first sound is decoded, which can be
-  // after the picture made the stream live, so the streams are watched for tracks coming and going.
+  // A MediaStream is not reactive, so the streams are watched for tracks coming and going. These events only fire for tracks
+  // the browser adds itself; for the swarm's, added by script, share.svelte.ts renews `watches`.
   let soundTick = $state(0);
   $effect(() => {
     const streams = watches.map(w => w.stream).filter((s): s is MediaStream => !!s);
@@ -450,6 +453,8 @@ const self = $derived(session.self);
   }
 
   function tileClick(session_: number, at?: Element) {
+    // A host of a shared sketch with nothing else to open: the card joins it
+    if (drawRoom.hostOf(owner, session_) && !session.sharing[session_] && !session.watchTogether[session_] && !streamOf(session_)) { drawRoom.join(owner, session_); return; }
     if (streamOf(session_) || (watchOf(session_) && session.sharing[session_] !== 'camera')) {
       // A screen is shown or closed; a camera is enlarged or put back
       if (session.sharing[session_] === 'camera') focus = focus === session_ ? null : session_;
@@ -743,6 +748,9 @@ const self = $derived(session.self);
     return { cap: { get: () => share.qualityOf(id), set: (c: ViewerCap) => share.setQuality(owner, id, c) }, speed: false };
   }
 
+  // A shared screen can be pointed at; ours shows who does (lib/share-pointer.svelte.ts)
+  const pointTarget = (id: number): PointTarget => id !== WT && kindOf(id) === 'screen' ? { session: id, own: id === self?.session } : null;
+
   // A picture that is a plain <video> (a screen, a camera, the stream of a watch together session
   // whose host plays a file) goes to a window of its own, the same one YouTube gets: the video
   // element itself moves there, with the same overlay, and comes back when the window is closed.
@@ -786,7 +794,9 @@ const self = $derived(session.self);
       : { get: () => store.settings.shareVolume, set: (v: number) => { store.settings.shareVolume = v; store.saveSettings(); } };
     const fsName = `libertad-pop-${id}`;
     const fullscreen = popFullscreen(fsName);
-    const stopBar = mountVideoPopoutBar(w, stage, { video, watch, volume, fullscreen, hud: { cap: hudOf(id)?.cap ?? null, speed: hudOf(id)?.speed ?? false, frame: id !== WT && canSaveFrame() ? () => void saveVideoFrame(video) : undefined, onpopin: () => popInVideo(id) } });
+    const stopHud = mountVideoPopoutBar(w, stage, { video, watch, volume, fullscreen, hud: { cap: hudOf(id)?.cap ?? null, speed: hudOf(id)?.speed ?? false, frame: id !== WT && canSaveFrame() ? () => void saveVideoFrame(video) : undefined, onpopin: () => popInVideo(id) } });
+    const pointer = sharePointer(stage, pointTarget(id));
+    const stopBar = () => { pointer.destroy(); stopHud(); };
     const timer = setInterval(() => { if (w.closed) popInVideo(id); }, 400);
     w.addEventListener('pagehide', () => popInVideo(id));
     videoPops = { ...videoPops, [id]: { w, video, parent, next, style, stopBar, timer } };
@@ -1011,7 +1021,7 @@ const self = $derived(session.self);
         <div class="spot-bar">{@render controls(id)}</div>
       {/if}
       <!-- svelte-ignore a11y_media_has_caption -->
-      <div class="pic" role="presentation" use:zoomable use:touchReveal oncontextmenu={e => streamMenu(e, id)}
+      <div class="pic" role="presentation" use:zoomable use:touchReveal use:sharePointer={pointTarget(id)} oncontextmenu={e => streamMenu(e, id)}
         ontouchstart={e => touchStart(e, id)} ontouchend={touchEnd} ontouchmove={touchEnd} ontouchcancel={touchEnd}
         ondblclick={isWT ? () => { if (!menuJustClosed()) fullscreen(id); } : undefined}>
         {#if isWT}
@@ -1057,6 +1067,7 @@ const self = $derived(session.self);
           {@const sharing = session.sharing[u.session]}
           {@const watchTogetherInfo = session.watchTogether[u.session]}
           {@const isSelf = u.session === self?.session}
+          {@const draws = !isSelf && drawRoom.hostOf(owner, u.session)}
           <!-- Also check global watchTogether store for host's own session (voice session may differ from text session) -->
           {@const hostWatchTogether = isSelf && watchTogether.isHost && watchTogether.isWatching && watchTogether.mode ? { mode: watchTogether.mode, title: watchTogether.party?.meta?.title || 'Watch together' } : null}
           {@const effectiveWatchTogether = watchTogetherInfo || hostWatchTogether}
@@ -1109,9 +1120,15 @@ const self = $derived(session.self);
             {#if w && w.state !== 'live'}
               <span class="note">{w.state === 'connecting' ? 'Connecting...' : 'Could not connect'}</span>
             {/if}
-            {#if sharing || effectiveWatchTogether}
+            {#if sharing || effectiveWatchTogether || draws}
               <!-- Each indicator opens its own session (a button cannot sit inside the tile's button) -->
               <span class="badges">
+                {#if draws}
+                  <span class="badge live click" role="button" tabindex="0" title="Drawing together. Click to join" aria-label={`Join the drawing of ${nameOf(u)}`}
+                    onpointerdown={e => e.stopPropagation()}
+                    onclick={e => { e.stopPropagation(); if (dragged) return; drawRoom.join(owner, u.session); }}
+                    onkeydown={e => { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); e.stopPropagation(); drawRoom.join(owner, u.session); } }}><svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><path d="M4 20l1-4L16 5l3 3L8 19l-4 1zM14 7l3 3" /></svg></span>
+                {/if}
                 {#if sharing}
                   <span class="badge live click" role="button" tabindex="0" title={isSelf ? `Your ${sharing}` : `Sharing their ${sharing}. Click to watch`} aria-label={isSelf ? `Your ${sharing}` : `Watch the ${sharing} of ${nameOf(u)}`}
                     onpointerdown={e => e.stopPropagation()}
@@ -1147,6 +1164,7 @@ const self = $derived(session.self);
     <button class="title" onclick={toggle} aria-expanded={!collapsed}>
         <svg class="caret" class:collapsed width="10" height="10" viewBox="0 0 10 10" aria-hidden="true"><path d="M2 3l3 4 3-4" fill="none" stroke="currentColor" stroke-width="1.6" /></svg>
         <span class="name">{group?.title ?? (channel?.name || 'Root')}</span>
+        {#if since !== undefined}<CallTimer {since} />{/if}
         <span class="count">{people.length}</span>
         {#if collapsed}
           <span class="mini" aria-hidden="true">

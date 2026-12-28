@@ -14,6 +14,8 @@ export interface MentionItem {
   text: string;
   at: number;
   read: boolean;
+  // A reply in a server's chat: where, and the message of mine it answers
+  server?: { id: string; key: string; ref: { n: string; s: string; i?: string }; from?: string };
 }
 export interface Announcement {
   id: string;
@@ -64,6 +66,11 @@ class Notifications {
   readGroup(groupId: string): void {
     let changed = false;
     for (const m of this.mentions) if (m.groupId === groupId && !m.read) { m.read = true; changed = true; }
+    if (changed) this.saveMentions();
+  }
+  readChat(serverId: string, key: string): void {
+    let changed = false;
+    for (const m of this.mentions) if (m.server?.id === serverId && m.server.key === key && !m.read) { m.read = true; changed = true; }
     if (changed) this.saveMentions();
   }
   readAllMentions(): void {

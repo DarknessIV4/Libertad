@@ -210,7 +210,10 @@ const casts: Record<CastMethod, (...a: any[]) => void> = {
   udpSend: (connId, data) => connections.udpSend(connId, data),
   p2pMute: (muted, deafened) => p2p.casts.p2pMute(muted, deafened),
   p2pAudio: (frame, last, opus) => p2p.casts.p2pAudio(frame, last, opus),
-  p2pGroupAudio: batch => p2p.casts.p2pGroupAudio(batch)
+  p2pGroupAudio: batch => p2p.casts.p2pGroupAudio(batch),
+  p2pGroupMusic: (frame, last, opus) => p2p.casts.p2pGroupMusic(frame, last, opus),
+  p2pGroupMusicName: name => p2p.casts.p2pGroupMusicName(name),
+  p2pGroupFx: (frame, last, opus) => p2p.casts.p2pGroupFx(frame, last, opus)
 };
 
 channel.on(CH.call, async (msg: CallMsg) => {

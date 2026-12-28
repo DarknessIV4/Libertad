@@ -2,19 +2,41 @@
 // friend node). One place, so a fix reaches all of them. Pure, so Node tests can use it.
 //
 // About TCP: HyperDHT is a UDP-only network. Its lookups, its hole punching and the encrypted streams it opens (UDX) all run over UDP,
-// and the library has no TCP transport to switch on. The only thing that can be done for connectivity is to make UDP work as well as
-// it can, which is what this file is for. (Mumble voice has its own UDP-or-TCP fallback, and calls through WebRTC use TURN over UDP
-// or TCP; neither goes through HyperDHT.)
+// and the library has no TCP transport to switch on. This file makes UDP work as well as it can; for networks that block it,
+// electron/dht-tunnel.ts carries the same links over TLS through a tunnel server.
 
 // The DHT bootstrap nodes named in Settings, Advanced. One list for the whole app: a node made for friends, for a linked device or for a
 // pairing starts from the same nodes. Empty means HyperDHT's public ones. A node keeps the list it started with.
 let named: string[] = [];
+let tunnels: string[] = [];
+// Tunnels every copy of the app uses without anything being typed in Settings (electron/dht-tunnel.ts). Put yours here before
+// building, for example 'wss://libertad-tunnel.example.workers.dev'. Both people need the same one.
+export const DEFAULT_TUNNELS: string[] = [];
+export const tunnelUrls = (): string[] => [...new Set([...tunnels, ...DEFAULT_TUNNELS, ...found])];
+// Friends' computers found to take connections (electron/dht-direct.ts)
+let found: string[] = [];
+const watchers = new Set<() => void>();
+export function onTunnels(fn: () => void): () => void { watchers.add(fn); return () => { watchers.delete(fn); }; }
+export function setFoundHubs(list: string[]): void {
+  if (list.join(' ') === found.join(' ')) return;
+  found = [...list];
+  for (const fn of watchers) fn();
+}
+
+// Public BitTorrent trackers reached over HTTPS, used only as an address book, and only when "direct:" is set
+export const PUBLIC_TRACKERS = ['https://tracker.pmman.tech:443/announce', 'https://tracker.zhuqiy.com:443/announce',
+  'https://open.ftorrent.com:443/announce', 'https://tr.nyacat.pw:443/announce', 'https://t.213891.xyz:443/announce'];
+let direct: { port: number; trackers: string[] } | null = null;
+export const directConfig = () => direct;
 let relays: Uint8Array[] = [];
 const unhex = (h: string) => Uint8Array.from(h.match(/../g)!, b => parseInt(b, 16));
 
-// The list from Settings: host:port entries are bootstrap nodes, relay:<key> entries are blind relays
+// The list from Settings: host:port entries are bootstrap nodes, relay:<key> entries are blind relays, wss:// entries tunnels
 export function setNamedBootstrap(list: string[]): void {
-  named = list.filter(e => !e.startsWith('relay:'));
+  named = list.filter(e => !/^(relay|direct|tracker|wss?):/.test(e));
+  const on = list.find(e => e.startsWith('direct:')), own = list.filter(e => e.startsWith('tracker:')).map(e => e.slice(8));
+  direct = on ? { port: Number(on.slice(7)) || 8443, trackers: own.length ? own : PUBLIC_TRACKERS } : null;
+  tunnels = list.filter(e => /^wss?:/.test(e));
   relays = list.filter(e => e.startsWith('relay:')).map(e => unhex(e.slice(6)));
 }
 

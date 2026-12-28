@@ -19,7 +19,7 @@ import {
 import { cleanDeny, cleanSlow } from '../src/core/channel-rules.ts';
 import type { P2pSavedGroup, P2pGroupMessage, P2pGroupFileEvent } from '../src/core/p2p-wire.ts';
 import {
-  DOOR, TYPING_REFRESH_MS, parseTyping, HAVE_IDS, SYNC_MAX, MAX_GROUP_PEOPLE, MAX_GROUP_IMG, IMG_CHUNK, MAX_GROUP_FILE, FILE_CHUNK, cleanFileName, MAX_FILE_MIME, cleanImgHash, cleanMsgId, delBytes, editsOf, haveSum, sameSum, parseHaveMsg, sniffImage, cleanGroupName, cleanGroupText, cleanMemberName, decodeJson, mergePeople, msgBytes, parseCallState, parseDoorHello, parseDoorRing,
+  DOOR, TYPING_REFRESH_MS, parseTyping, HAVE_IDS, SYNC_MAX, MAX_GROUP_PEOPLE, MAX_GROUP, MAX_GROUP_IMG, IMG_CHUNK, MAX_GROUP_FILE, FILE_CHUNK, cleanFileName, MAX_FILE_MIME, cleanImgHash, cleanMsgId, delBytes, editsOf, haveSum, sameSum, parseHaveMsg, sniffImage, cleanGroupName, cleanGroupText, cleanMemberName, decodeJson, mergePeople, msgBytes, parseCallState, parseDoorHello, parseDoorRing,
   parseGroupMsg, parseGroupDel, parseFriendReq, parsePeople, toHex, unhex, cleanPollOpt, MIN_POLL_OPTS, MAX_POLL_OPTS, MAX_POLL_SPAN, type GroupPoll, type DoorCallState, type GroupGrant, type GroupMsg, type GroupFile, type GroupPeople
 } from '../src/core/group-wire.ts';
 
@@ -32,6 +32,8 @@ const DOOR_RETRY = [5000, 15000, 45000, 120000];
 const DOOR_STUCK_MS = 60_000;
 const MAX_DIALS = 6;
 const HANDOVER_MS = 5000;
+// How long the host of a call that lost to another one waits for its people to move before it ends it
+const MERGE_WAIT_MS = 6000;
 const BACKOFF = [5000, 15000, 45000, 120000, 300000];
 // A message this young that arrives as chat is live; an older one is history, and is taken only while Share history is on for its kind
 const LIVE_MS = 120000;
@@ -85,7 +87,7 @@ const LOAD_BLOCK = 4 * 1024 * 1024;
 const MAX_SENDS = 4;
 const UPLOAD_IDLE_MS = 10 * 60 * 1000;
 
-interface Live { typers: TypingTracker; typeTimer?: ReturnType<typeof setTimeout>; mine: { on: boolean; at: number }; expect?: { old: string; until: number }; rec: GroupRecord; st: RolesState; pending: RoleEntry[]; secret: Uint8Array; door?: DhtServer; doorUp?: boolean; doorBusy?: boolean; doorSince?: number; doorStep?: number; doorNext?: number; links: Map<string, Link>; dialing: Map<string, { step: number; next: number; busy: boolean }>; sentCall: string;
+interface Live { typers: TypingTracker; typeTimer?: ReturnType<typeof setTimeout>; mine: { on: boolean; at: number }; expect?: { old: string; until: number }; merging?: { callId: string; since: number }; mergeTimer?: ReturnType<typeof setTimeout>; rec: GroupRecord; st: RolesState; pending: RoleEntry[]; secret: Uint8Array; door?: DhtServer; doorUp?: boolean; doorBusy?: boolean; doorSince?: number; doorStep?: number; doorNext?: number; links: Map<string, Link>; dialing: Map<string, { step: number; next: number; busy: boolean }>; sentCall: string;
   // The channels the page is in: where my next message goes (a chat channel; '' is the group's own Chat) and where the next call I start or join is (a voice channel; '' is the group's own Call). Set by the page (use), not kept.
   // The group's own Call or Chat may have been removed: then '' stands for the first channel of its kind that is left (see chOf).
   sendCh: string; callCh: string }
@@ -122,6 +124,8 @@ export class GroupHub {
   private live = new Map<string, Live>();
   private timer?: ReturnType<typeof setInterval>;
   private running = false;
+  // Calls I moved into or passed on from: never moved into a second time, so a call that cannot be reached is not tried over and over
+  private left = new Set<string>();
   readonly selfKey: string;
 
   private since = Date.now();
@@ -167,6 +171,7 @@ export class GroupHub {
     for (const l of g.links.values()) { l.socket.destroy(); }
     g.links.clear();
     clearTimeout(g.typeTimer);
+    clearTimeout(g.mergeTimer);
     await g.door?.close().catch(() => {});
   }
 
@@ -303,6 +308,7 @@ export class GroupHub {
     for (const g of this.live.values()) for (const d of g.dialing.values()) if (d.busy) busy++;
     const now = this.now();
     for (const g of this.live.values()) {
+      this.converge(g);
       // A door that is not up (it failed, or is still being announced) is tried again, so others can reach me
       if (!g.door && !g.doorBusy && now >= (g.doorNext ?? 0)) void this.listenDoor(g, 0);
       // An announcement that has not been answered for a minute is let go and made again
@@ -404,8 +410,17 @@ export class GroupHub {
       case DOOR.callState: {
         const c = parseCallState(payload);
         if (!c) return;
+        if (c.age !== undefined) {
+          // The same call told again keeps the earliest start, so the counter does not jump with the delay of each message
+          const had = link.call?.callId === c.callId ? link.call.since : undefined;
+          c.since = Math.min(had ?? Infinity, Date.now() - c.age);
+        }
         link.call = c.active ? c : undefined;
+        // Its host says so itself, now: the call is there, whatever I concluded when I lost it. A device whose network dropped counts its
+        // old call as dead (handover), and without this the two sides would stay in separate calls for good.
+        if (c.active && link.key === c.relayKey) this.left.delete(c.callId);
         this.o.changed();
+        this.mergeSoon(g);
         return;
       }
       case DOOR.ring: return this.onRing(g, link, payload);
@@ -469,7 +484,7 @@ export class GroupHub {
     s.write(frame(DOOR.members, { members: g.rec.people.members, gone: g.rec.people.gone }));
     this.sendRoles(g, link);
     const call = this.o.calls.groupCall();
-    if (call?.groupId === g.rec.id && mayEnterChannel(g.st, link.key, call.ch || HOME_VOICE)) s.write(frame(DOOR.callState, { callId: call.callId, name: call.name, relayKey: call.admin, size: call.size, active: true, ...(call.ch && { ch: call.ch }) }));
+    if (call?.groupId === g.rec.id && mayEnterChannel(g.st, link.key, call.ch || HOME_VOICE)) s.write(frame(DOOR.callState, { callId: call.callId, name: call.name, relayKey: call.admin, size: call.size, active: true, ...(call.ch && { ch: call.ch }), ...this.ageOf(call.since) }));
     this.sendSum(g, link);
     // I am in the middle of a message: the one who just came online hears it too
     if (g.mine.on && this.now() - g.mine.at < TYPING_REFRESH_MS * 2) s.write(frame(DOOR.typing, { on: true }));
@@ -815,13 +830,20 @@ export class GroupHub {
   }
 
   // Starts a call in the group (in the voice channel the page is in) and rings its people who are online
-  async call(id: string, only?: string[], channel?: string): Promise<boolean> {
+  async call(id: string, only?: string[], channel?: string, since?: number): Promise<boolean> {
     const g = this.live.get(id);
     if (!g) return false;
     const ch = this.chOf(g, channel ?? g.callCh);
+    // Someone started one in this channel already (the page may not have shown it yet): that one is joined, never a second one made
+    const there = this.hostedCall(g, ch);
+    if (there && !this.o.calls.busy()) {
+      if (!this.enter(g, there)) return false;
+      this.ring(id, (only ?? g.rec.people.members.map(m => m.key)).filter(k => k !== this.selfKey && k !== there.relayKey && (only || g.links.get(k)?.ready)));
+      return true;
+    }
     // A private voice channel is for its roles: nobody starts a call in one they may not enter
     if (!mayEnterChannel(g.st, this.selfKey, ch || HOME_VOICE)) return false;
-    if (!(await this.o.calls.create([], g.rec.name, { id, secret: g.secret, name: g.rec.name, ...(ch && { channel: ch }) }))) return false;
+    if (!(await this.o.calls.create([], g.rec.name, { id, secret: g.secret, name: g.rec.name, ...(ch && { channel: ch }), ...(since !== undefined && { since }) }))) return false;
     this.ring(id, (only ?? g.rec.people.members.map(m => m.key)).filter(k => k !== this.selfKey && (only || g.links.get(k)?.ready)));
     return true;
   }
@@ -833,10 +855,65 @@ export class GroupHub {
     // Rung into this very call already: joining is accepting
     if (this.o.calls.ringingGroup() === id) return this.o.calls.accept();
     if (!mayEnterChannel(g.st, this.selfKey, this.chOf(g, g.callCh) || HOME_VOICE)) return false;
-    const c = this.remoteCall(g, this.chOf(g, g.callCh));
-    if (!c || this.o.calls.busy()) return false;
-    const r = this.o.calls.ringIn({ id, secret: g.secret }, { callId: c.callId, name: c.name, relayKey: c.relayKey, ...(c.ch && { ch: c.ch }) }, () => {});
+    const ch = this.chOf(g, g.callCh);
+    const c = this.hostedCall(g, ch) ?? this.remoteCall(g, ch);
+    return !!c && !this.o.calls.busy() && this.enter(g, c);
+  }
+
+  private enter(g: Live, c: DoorCallState): boolean {
+    const r = this.o.calls.ringIn({ id: g.rec.id, secret: g.secret }, { callId: c.callId, name: c.name, relayKey: c.relayKey, ...(c.ch && { ch: c.ch }) }, () => {});
     return r === 'ringing' && this.o.calls.accept();
+  }
+
+  // ─── One call for each voice channel ────────────────────────────────────────
+  // People who press Call at the same moment have not heard of each other's call yet, so each makes one. When they hear of it, everyone follows
+  // the same rule: in one channel the call with the lowest id stays and the others move into it. Calls in different channels are left alone.
+
+  // The call that stays, of those in this channel whose host says it themselves. What other members say is not enough to move on: the host
+  // they name may be gone.
+  // skip: calls not to go back to by itself (pressing Call or Join may still go into them), until their host is heard again. What is
+  // left on a link from before is not hearing it: a host that is gone says nothing more
+  private hostedCall(g: Live, ch: string, skip?: Set<string>): DoorCallState | null {
+    let best: DoorCallState | null = null;
+    for (const l of g.links.values()) {
+      const c = l.call;
+      if (!c || l.key !== c.relayKey || c.size >= MAX_GROUP || skip?.has(c.callId) || !this.mayJoin(g, c) || this.chOf(g, c.ch) !== ch) continue;
+      if (!best || c.callId < best.callId) best = c;
+    }
+    return best;
+  }
+
+  // Not at once: this is also reached from the middle of a change to my own call
+  private mergeSoon(g: Live, ms = 0): void {
+    clearTimeout(g.mergeTimer);
+    g.mergeTimer = unref(setTimeout(() => this.converge(g), ms));
+  }
+
+  private converge(g: Live): void {
+    // With no link there is no other call to hear of
+    if (!this.running || this.live.get(g.rec.id) !== g || !g.links.size) return;
+    const group = { id: g.rec.id, secret: g.secret };
+    const ringing = this.o.calls.ringingCall();
+    const current = this.o.calls.groupCall();
+    const mine = current?.groupId === g.rec.id ? current : ringing?.groupId === g.rec.id ? ringing : null;
+    if (!mine) return;
+    const to = this.hostedCall(g, this.chOf(g, mine.ch), this.left);
+    if (!to || to.callId >= mine.callId) { g.merging = undefined; return; }
+    const ring = { callId: to.callId, name: to.name, relayKey: to.relayKey, ...(to.ch && { ch: to.ch }) };
+    // Still ringing: the ring is now for the call that stays
+    if (mine === ringing) {
+      this.o.calls.cancelRing(mine.callId);
+      this.o.calls.ringIn(group, ring, () => {});
+      return;
+    }
+    // As the host with people in my call, I give them a moment to move first
+    if (current!.admin === this.selfKey && current!.size > 1) {
+      if (g.merging?.callId !== current!.callId) g.merging = { callId: current!.callId, since: this.now() };
+      if (this.now() - g.merging.since < MERGE_WAIT_MS) return this.mergeSoon(g, 500);
+    }
+    g.merging = undefined;
+    this.left.add(to.callId);
+    this.o.calls.switchTo(group, ring);
   }
 
   // Rings these members into the call that I am in (any member can: the token is the group's, not the admin's)
@@ -858,7 +935,7 @@ export class GroupHub {
 
   // The host of a call is gone. The people still in it pass the call on: the first of them, by key, starts it again and rings the others, whose
   // clients take the ring without asking (they were in the call). If the first does not, the next does after a few seconds, and so on.
-  handover(h: { groupId: string; callId: string; name: string; successors: string[]; staying: boolean; channel?: string }): void {
+  handover(h: { groupId: string; callId: string; name: string; successors: string[]; staying: boolean; channel?: string; since?: number }): void {
     const g = this.live.get(h.groupId);
     if (!g || !this.running) return;
     const keys = [...new Set(h.successors)].sort();
@@ -866,19 +943,23 @@ export class GroupHub {
     if (keys.length < 2) return;
     // Taking a ring without asking: I was in the call, and it comes from the one who took it over
     g.expect = { old: h.callId, until: this.now() + keys.length * HANDOVER_MS + 20000 };
+    this.left.add(h.callId);
     if (rank < 0) return;
     unref(setTimeout(() => { void this.takeOver(g, h, keys); }, 1200 + rank * HANDOVER_MS));
   }
 
-  private async takeOver(g: Live, h: { callId: string; name: string; staying: boolean; channel?: string }, keys: string[]): Promise<void> {
+  private async takeOver(g: Live, h: { callId: string; name: string; staying: boolean; channel?: string; since?: number }, keys: string[]): Promise<void> {
     if (!this.running || this.live.get(g.rec.id) !== g || g.expect?.old !== h.callId) return;
     const mine = this.o.calls.groupCall();
     if (mine?.groupId === g.rec.id && mine.callId !== h.callId) return;
     const other = this.remoteCall(g, h.channel ?? '');
-    if (other && other.callId !== h.callId) return;
+    // A call is on in this channel already (the old one may have ended to merge into it): go there instead of starting one more
+    const there = this.hostedCall(g, this.chOf(g, h.channel), this.left);
+    if (other && other.callId !== h.callId && !there) return;
     // Still in the old call, which limps on without its host
     if (mine?.groupId === g.rec.id && mine.callId === h.callId) this.o.calls.leave();
-    if (!(await this.call(g.rec.id, keys, h.channel ?? ''))) return;
+    // The same call going on under a new host: it keeps counting from where it was
+    if (!(await this.call(g.rec.id, keys, h.channel ?? '', h.since))) return;
     g.expect = undefined;
   }
 
@@ -919,6 +1000,11 @@ export class GroupHub {
 
   // The network changed (see p2p-core): the links are held to a shorter silence for a moment, and the waits before dialing a member again
   // start over, so that the members are linked again as soon as the new network is up
+  // The doors tell the network where they are again
+  refreshDoors(): void {
+    for (const g of this.live.values()) { try { (g.door as { refresh?: () => void } | undefined)?.refresh?.(); } catch { /* closing */ } }
+  }
+
   probeLinks(): void {
     for (const g of this.live.values()) {
       for (const l of g.links.values()) probeLink(l.socket);
@@ -926,16 +1012,27 @@ export class GroupHub {
     }
   }
 
+  private ageOf(since: number | undefined): { age?: number } { return since === undefined ? {} : { age: Math.max(0, Date.now() - since) }; }
+
+  // When a call that others are in started, by my clock: the earliest anyone in it says
+  private startOf(g: Live, callId: string): { since?: number } {
+    let since = Infinity;
+    for (const l of g.links.values()) if (l.call?.callId === callId && l.call.since !== undefined) since = Math.min(since, l.call.since);
+    return since === Infinity ? {} : { since };
+  }
+
   // The page's calls changed: the people of the group are told that a call is on, or that it is over
   refresh(): void {
     if (!this.running) return;
     const call = this.o.calls.groupCall();
     for (const g of this.live.values()) {
+      if (!g.merging) this.mergeSoon(g);
       const mine = call?.groupId === g.rec.id ? call : null;
-      const key = mine ? `${mine.callId}/${mine.size}/${mine.admin}/${mine.ch ?? ''}` : '';
+      // Knowing the start (or not yet) is news too; the start itself does not change after that
+      const key = mine ? `${mine.callId}/${mine.size}/${mine.admin}/${mine.ch ?? ''}/${mine.since !== undefined}` : '';
       if (key === g.sentCall) continue;
       const msg = mine
-        ? frame(DOOR.callState, { callId: mine.callId, name: mine.name, relayKey: mine.admin, size: mine.size, active: true, ...(mine.ch && { ch: mine.ch }) })
+        ? frame(DOOR.callState, { callId: mine.callId, name: mine.name, relayKey: mine.admin, size: mine.size, active: true, ...(mine.ch && { ch: mine.ch }), ...this.ageOf(mine.since) })
         : frame(DOOR.callState, { callId: g.sentCall.split('/')[0], active: false });
       g.sentCall = key;
       for (const l of g.links.values()) if (l.ready && !l.socket.destroyed && (!mine || mayEnterChannel(g.st, l.key, mine.ch || HOME_VOICE))) l.socket.write(msg);
@@ -970,6 +1067,7 @@ export class GroupHub {
   // When the next hint runs out, the list is looked at again, so a "stopped" that never came does not leave a name on the screen
   private typedSchedule(g: Live): void {
     clearTimeout(g.typeTimer);
+    clearTimeout(g.mergeTimer);
     const next = g.typers.nextExpiry();
     if (next === null) return;
     g.typeTimer = unref(setTimeout(() => {
@@ -1681,11 +1779,11 @@ export class GroupHub {
         friendName: f => this.o.friendName(f),
         friends: this.o.friends?.(),
         call: inMine
-          ? { callId: inMine.callId, name: inMine.name, admin: inMine.admin, size: inMine.size, mine: true, ...(inMine.ch && { ch: inMine.ch }) }
-          : remote ? { callId: remote.callId, name: remote.name, admin: remote.relayKey, size: remote.size, mine: false, ...(remote.ch && { ch: remote.ch }) } : null,
+          ? { callId: inMine.callId, name: inMine.name, admin: inMine.admin, size: inMine.size, mine: true, ...(inMine.ch && { ch: inMine.ch }), ...(inMine.since !== undefined ? { since: inMine.since } : g && this.startOf(g, inMine.callId)) }
+          : remote ? { callId: remote.callId, name: remote.name, admin: remote.relayKey, size: remote.size, mine: false, ...(remote.ch && { ch: remote.ch }), ...this.startOf(g!, remote.callId) } : null,
         calls: [
-          ...(inMine ? [{ callId: inMine.callId, name: inMine.name, admin: inMine.admin, size: inMine.size, mine: true, ...(inMine.ch && { ch: inMine.ch }) }] : []),
-          ...(g ? this.remoteCalls(g).filter(c => c.callId !== inMine?.callId).map(c => ({ callId: c.callId, name: c.name, admin: c.relayKey, size: c.size, mine: false, ...(this.chOf(g, c.ch) && { ch: this.chOf(g, c.ch) }) })) : [])
+          ...(inMine ? [{ callId: inMine.callId, name: inMine.name, admin: inMine.admin, size: inMine.size, mine: true, ...(inMine.ch && { ch: inMine.ch }), ...(inMine.since !== undefined ? { since: inMine.since } : g && this.startOf(g, inMine.callId)) }] : []),
+          ...(g ? this.remoteCalls(g).filter(c => c.callId !== inMine?.callId).map(c => ({ callId: c.callId, name: c.name, admin: c.relayKey, size: c.size, mine: false, ...(this.chOf(g, c.ch) && { ch: this.chOf(g, c.ch) }), ...this.startOf(g, c.callId) })) : [])
         ]
       });
     });

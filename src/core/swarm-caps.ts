@@ -18,13 +18,15 @@ export interface WatchCaps {
   v: number;             // protocol version of the new fields; 0 = legacy
   small: boolean;        // reads manifests that name their piece size (swarm wire version 2); a sharer that sends them only takes viewers that do
   dec: DecodeCodec[];    // codecs its WebRTC decoder takes without trouble for a 1440p60 picture; empty = not said
+  point: boolean;        // can point at a shared screen: the sharer may put a data channel for it in the offer (core/share-pointer.ts)
 }
 
-export const LEGACY: WatchCaps = { raw: false, enc: [], swarm: false, consent: false, v: 0, small: false, dec: [] };
+export const LEGACY: WatchCaps = { raw: false, enc: [], swarm: false, consent: false, v: 0, small: false, dec: [], point: false };
 
 export function encodeCaps(c: Partial<WatchCaps>): string {
   const o: Record<string, unknown> = {};
   if (c.raw) o.raw = 1;
+  if (c.point) o.point = 1;
   if (c.enc?.length || c.swarm) { o.enc = (c.enc ?? []).filter(e => (ENCODINGS as readonly string[]).includes(e)); o.swarm = c.swarm ? 1 : 0; o.consent = c.swarm && c.consent ? 1 : 0; o.v = 1; if (c.swarm && c.small) o.ps = 1; }
   // not tied to the swarm fields: an old sharer ignores `dec`, a new one reads it from any viewer
   if (c.dec?.length) o.dec = [...new Set(c.dec)].filter(d => (DECODES as readonly string[]).includes(d));
@@ -41,7 +43,7 @@ export function parseCaps(text: string | undefined): WatchCaps {
   const enc = v && Array.isArray(o.enc) ? o.enc.filter((e): e is Encoding => (ENCODINGS as readonly string[]).includes(e as string)) : [];
   const swarm = v === 1 && o.swarm === 1;
   const dec = Array.isArray(o.dec) ? [...new Set(o.dec.filter((d): d is DecodeCodec => (DECODES as readonly string[]).includes(d as string)))] : [];
-  return { raw: o.raw === 1, enc: [...new Set(enc)], swarm, consent: swarm && o.consent === 1, v, small: swarm && o.ps === 1, dec };
+  return { raw: o.raw === 1, enc: [...new Set(enc)], swarm, consent: swarm && o.consent === 1, v, small: swarm && o.ps === 1, dec, point: o.point === 1 };
 }
 
 // What the sharer sends this viewer. A viewer that does not accept the swarm notice gets today's direct stream.

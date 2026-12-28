@@ -55,6 +55,10 @@ export interface DhtSocket extends Duplex {
 }
 // How long a call is held while the link to the other person is made again
 const CALL_GRACE_MS = 40_000;
+// A link that heard something this recently is alive (the links keep each other awake every 5 s)
+const LIVE_LINK_MS = 7_000;
+// While some friends are not connected, the node tells the network where it is again, and tries them, this often
+const MAINTAIN_MS = 90_000;
 
 export interface DhtServer {
   listen(keyPair: { publicKey: Uint8Array; secretKey: Uint8Array }): Promise<void>;
@@ -393,6 +397,7 @@ interface Conn {
   socket: DhtSocket;
   key: string;
   outgoing: boolean;       // I opened it
+  lastData?: number;       // when something last arrived on it (a link that works hears a keepalive every few seconds)
   reader: FrameReader;
   known: boolean;          // a friend, or someone I asked
   greeted: boolean;        // their hello arrived: it is a Libertad client
@@ -432,7 +437,7 @@ export interface P2pOptions {
   profiles?: ProfileStore;
   onProfile?: (key: string) => void;
   // A packet of a group call member's voice, to be played: the member's number in the call's roster
-  onGroupAudio?: (id: number, frame: number, last: boolean, opus: Uint8Array) => void;
+  onGroupAudio?: (id: number, frame: number, last: boolean, opus: Uint8Array, music?: boolean, fx?: boolean) => void;
   // A setup message of something a member of the group call shares (screen, camera, Watch Together): the member's number in the call's roster
   onGroupSignal?: (id: number, channel: number, packet: Uint8Array) => void;
   // One line about a group call's relays and audio for libertad.log (the main process writes it)
@@ -509,7 +514,7 @@ export class P2p {
           sendFriend: (key, frame) => this.sendTo(key, frame),
           inCall: () => !!this.call,
           changed: () => this.push(),
-          audio: (id, frame, last, opus) => this.o.onGroupAudio?.(id, frame, last, opus),
+          audio: (id, frame, last, opus, music, fx) => this.o.onGroupAudio?.(id, frame, last, opus, music, fx),
           signal: (id, channel, packet) => this.o.onGroupSignal?.(id, channel, packet),
           log: line => this.o.onLog?.(line),
           groupInfo: id => this.hub?.info(id),
@@ -565,7 +570,16 @@ export class P2p {
       // (friends on the same Wi-Fi need no punch and are fine). Once the node is warm the friends who did not answer are tried again now,
       // not after the next wait in the list.
       await this.hub?.start();
-      if (this.o.warm) void this.o.warm().catch(() => {}).then(() => this.reachMissing());
+      // Once the node knows enough of the network its announcement is made again: the first one was made with an almost empty table, and
+      // a friend who looks me up after that may not find it (the reason friends only showed up after something nudged the node)
+      if (this.o.warm) void this.o.warm().catch(() => {}).then(() => { if (this.stopped) return; this.refreshAll(); this.reachMissing(); });
+      this.maintain = setInterval(() => {
+        if (this.stopped) return;
+        if (!this.data.friends.some(f => !this.peers.has(f.key))) return;
+        this.refreshAll();
+        this.reachMissing(1000);
+      }, MAINTAIN_MS);
+      this.maintain.unref?.();
     } catch (e) {
       this.error = (e as Error).message || 'Could not join the network';
       this.stopped = true;
@@ -594,6 +608,8 @@ export class P2p {
   async stop(): Promise<void> {
     if (this.stopped && !this.server) return;
     this.stopped = true;
+    clearInterval(this.maintain);
+    this.maintain = undefined;
     if (this.call) this.finishCall('hangup', true);
     // Before the friend links go: ending a group call takes back invites over them
     await this.groups?.stop();
@@ -627,7 +643,7 @@ export class P2p {
     socket.on('error', () => {});
     const key = hex(socket.remotePublicKey);
     if (!this.allowed(key)) { socket.destroy(); return; }
-    const conn: Conn = { socket, key, outgoing, reader: new FrameReader(), known: this.known(key), greeted: false, theirName: '', wanted: new Map(), sendQueue: [], pumping: false };
+    const conn: Conn = { socket, key, outgoing, lastData: Date.now(), reader: new FrameReader(), known: this.known(key), greeted: false, theirName: '', wanted: new Map(), sendQueue: [], pumping: false };
     socket.on('data', (chunk: Buffer) => this.onData(conn, chunk));
     socket.on('close', () => this.onClose(conn));
 
@@ -639,6 +655,10 @@ export class P2p {
     }
     const old = this.peers.get(key);
     if (old) {
+      // The same friend on two computers (one identity, two devices) dials me in turn. Taking each newer link over the older one made them
+      // push each other out for ever: the friend showed online, then offline, and a call on the one that lost was cut. A link that is
+      // working (something arrived in the last few seconds) is kept, and the second one of the same side is turned away.
+      if (old.outgoing === outgoing && !old.socket.destroyed && Date.now() - (old.lastData ?? 0) < LIVE_LINK_MS) { socket.destroy(); return; }
       // Both of us connected at once: keep the one the smaller key opened. Two from the same side: the newer.
       const keepNew = old.outgoing === outgoing || outgoing === keepsOutgoing(this.selfKey, key);
       if (!keepNew) { socket.destroy(); return; }
@@ -669,6 +689,7 @@ export class P2p {
   }
 
   private callGrace: ReturnType<typeof setTimeout> | undefined;
+  private maintain: ReturnType<typeof setInterval> | undefined;
   private holdCall(): void {
     if (!this.call) return;
     this.call = { ...this.call, reconnecting: true };
@@ -695,6 +716,13 @@ export class P2p {
     this.retries.set(key, { timer, step });
   }
 
+  // The node, the friend server, the call servers and the doors of the saved groups all announce themselves again
+  private refreshAll(): void {
+    refreshNode(this.o.dht, this.server ? [this.server] : []);
+    this.groups?.refreshServers();
+    this.hub?.refreshDoors();
+  }
+
   // Every friend who is not connected is tried now, with the waits starting over (the ones in the middle of a try are left alone)
   private reachMissing(delay = 0): void {
     if (this.stopped) return;
@@ -706,7 +734,7 @@ export class P2p {
   // still up is left alone: a link that died with the old network closes by itself, and onClose dials again.
   networkChanged(): void {
     if (this.stopped) return;
-    refreshNode(this.o.dht, this.server ? [this.server] : []);
+    this.refreshAll();
     this.reachMissing(500);
     // The links that are up are held to a shorter silence for a moment: one that died with the old network closes within seconds
     // (and is dialed again, with the call held meanwhile), one that still works answers with its next keepalive and goes on
@@ -752,7 +780,7 @@ export class P2p {
       if (why === 'PEER_NOT_FOUND' && ++this.emptyLookups >= 3 && Date.now() - this.lastNudge > 30_000) {
         this.emptyLookups = 0;
         this.lastNudge = Date.now();
-        refreshNode(d, this.server ? [this.server] : []);
+        this.refreshAll();
         if (this.o.warm) void this.o.warm().catch(() => {});
       }
       next();
@@ -770,6 +798,7 @@ export class P2p {
 
   private onData(conn: Conn, chunk: Buffer): void {
     // A plain Uint8Array, so that slices are copies and what goes to the page is not a Buffer view
+    conn.lastData = Date.now();
     const frames = conn.reader.push(new Uint8Array(chunk.buffer, chunk.byteOffset, chunk.byteLength));
     if (!frames) return void conn.socket.destroy();
     for (const f of frames) {
@@ -1377,6 +1406,17 @@ export class P2p {
     if (typeof frame !== 'number' || !(opus instanceof Uint8Array)) return;
     this.groups?.sendAudio(frame, last, typeof level === 'number' ? level : -100, opus);
   }
+  // One packet of my music in the group call (a stream of its own, sent whatever my mute and deafen are), and the name of the song
+  sendGroupMusic(frame: unknown, last: boolean, opus: unknown): void {
+    if (typeof frame !== 'number' || !(opus instanceof Uint8Array)) return;
+    this.groups?.sendMusic(frame, last, opus);
+  }
+  // One packet of a sound effect I play in the group call (a stream of its own: not music, and no name of it is told to the call)
+  sendGroupFx(frame: unknown, last: boolean, opus: unknown): void {
+    if (typeof frame !== 'number' || !(opus instanceof Uint8Array)) return;
+    this.groups?.sendFx(frame, last, opus);
+  }
+  setGroupMusic(name: unknown): void { this.groups?.setMusic(typeof name === 'string' ? name : ''); }
   groupAudioStats() { return this.groups?.audioStats() ?? null; }
   // What this device spends on carrying a group call for others now (kbit/s); 0 when it relays nothing
   groupLoadKbps(): number { return this.groups?.loadKbps() ?? 0; }
@@ -1399,14 +1439,14 @@ export class P2p {
   // A setup message for what is shared in the call; false when there is no call in progress to send it in
   sendSignal(channel: unknown, packet: unknown): boolean {
     const c = this.call;
-    if (c?.state !== 'active' || (channel !== SIGNAL_CHANNEL.share && channel !== SIGNAL_CHANNEL.watch)) return false;
+    if (c?.state !== 'active' || (channel !== SIGNAL_CHANNEL.share && channel !== SIGNAL_CHANNEL.watch && channel !== SIGNAL_CHANNEL.draw)) return false;
     if (!(packet instanceof Uint8Array) || !packet.length || packet.length > MAX_SIGNAL) return false;
     return this.sendTo(c.key, encodeSignalFrame(channel, packet));
   }
 
   // A setup message for what I share in the group call, to one member (by roster number); false when it could not be sent
   sendGroupSignal(to: unknown, channel: unknown, packet: unknown): boolean {
-    if (!this.groups || typeof to !== 'number' || (channel !== SIGNAL_CHANNEL.share && channel !== SIGNAL_CHANNEL.watch)) return false;
+    if (!this.groups || typeof to !== 'number' || (channel !== SIGNAL_CHANNEL.share && channel !== SIGNAL_CHANNEL.watch && channel !== SIGNAL_CHANNEL.draw)) return false;
     if (!(packet instanceof Uint8Array) || !packet.length || packet.length > MAX_SIGNAL) return false;
     return this.groups.sendSignal(to, channel, packet);
   }

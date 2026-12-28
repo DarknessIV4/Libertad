@@ -4,8 +4,14 @@
   import Icon from './Icon.svelte';
   import FormatToolbar from './FormatToolbar.svelte';
   import GifPicker from './GifPicker.svelte';
+  import AttachMenu from './AttachMenu.svelte';
+  import CameraCapture from './CameraCapture.svelte';
+  import VoiceRecorder from './VoiceRecorder.svelte';
+  import { stickers, type Sticker } from '../lib/stickers.svelte.ts';
+  import { desktop } from '../lib/native.ts';
   import { gifs, type Gif } from '../lib/gifs.svelte.ts';
-  import { session } from '../lib/session.svelte.ts';
+  import { session, sessions } from '../lib/session.svelte.ts';
+  import { replies } from '../lib/server-reply.svelte.ts';
   import { ui } from '../lib/ui.svelte.ts';
   import { toMumbleHtml } from '../lib/html.ts';
   import { matchBotCommands, type BotCommand } from '../lib/bot-commands.ts';
@@ -15,6 +21,8 @@
   let { target, placeholder, autofocus = true }: { target: string; placeholder: string; autofocus?: boolean } = $props();
 
   let input: HTMLDivElement;
+  const replying = $derived(replies.get(sessions.active, target));
+  $effect(() => { if (replying) input?.focus(); });
   let picker: HTMLInputElement;
   let imagePicker: HTMLInputElement;
   let empty = $state(true);
@@ -27,6 +35,22 @@
     gifOpen = false;
     input.focus();
   }
+  // A sticker goes out as a picture
+  async function sendSticker(st: Sticker) {
+    const to = target;
+    gifOpen = false;
+    try {
+      await session.sendFiles([await stickers.file(st.id)], to);
+      stickers.used(st.id);
+    } catch { session.system(to, 'This sticker is gone.'); }
+  }
+  // The paperclip's menu: Files, Camera (a phone uses its own camera app)
+  let attachOpen = $state(false);
+  let clipBtn = $state<HTMLButtonElement>();
+  let cameraOpen = $state(false);
+  let shoot: HTMLInputElement;
+  let recording = $state(false);
+  function openCamera() { if (desktop) cameraOpen = true; else shoot.click(); }
   // The formatting toolbar is opt-in and remembered
   let formatting = $state(loadFormatting());
   const disabled = $derived(session.status !== 'connected');
@@ -138,6 +162,7 @@
   }
 
   function onkeydown(e: KeyboardEvent) {
+    if (e.key === 'Escape' && replying && !menuOpen) { e.preventDefault(); replies.set(sessions.active, target); return; }
     if (menuOpen && !e.isComposing) {
       const n = cmdOpen ? matches.length : people.length;
       if (e.key === 'ArrowDown') { e.preventDefault(); picked = (picked + 1) % n; scrollToPicked(); return; }
@@ -256,30 +281,52 @@
       {/each}
     </ul>
   {/if}
-  {#if gifOpen}<GifPicker onpick={sendGif} onclose={() => (gifOpen = false)} />{/if}
+  {#if gifOpen}<GifPicker onpick={sendGif} onsticker={sendSticker} onclose={() => (gifOpen = false)} />{/if}
   <div class="frame">
+    {#if replying}
+      <div class="replying"><span class="to">Replying to <strong>{replying.n}</strong></span><span class="what">{replying.s}</span>
+        <button class="icon-btn x" type="button" onclick={() => replies.set(sessions.active, target)} aria-label="Cancel reply" title="Cancel reply (Esc)"><Icon name="x" size={14} /></button></div>
+    {/if}
     {#if formatting}
       <FormatToolbar {exec} onlink={link} onimage={() => imagePicker.click()} />
     {/if}
     <div class="box">
-      <button class="icon-btn" title="Send a file" {disabled} onclick={() => picker.click()}><Icon name="paperclip" /></button>
+      {#if recording}
+        <VoiceRecorder onsend={f => { recording = false; void session.sendFiles([f], target); }} oncancel={() => (recording = false)}
+          onerror={why => { recording = false; session.system(target, why.replace(/&/g, '&amp;').replace(/</g, '&lt;')); }} />
+      {/if}
+      <!-- Hidden, not removed, while recording: what was typed stays -->
+      <div class="row" hidden={recording}>
+      <button bind:this={clipBtn} class="icon-btn clip" type="button" title="Attach" aria-label="Attach" aria-haspopup="menu" aria-expanded={attachOpen} {disabled} onclick={() => (attachOpen = !attachOpen)}><Icon name="paperclip" /></button>
+      <input bind:this={shoot} type="file" accept="image/*" capture="environment" hidden
+        onchange={() => { session.sendFiles([...(shoot.files ?? [])], target); shoot.value = ''; }} />
       <input bind:this={picker} type="file" multiple hidden
         onchange={() => { session.sendFiles([...(picker.files ?? [])], target); picker.value = ''; }} />
       <input bind:this={imagePicker} type="file" accept="image/*" hidden
         onchange={() => { session.sendFiles([...(imagePicker.files ?? [])], target); imagePicker.value = ''; }} />
-      <button class="icon-btn gif-btn" title="GIFs" aria-label="GIFs" aria-expanded={gifOpen} {disabled}
-        onmousedown={e => e.preventDefault()} onclick={() => (gifOpen = !gifOpen)}><Icon name="gif" /></button>
+      <button class="icon-btn gif-btn" title="Stickers and GIFs" aria-label="Stickers and GIFs" aria-expanded={gifOpen} {disabled}
+        onmousedown={e => e.preventDefault()} onclick={() => (gifOpen = !gifOpen)}><Icon name="sticker" /></button>
       <div class="input" class:blank={empty} bind:this={input} data-draft={target} contenteditable={!disabled}
         role="textbox" aria-multiline="true" aria-label="Message" tabindex="0" data-placeholder={placeholder}
         oninput={sync} onkeyup={sync} onmouseup={sync} {onkeydown} {onpaste}></div>
       <button class="icon-btn fmt" class:on={formatting} title="Text formatting" aria-label="Text formatting" aria-pressed={formatting}
         {disabled} onmousedown={e => e.preventDefault()} onclick={toggleFormatting}>Aa</button>
+      <button class="icon-btn" title="Record a voice message" aria-label="Record a voice message" {disabled} onclick={() => (recording = true)}><Icon name="mic" /></button>
       <button class="icon-btn send" title="Send" disabled={disabled || empty} onclick={submit}><Icon name="send" size={18} /></button>
+      </div>
     </div>
   </div>
+  <!-- Outside the frame, so its blur shows -->
+  {#if attachOpen && clipBtn}
+    <AttachMenu anchor={clipBtn} files camera onfiles={() => picker.click()} oncamera={openCamera} onclose={() => (attachOpen = false)} />
+  {/if}
+  {#if cameraOpen}<CameraCapture onsend={f => void session.sendFiles([f], target)} onclose={() => (cameraOpen = false)} />{/if}
 </div>
 
 <style>
+  .row { flex: 1; min-width: 0; display: flex; align-items: center; gap: 2px; }
+  .row[hidden] { display: none; }
+  :global(:root[data-rounded]) .composer .frame { overflow: visible; }
   /* A framed field set in from the edges; grows for longer messages */
   .composer { position: relative; flex: none; display: flex; flex-direction: column; justify-content: flex-end; padding: 0 16px 16px; }
   .frame { display: flex; flex-direction: column; /* The message box is a panel: panel transparency, darkness and blur */ background-color: color-mix(in srgb, var(--bg-3) var(--panel-solid, 100%), transparent); background-image: linear-gradient(rgb(0 0 0 / var(--panel-shade, 0)), rgb(0 0 0 / var(--panel-shade, 0))); backdrop-filter: blur(var(--panel-blur, 0px)); border: 1px solid var(--line-strong); transition: border-color 120ms var(--ease); }
@@ -309,4 +356,9 @@
   .name { flex: 0 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
   .bar { flex: 1; height: 4px; background: var(--bg-3); }
   .bar span { display: block; height: 100%; background: var(--accent); transition: width 120ms; }
+  .replying { display: flex; align-items: center; gap: 8px; padding: 6px 6px 6px 12px; font-size: 12px; color: var(--text-dim); border-bottom: 1px solid var(--line); border-left: 3px solid var(--accent); min-width: 0; }
+  .replying .to { flex: none; }
+  .replying strong { color: var(--text); font-weight: 650; }
+  .replying .what { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  :global(:root[data-rounded]) .replying { border-radius: var(--r-pill-lg) var(--r-pill-lg) 0 0; }
 </style>

@@ -119,6 +119,7 @@ export interface Settings {
   shortcutsGlobal: boolean;  // desktop app: they also work while Libertad is in the background
   torrentProviders: string[]; // Settings > Add-Ons: the torrent provider links Torrent Together searches (none until the person adds one)
   updatesUrl: string;         // Settings > Add-Ons: where updates come from; the GitHub link of the app unless changed
+  drawTogether: boolean;      // Settings > Add-Ons: shows "Draw Together" in the Watch Together menu (off until turned on)
   // When each add-on was last changed on this device, removals included, so that syncing linked devices can tell which change is newest
   addonTimes: { providers: Record<string, number>; updatesAt: number };
 }
@@ -160,7 +161,7 @@ const defaults: Settings = {
   // The Android app starts in Rooms, which was made for phones; everywhere else in standard. A saved choice wins (see load).
   interface: isAndroid() ? 'rooms' : 'standard',
   rounded: false,
-  streamLite: true,
+  streamLite: false,
   roundness: 50,
   glassSync: false,
   windowTransparency: 0,
@@ -221,6 +222,7 @@ const defaults: Settings = {
   shortcutsGlobal: false,
   torrentProviders: [],
   updatesUrl: DEFAULT_UPDATE_URL,
+  drawTogether: false,
   addonTimes: { providers: {}, updatesAt: 0 }
 };
 
@@ -244,7 +246,7 @@ class SettingsStore {
   settings = $state<Settings>(this.fix(load('libertad.settings', defaults)));
 
   private fix(s: Settings): Settings {
-    return { ...s, messageStyle: MESSAGE_STYLES.some(m => m.id === s.messageStyle) ? s.messageStyle : 'bubbles', theme: normalizeTheme(s.theme), customColors: cleanColors(s.customColors), torrentProviders: cleanProviderList(s.torrentProviders), updatesUrl: cleanUpdateUrl(s.updatesUrl) || DEFAULT_UPDATE_URL, addonTimes: { providers: cleanAddonTimes(s.addonTimes?.providers), updatesAt: Math.max(0, Math.floor(Number(s.addonTimes?.updatesAt)) || 0) }, panelColors: cleanPanelColors(s.panelColors), bannerMaxMbit: Math.min(1000, Math.max(0, Number(s.bannerMaxMbit) || 0)), shareCodec: cleanPref(s.shareCodec, s.shareAv1), shareMaxViewers: Math.min(256, Math.max(8, Math.round(Number(s.shareMaxViewers)) || 16)), relayMaxUploadKbps: Math.min(1_000_000, Math.max(0, Math.round(Number(s.relayMaxUploadKbps)) || 0)), relaySync: s.relaySync !== false, streamLite: s.streamLite !== false, groupRelayMaxUploadKbps: Math.min(1_000_000, Math.max(0, Math.round(Number(s.groupRelayMaxUploadKbps ?? s.relayMaxUploadKbps)) || 0)), groupHistoryLimit: Math.min(10_000_000, Math.max(0, Math.round(Number(s.groupHistoryLimit)) || 0)), shareSound: typeof s.shareSound === 'string' && (s.shareSound === 'all' || (s.shareSound.startsWith('app:') && s.shareSound.length < 200)) ? s.shareSound : '', groupShowLimit: s.groupShowLimit !== false, groupShowCount: Math.min(10_000, Math.max(1, Math.round(Number(s.groupShowCount)) || 30)), roundness: Math.min(200, Math.max(0, Math.round(Number(s.roundness)) || 0)), developerMenu: false, ...glassFix(s) };
+    return { ...s, messageStyle: MESSAGE_STYLES.some(m => m.id === s.messageStyle) ? s.messageStyle : 'bubbles', theme: normalizeTheme(s.theme), customColors: cleanColors(s.customColors), torrentProviders: cleanProviderList(s.torrentProviders), updatesUrl: cleanUpdateUrl(s.updatesUrl) || DEFAULT_UPDATE_URL, drawTogether: s.drawTogether === true, addonTimes: { providers: cleanAddonTimes(s.addonTimes?.providers), updatesAt: Math.max(0, Math.floor(Number(s.addonTimes?.updatesAt)) || 0) }, panelColors: cleanPanelColors(s.panelColors), bannerMaxMbit: Math.min(1000, Math.max(0, Number(s.bannerMaxMbit) || 0)), shareCodec: cleanPref(s.shareCodec, s.shareAv1), shareMaxViewers: Math.min(256, Math.max(8, Math.round(Number(s.shareMaxViewers)) || 16)), relayMaxUploadKbps: Math.min(1_000_000, Math.max(0, Math.round(Number(s.relayMaxUploadKbps)) || 0)), relaySync: s.relaySync !== false, streamLite: s.streamLite === true, groupRelayMaxUploadKbps: Math.min(1_000_000, Math.max(0, Math.round(Number(s.groupRelayMaxUploadKbps ?? s.relayMaxUploadKbps)) || 0)), groupHistoryLimit: Math.min(10_000_000, Math.max(0, Math.round(Number(s.groupHistoryLimit)) || 0)), shareSound: typeof s.shareSound === 'string' && (s.shareSound === 'all' || (s.shareSound.startsWith('app:') && s.shareSound.length < 200)) ? s.shareSound : '', groupShowLimit: s.groupShowLimit !== false, groupShowCount: Math.min(10_000, Math.max(1, Math.round(Number(s.groupShowCount)) || 30)), roundness: Math.min(200, Math.max(0, Math.round(Number(s.roundness)) || 0)), developerMenu: false, ...glassFix(s) };
   }
   servers = $state<SavedServer[]>(loadList('libertad.servers'));
   // Servers that were removed here, and when: a sync passes the removal on, and does not bring back one that was removed later than it was saved

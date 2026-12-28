@@ -129,8 +129,11 @@
   function onwindow(e: Event) {
     if (editing) return;
     if (e instanceof KeyboardEvent) { if (e.key === 'Escape') onclose(); return; }
+    const t = e.target as Element;
+    // A press on a context menu opened from this menu (or on the screen behind it, which dismisses it) is for that menu alone: this one stays open
+    if (t.closest?.('[data-context-menu]')) return;
     // Clicks on the GIF button itself are handled by the button
-    if (!root.contains(e.target as Node) && !(e.target as Element).closest?.('.gif-btn')) onclose();
+    if (!root.contains(t) && !t.closest?.('.gif-btn')) onclose();
   }
 </script>
 

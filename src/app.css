@@ -163,3 +163,8 @@ label.check { display: flex; align-items: center; gap: 10px; font-size: 14px; fo
 .hrow { display: flex; align-items: center; gap: 8px; margin-top: 12px; }
 .hrow > label.check { margin-top: 0; flex: 0 1 auto; min-width: 0; }
 .hrow.sub { margin-left: 24px; margin-top: 8px; }
+
+/* Windows and buttons blur what is behind them (glass.css), but not a playing video: Chromium draws a hardware-decoded video as an overlay
+   straight to the screen, below the page's own layers, and a blur over it has nothing to read (shared screens, watch together). Any
+   effect on the video (this one is far too small to see) keeps it a normal layer of the page, so what lies over it blurs it as well. */
+video:not([controls]) { filter: brightness(1.001); }

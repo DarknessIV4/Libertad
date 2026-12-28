@@ -1,6 +1,7 @@
 <script lang="ts">
   import { tip } from '../lib/tip.ts';
   import Icon from './Icon.svelte';
+  import SoundboardBar from './SoundboardBar.svelte';
   import Avatar from './Avatar.svelte';
   import { session, sessions } from '../lib/session.svelte.ts';
   import { ui } from '../lib/ui.svelte.ts';
@@ -56,6 +57,7 @@
         <span>{deafened ? 'Deafened' : muted ? 'Muted' : 'Microphone on'}</span>
       </span>
     {/if}
+  {#if !inline}<SoundboardBar />{/if}
   <div class="tools">
     <button class="icon-btn info" title="Server information" aria-label="Server information"
       disabled={session.status !== 'connected'} onclick={() => (ui.serverInfo = true)}>

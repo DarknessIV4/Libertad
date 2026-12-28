@@ -1,6 +1,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { PlayoutSync, HoldQueue, CaptureClock } from '../src/core/swarm-sync.ts';
+import { SoundBuffer } from '../src/core/swarm-sync.ts';
 
 // Feeds both kinds for `secs` seconds: video at 60 fps with lag vLag, sound packs every 60 ms with lag aLag.
 // The sharer's clock is `off` ms away from the viewer's.
@@ -92,4 +93,32 @@ test('sound timestamps on another clock are mapped onto the page clock', () => {
   const s = c.stamp(base + 3000 * 1000, 3000)!;
   assert.ok(Math.abs(s - 3002) <= 6, `stamp ${s}`);
   assert.equal(new CaptureClock().stamp(5, 0), null);
+});
+
+test('sound buffer: swapped packs come out in the order they were captured, after the cushion', () => {
+  const b = new SoundBuffer<number>(60, 250);
+  assert.ok(b.push(0, 0, 1000));
+  assert.ok(b.push(2, 80, 1085));
+  assert.ok(b.push(1, 40, 1090), 'the older of two swapped packs is kept');
+  assert.deepEqual(b.take(1059), []);
+  assert.deepEqual(b.take(1300), [0, 1, 2]);
+});
+
+test('sound buffer: repeats and packs older than what played are refused, a restarted clock is not', () => {
+  const b = new SoundBuffer<number>();
+  assert.ok(b.push(1, 10_000, 1000));
+  assert.ok(!b.push(1, 10_000, 1001));
+  b.take(2000);
+  assert.ok(!b.push(0, 9_960, 2000));
+  assert.ok(b.push(2, 100, 2000));
+});
+
+test('sound buffer: the cushion follows the jitter and stays inside its limits', () => {
+  const b = new SoundBuffer<number>(60, 250);
+  b.push(0, 0, 1000);
+  assert.equal(b.cushionMs, 60);
+  b.push(1, 40, 1190);
+  assert.equal(b.cushionMs, 160);
+  b.push(2, 80, 2080);
+  assert.equal(b.cushionMs, 250);
 });

@@ -5,6 +5,7 @@ import { p2pApi } from './native.ts';
 import { onNetworkChange } from './netwatch.ts';
 import { voice, type CallLink } from './audio/voice.svelte.ts';
 import { sounds } from './audio/sounds.svelte.ts';
+import { soundboard } from './soundboard.svelte.ts';
 import { identities } from './identities.svelte.ts';
 import { emptyP2pState, parseFriendCode, type P2pState, type ProfileSlot, type FriendProfileData } from '../core/p2p-wire.ts';
 import { OWN } from './banner.svelte.ts';
@@ -82,6 +83,9 @@ class P2pStore {
     }
   };
   private groupJoined = false;
+  // The soundboard's music goes to a group call while one is active (a stream of its own: my mute and deafen are not part of it)
+  private musicOn = false;
+  private musicSent = '';
 
   // Called once at start-up
   boot(): void {
@@ -89,8 +93,19 @@ class P2pStore {
     this.booted = true;
     p2pApi.onState(s => this.apply(s));
     p2pApi.onAudio((_key, frame, last, opus) => voice.receiveCall(frame, last, opus));
-    p2pApi.onGroupAudio((id, frame, last, opus) => voice.receiveGroup(id, frame, last, opus));
+    p2pApi.onGroupAudio((id, frame, last, opus, music, fx) => voice.receiveGroup(id, frame, last, opus, !!music, !!fx));
     p2pApi.onProfile(key => { void this.loadProfile(key); });
+    // What I play as music is told to the call (under my name, for everyone): the song's name while it plays, nothing when it does not
+    $effect.root(() => {
+      $effect(() => {
+        const g = this.state.group;
+        const name = soundboard.playing && soundboard.current ? soundboard.current.name : '';
+        const key = g?.state === 'active' && p2pApi?.setGroupMusic ? `${g.callId}|${name}` : '';
+        if (key === this.musicSent) return;
+        this.musicSent = key;
+        if (key) p2pApi!.setGroupMusic!(name);
+      });
+    });
     groups.source = () => this.state.groups;
     p2pApi.onSgChat((id, m) => groups.receive(id, m));
     groupFiles.boot();
@@ -528,6 +543,12 @@ class P2pStore {
 
   // A group call: the microphone and speakers join it once it is active (the roster is verified), as for a one-to-one call
   private applyGroup(g: P2pState['group']): void {
+    const live = g?.state === 'active' && !!p2pApi?.groupMusic;
+    if (live !== this.musicOn) {
+      this.musicOn = live;
+      soundboard.setSend(live ? (frame, last, opus) => p2pApi?.groupMusic?.(frame, last, opus) : null);
+      soundboard.setFxSend(live && !!p2pApi?.groupFx ? (frame, last, opus) => p2pApi?.groupFx?.(frame, last, opus) : null);
+    }
     if (g?.state === 'active') voice.setGroupMembers(g.members.map(m => ({ id: m.id, key: m.key })));
     if (g?.state === 'active' && !this.groupJoined) {
       this.groupJoined = true;

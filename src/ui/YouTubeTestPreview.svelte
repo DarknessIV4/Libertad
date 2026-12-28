@@ -104,12 +104,16 @@
   type Picture = NonNullable<Awaited<ReturnType<NonNullable<typeof desktop>['youtubePicture']>>>;
   let pic = $state<Picture | null>(null);
   let failures = $state<string[]>([]);
+  let told = $state('');
   let still = $state(0);        // seconds the video clock has not moved while it should
   let prevClock = -1;
   let timer: number | null = null;
   async function look() {
     if (typeof desktop?.youtubePicture === 'function') {
       try { pic = await desktop.youtubePicture(); } catch { pic = null; }
+    }
+    if (!told && typeof desktop?.youtubeCompat === 'function') {
+      try { const c = await desktop.youtubeCompat(); told = `${c.effective === 'chrome' ? 'Google Chrome' : c.effective === 'firefox' ? 'Firefox' : 'as Electron is'}, ${c.codecs === 'h264' ? 'H.264 only' : c.codecs === 'no-av1' ? 'no AV1' : "the player's codecs"}`; } catch { /* an older main process */ }
     }
     if (typeof desktop?.youtubeNet === 'function') {
       try { failures = await desktop.youtubeNet(); } catch { /* none */ }
@@ -145,6 +149,7 @@
     startAt = fromHere ? time : 0;
     wantPlay = wantPlaying;
     nonce += 1;
+    told = '';
     connected = false;
     state = -1;
     still = 0; prevClock = -1;
@@ -197,6 +202,7 @@
   <dl class="kv">
     <dt>Player says</dt><dd>{connected ? `${STATES[state] ?? state}, at ${clock(time)} of ${duration ? clock(duration) : '?'}, ${Math.round(loadedFraction * 100)}% loaded` : 'not connected'}{lastError ? `, last error ${lastError}` : ''}</dd>
     <dt>Loaded from</dt><dd>{hostName}</dd>
+    {#if told}<dt>Told it is</dt><dd>{told}</dd>{/if}
     {#if pic?.video}
       <dt>Video element</dt><dd>clock {num(pic.time)} s, buffered to {num(pic.buffered)} s, {pic.width}x{pic.height}, quality {pic.quality || '?'}, ready {pic.ready}, {pic.paused ? 'paused' : 'not paused'}{pic.seeking ? ', seeking' : ''}{pic.error ? `, element error ${pic.error}` : ''}</dd>
       <dt>Pictures</dt><dd>{pic.frames} decoded, {pic.dropped} dropped, brightness {num(pic.luma)}{pic.luma === -2 ? ' (unreadable)' : ''}, {pic.shown === false ? 'hidden by the page' : 'shown'}</dd>

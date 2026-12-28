@@ -154,7 +154,8 @@ export type TorrentCall =
 // Messages that are not answered (the Electron app's ipcRenderer.send)
 // p2pMute: my mute and deafen in the friend call; p2pAudio: one Opus frame of it
 // p2pGroupAudio: my Opus frames in a group call, those of one 20 ms tick together: GroupAudioOut[]
-export type CastMethod = 'send' | 'close' | 'udpSetup' | 'udpNonce' | 'udpSend' | 'p2pMute' | 'p2pAudio' | 'p2pGroupAudio';
+// p2pGroupMusic: one Opus packet of my music (the soundboard) in a group call; p2pGroupMusicName: the name of the song I play ('' for none)
+export type CastMethod = 'send' | 'close' | 'udpSetup' | 'udpNonce' | 'udpSend' | 'p2pMute' | 'p2pAudio' | 'p2pGroupAudio' | 'p2pGroupMusic' | 'p2pGroupMusicName' | 'p2pGroupFx';
 
 // What a connection reports, the same events the Electron app's preload API has
 export type EventName = 'secure' | 'data' | 'close' | 'udpVoice' | 'udpState' | 'udpResync';
@@ -169,7 +170,8 @@ export interface EventMsg { name: EventName; connId: string; args: unknown[] }
 export type P2pEventName = 'state' | 'audio' | 'groupAudio' | 'sgChat' | 'sgTyping' | 'sgFile' | 'signal' | 'groupSignal' | 'profile' | 'pair' | 'devicesState' | 'devicesLine';
 // A group call's audio crosses the channel in batches, one per 20 ms tick (a JSON message with base64 for each packet is costly at
 // 150 or more a second): what the phone's backend hands the page (GroupAudioIn[]) and the page the backend (GroupAudioOut[])
-export interface GroupAudioIn { id: number; frame: number; last: boolean; b64: string }
+// music: the packet is the member's music (the soundboard), a stream of its own beside their voice
+export interface GroupAudioIn { id: number; frame: number; last: boolean; b64: string; music?: boolean; fx?: boolean }
 export interface GroupAudioOut { frame: number; last: boolean; level: number; b64: string }
 export interface P2pEventMsg { name: P2pEventName; args: unknown[] }
 

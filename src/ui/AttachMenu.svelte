@@ -3,8 +3,8 @@
 
   // The menu of the paperclip in a saved group's message box: Files, Camera, Poll, from top to bottom. Opens above the clip; a click outside or Esc closes it.
   let { anchor, files, camera, poll, onfiles, oncamera, onpoll, onclose }: {
-    anchor: HTMLElement; files: boolean; camera: boolean; poll: boolean;
-    onfiles: () => void; oncamera: () => void; onpoll: () => void; onclose: () => void;
+    anchor: HTMLElement; files: boolean; camera: boolean; poll?: boolean;
+    onfiles: () => void; oncamera: () => void; onpoll?: () => void; onclose: () => void;
   } = $props();
 
   let menu: HTMLDivElement;
@@ -17,8 +17,8 @@
   const items = $derived([
     { id: 'files', label: 'Files', icon: 'file', on: files, run: onfiles, tint: '#8b7cf6' },
     { id: 'camera', label: 'Camera', icon: 'camera-photo', on: camera, run: oncamera, tint: '#ee5a8f' },
-    { id: 'poll', label: 'Poll', icon: 'poll', on: poll, run: onpoll, tint: '#f5b73b' }
-  ]);
+    { id: 'poll', label: 'Poll', icon: 'poll', on: !!poll, run: onpoll, tint: '#f5b73b' }
+  ].filter(i => i.run));
 
   function key(e: KeyboardEvent) {
     if (e.key === 'Escape') { e.preventDefault(); e.stopPropagation(); onclose(); return; }
@@ -35,7 +35,7 @@
 
 <div class="attach" role="menu" aria-label="Attach" bind:this={menu} onkeydown={key} tabindex="-1" style:left="{left}px" style:bottom="{bottom}px">
   {#each items as it (it.id)}
-    <button type="button" role="menuitem" disabled={!it.on} onclick={() => { onclose(); it.run(); }}>
+    <button type="button" role="menuitem" disabled={!it.on} onclick={() => { onclose(); it.run?.(); }}>
       <span class="ico" style:color={it.tint}><Icon name={it.icon} size={20} /></span>
       <span>{it.label}</span>
     </button>

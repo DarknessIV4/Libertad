@@ -4,6 +4,8 @@
   import Avatar from './Avatar.svelte';
   import { p2p } from '../lib/p2p.svelte.ts';
   import { voice } from '../lib/audio/voice.svelte.ts';
+  import SoundboardBar from './SoundboardBar.svelte';
+  import { soundboard as sb } from '../lib/soundboard.svelte.ts';
   import { RELAY_TIP, relayLabel, rungNote, sortedMembers, invitable, inviteText, inviteLive, memberName } from '../lib/group-ui.ts';
 
   // Who is in the group call, for the desktop bar (a panel next to it) and the phone's call screen (the body of the screen):
@@ -73,8 +75,25 @@
           {#if admin}<button class="icon-btn" aria-label="Remove {r.name} from the call" title="Remove from the call" onclick={() => p2p.kick(r.m.id)}><Icon name="x" size={16} /></button>{/if}
         {/if}
       </li>
+      <!-- The music a person plays (the soundboard), a line under them: its name, and what I hear of it (apart from their voice) -->
+      {#if screen && (r.self ? sb.playing && sb.current : r.m.music)}
+        {@const mine = r.self}
+        {@const mv = mine ? sb.volume : voice.memberMusicVolume(r.m.key)}
+        {@const silent = mine ? sb.muted || sb.volume === 0 : voice.memberMusicMuted(r.m.key) || mv === 0}
+        <li class="music">
+          <Icon name="volume" size={14} />
+          <span class="name" title={mine ? sb.current!.name : r.m.music}>{mine ? sb.current!.name : r.m.music}</span>
+          <input class="vol" type="range" min="0" max="1" step="0.01" value={silent ? 0 : mv} aria-label="Music volume" title="Music volume"
+            oninput={e => { const v = Number(e.currentTarget.value); if (mine) sb.setVolume(v); else voice.setMemberMusicVolume(r.m.id, r.m.key, v); }} />
+          <button class="icon-btn" class:on={silent} aria-pressed={silent} aria-label={silent ? 'Unmute the music' : 'Mute the music'} title={silent ? 'Unmute the music' : 'Mute the music'}
+            onclick={() => { if (mine) sb.toggleMute(); else voice.setMemberMusicMute(r.m.id, r.m.key, !voice.memberMusicMuted(r.m.key)); }}>
+            <Icon name={silent ? 'volume-off' : 'volume'} size={16} />
+          </button>
+        </li>
+      {/if}
     {/each}
   </ul>
+  {#if screen}<div class="player"><SoundboardBar /></div>{/if}
 
   {#if admin && pending.length}
     <ul class="invites" aria-label="Invitations">
@@ -132,6 +151,9 @@
   .tags { display: flex; gap: 6px; align-items: center; font-size: 12px; color: var(--text-dim); }
   .mark { display: inline-flex; color: var(--danger); }
   .vol { flex: none; width: 72px; }
+  .members li.music { padding-top: 0; padding-left: 52px; color: var(--text-dim); font-size: 13px; }
+  .members li.music .name { flex: 1; min-width: 0; }
+  .player { flex: none; padding: 6px 10px 2px; }
   .icon-btn { flex: none; width: 28px; height: 28px; display: inline-flex; align-items: center; justify-content: center; background: none; color: var(--text); border: 0; padding: 0; cursor: pointer; }
   .icon-btn:hover { background: var(--bg-3); }
   .icon-btn.on { color: var(--danger); }

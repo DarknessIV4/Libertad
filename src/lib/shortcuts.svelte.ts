@@ -4,6 +4,7 @@
 import { desktop } from './native.ts';
 import { store } from './settings.svelte.ts';
 import { session, sessions } from './session.svelte.ts';
+import { p2p } from './p2p.svelte.ts';
 
 export type ShortcutId = 'mute' | 'deafen' | 'disconnect' | 'fullscreen' | 'popout' | 'quit';
 
@@ -94,17 +95,47 @@ export const shortcutState = new ShortcutState();
 // The window and the system-wide registration can both report one press: it counts once
 const lastRun = new Map<string, number>();
 
+// A call with a friend or with a group is on (its audio is running): mute, deafen and disconnect then act on it, as the buttons of its bar do.
+// Voice on a server is the other place they act (below).
+const inPeerCall = (): 'group' | 'friend' | null =>
+  p2p.group?.state === 'active' ? 'group' : p2p.call?.state === 'active' ? 'friend' : null;
+
+// What a mute or deafen button shows, for buttons that act through toggleMute and toggleDeafen below
+export function ownVoiceState(): { muted: boolean; deafened: boolean } {
+  if (inPeerCall()) return { muted: p2p.muted, deafened: p2p.deafened };
+  const self = (sessions.voiceSession ?? sessions.active).self;
+  return self ? { muted: !!self.selfMute, deafened: !!self.selfDeaf } : { muted: sessions.mute, deafened: sessions.deaf };
+}
+
+// What the shortcuts, the tray menu and the buttons over a picture do about mute, deafen and leaving: on the call with friends or the group when there is one, else on the voice server
+export function toggleMute(): void {
+  if (inPeerCall()) { p2p.setMuted(!p2p.muted); return; }
+  const target = sessions.voiceSession ?? sessions.active;
+  const self = target.self;
+  if (self) target.setSelfMute(!self.selfMute); else sessions.mute = !sessions.mute;
+}
+export function toggleDeafen(): void {
+  if (inPeerCall()) { p2p.setDeafened(!p2p.deafened); return; }
+  const target = sessions.voiceSession ?? sessions.active;
+  const self = target.self;
+  if (self) target.setSelfDeaf(!self.selfDeaf); else sessions.deaf = !sessions.deaf;
+}
+export function disconnectCall(): void {
+  const kind = inPeerCall();
+  if (kind === 'group') { void p2p.leaveGroup(); return; }
+  if (kind === 'friend') { void p2p.hangUp(); return; }
+  const target = sessions.voiceSession ?? sessions.active;
+  if (target.server) sessions.close(target.server.id);
+}
+
 export function runShortcut(id: string): void {
   const now = performance.now();
   if (now - (lastRun.get(id) ?? -1e9) < 250) return;
   lastRun.set(id, now);
-  // Voice runs on one server (maybe not the one on screen), like the tray's menu
-  const target = sessions.voiceSession ?? sessions.active;
-  const self = target.self;
   switch (id) {
-    case 'mute': if (self) target.setSelfMute(!self.selfMute); else sessions.mute = !sessions.mute; break;
-    case 'deafen': if (self) target.setSelfDeaf(!self.selfDeaf); else sessions.deaf = !sessions.deaf; break;
-    case 'disconnect': if (target.server) sessions.close(target.server.id); break;
+    case 'mute': toggleMute(); break;
+    case 'deafen': toggleDeafen(); break;
+    case 'disconnect': disconnectCall(); break;
     // The picture on the stage (see VoiceStage.svelte) knows which one is meant
     case 'fullscreen': case 'popout': window.dispatchEvent(new CustomEvent('libertad-shortcut', { detail: id })); break;
     case 'quit': if (desktop) void desktop.system.quit(); break;

@@ -19,6 +19,8 @@ import { LOGIN_COOKIES, parseCookies } from './youtube-cookies.ts';
 import { fetchLimited } from './subtitles.ts';
 import { parseYoutubeResults, youtubeSearchUrl } from '../src/core/youtube-search.ts';
 import { startPairing, writeCompanion, type Pairing } from './youtube-companion.ts';
+import { compatHeaders, noteMediaError } from './yt-compat.ts';
+import { firefoxAgent as firefoxAgentFor } from '../src/core/yt-compat.ts';
 
 const prefsFile = () => path.join(app.getPath('userData'), 'youtube.json');
 const prefs = { noHistory: false };
@@ -41,11 +43,7 @@ const account = async () => ({ signedIn: await isSignedIn(), noHistory: prefs.no
 // Option 3: the sign-in window asks like Firefox. Google's "this browser may not be secure" check looks at
 // the user agent and at the Chromium client hints (Sec-CH-UA...), which a Firefox never sends; both are
 // changed for this one window only. Best effort: Google can start refusing this at any time.
-const FIREFOX_VERSION = '140.0';
-const firefoxAgent = () => {
-  const os = process.platform === 'win32' ? 'Windows NT 10.0; Win64; x64' : process.platform === 'darwin' ? 'Macintosh; Intel Mac OS X 10.15' : 'X11; Linux x86_64';
-  return `Mozilla/5.0 (${os}; rv:${FIREFOX_VERSION}) Gecko/20100101 Firefox/${FIREFOX_VERSION}`;
-};
+const firefoxAgent = () => firefoxAgentFor(process.platform);
 const spoofed = new Set<number>(); // web contents asking as Firefox
 
 let signInWindow: BrowserWindow | null = null;
@@ -157,15 +155,25 @@ export function registerYoutubeAccount(mainWindow: () => BrowserWindow | null) {
     if (mediaLogged++ < 40) { try { console.log('[yt-net]', what); } catch { /* no console */ } }
   };
   ses.webRequest.onCompleted({ urls: ['*://*.googlevideo.com/*'] }, d => {
+    if (d.statusCode >= 400) noteMediaError();
     if (d.statusCode >= 400) mediaLog(`${d.statusCode} ${d.method} ${new URL(d.url).pathname} ${new URL(d.url).search.match(/[?&](itag|mime|c|clen)=[^&]*/g)?.join('') ?? ''}`);
   });
-  ses.webRequest.onErrorOccurred({ urls: ['*://*.googlevideo.com/*'] }, d => mediaLog(`error ${d.error} ${new URL(d.url).pathname}`));
+  ses.webRequest.onErrorOccurred({ urls: ['*://*.googlevideo.com/*'] }, d => {
+    // The player cancels what it no longer needs: that is not trouble
+    if (d.error === 'net::ERR_ABORTED') return;
+    noteMediaError();
+    mediaLog(`error ${d.error} ${new URL(d.url).pathname}`);
+  });
   ses.webRequest.onBeforeSendHeaders({ urls: ['<all_urls>'] }, (details, cb) => {
     const h = details.requestHeaders;
     if (details.webContentsId !== undefined && spoofed.has(details.webContentsId)) {
       for (const k of Object.keys(h)) if (/^sec-ch-ua/i.test(k)) delete h[k];
       h['User-Agent'] = firefoxAgent();
-    } else if (EMBEDS.test(details.url) && !h.Referer) h.Referer = 'https://libertad.app/';
+    } else {
+      if (EMBEDS.test(details.url) && !h.Referer) h.Referer = 'https://libertad.app/';
+      // The player's requests say the same browser as its scripts do (see yt-compat.ts)
+      compatHeaders(details.url, h);
+    }
     cb({ requestHeaders: h });
   });
   // Videos matching what was typed, read from YouTube's own results page (the consent cookie keeps it from asking about cookies)

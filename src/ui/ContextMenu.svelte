@@ -36,8 +36,8 @@
 <svelte:window {onkeydown} onblur={() => menu.close()} onresize={() => menu.close()} />
 
 {#if menu.open}
-  <div class="catcher" role="presentation" onmousedown={() => menu.close()} oncontextmenu={e => { e.preventDefault(); menu.close(); }}></div>
-  <div class="menu" role="menu" bind:this={el} style:left="{pos.x}px" style:top="{pos.y}px">
+  <div class="catcher" data-context-menu role="presentation" onmousedown={() => menu.close()} oncontextmenu={e => { e.preventDefault(); menu.close(); }}></div>
+  <div class="menu" data-context-menu role="menu" bind:this={el} style:left="{pos.x}px" style:top="{pos.y}px">
     {#each menu.open.items as item, i (i)}
       {#if item.header}
         <div class="head" role="presentation">{item.label}</div>
@@ -63,9 +63,9 @@
 {/if}
 
 <style>
-  .catcher { position: fixed; inset: 0; z-index: 200; }
+  .catcher { position: fixed; inset: 0; z-index: 204; }
   .menu {
-    position: fixed; z-index: 201; min-width: 210px; max-width: 280px; padding: 5px;
+    position: fixed; z-index: 205; min-width: 210px; max-width: 280px; padding: 5px;
     background: var(--bg-1); border: 1px solid var(--line-strong); box-shadow: var(--shadow-pop);
     animation: pop 110ms var(--ease);
   }

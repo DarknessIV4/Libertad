@@ -1,0 +1,1 @@
+export function startTunnel(o?: { port?: number; cert?: string | Buffer; key?: string | Buffer; allow?: (key: string, from?: string) => boolean; udp?: boolean; udpAnywhere?: boolean }): Promise<{ port: number; close: () => Promise<void> }>;

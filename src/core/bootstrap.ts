@@ -13,6 +13,18 @@ export const RELAY_ENTRY = /^relay:([0-9a-f]{64})$/i;
 export function cleanBootstrapEntry(v: string): string | null {
   const relay = RELAY_ENTRY.exec(v.trim());
   if (relay) return `relay:${relay[1]!.toLowerCase()}`;
+  // "direct:on" or "direct:PORT": connect without a server (electron/dht-direct.ts). "tracker:URL": where addresses are looked up.
+  const direct = /^direct:(on|\d{1,5})$/i.exec(v.trim());
+  if (direct) return Number(direct[1]) > 65535 || Number(direct[1]) === 0 ? null : `direct:${direct[1]!.toLowerCase()}`;
+  const tracker = /^tracker:(https?:\/\/[^\s?#@]+)$/i.exec(v.trim());
+  if (tracker) return `tracker:${tracker[1]}`;
+  // A TLS tunnel (scripts/tunnel.mjs) is a web address
+  if (/^wss?:\/\//i.test(v.trim())) {
+    try {
+      const u = new URL(v.trim());
+      return u.username || u.password || u.hash || v.trim().length > 200 ? null : u.href.replace(/\/$/, '');
+    } catch { return null; }
+  }
   const t = v.trim().replace(/^[a-z]+:\/\//i, '');
   const at = t.lastIndexOf(':');
   if (at < 1) return null;

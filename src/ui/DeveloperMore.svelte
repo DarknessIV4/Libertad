@@ -47,6 +47,13 @@
   let ytLink = $state('');
   let ytRun = $state<{ id: string; start: number; key: number } | null>(null);
   let ytKey = 0;
+  // What the player is told about the browser, and which codecs it may pick (see electron/yt-compat.ts); applied when the player loads
+  type YtCompatState = NonNullable<Awaited<ReturnType<NonNullable<NonNullable<typeof desktop>['youtubeCompat']>>>>;
+  let ytCompat = $state<YtCompatState | null>(null);
+  onMount(() => { void desktop?.youtubeCompat?.().then(c => { ytCompat = c; }).catch(() => { /* an older main process */ }); });
+  async function setYtCompat(next: { identity?: 'chrome' | 'firefox' | 'off'; codecs?: 'h264' | 'no-av1' | 'off' }) {
+    try { if (desktop?.youtubeSetCompat) ytCompat = await desktop.youtubeSetCompat(next); } catch (e) { say(clean(e)); }
+  }
   function startYt() {
     const v = youtubeVideo(ytLink.trim()) ?? (/^[A-Za-z0-9_-]{11}$/.test(ytLink.trim()) ? { id: ytLink.trim(), start: 0 } : null);
     if (!v) { say('That is not a YouTube link or video id.'); return; }
@@ -115,7 +122,7 @@
       const res = await desktop!.net.setPort(r.id, String(n));
       if (!res.ok) { portMsg = res.error ?? 'The port was not saved.'; portText[r.id] = String(r.port); }
       else {
-        portMsg = `Saved ${res.port}. ${fwSay(res.firewall ?? 'ok')}`;
+        portMsg = `Saved ${res.port}.${res.firewall ? ` ${fwSay(res.firewall)}` : ''}`;
         if (res.port !== r.port && r.bound) portRestart = true;
       }
     } catch (e) { portMsg = clean(e); } finally { portBusy = ''; await readPorts(); }
@@ -374,6 +381,19 @@
   <button class="btn" disabled={!ytLink.trim()} onclick={startYt}>Test YouTube</button>
   <Help>Plays the link here the way a party plays it (same player, same address options, same handshake), on this computer only. Nobody is told and nothing is shared. Under the picture: what the player reports, what the video inside it is really doing (clock, buffer, decoded pictures, brightness), the failed requests to YouTube's video servers, and buttons to jump to 1:30 or 4:00, reload, or switch between youtube.com and youtube-nocookie.com. A video that stalls or goes black says so in the line under the picture.</Help>
 </div>
+{#if ytCompat}
+  <div class="row">
+    <label for="yt-identity">Player says it is</label>
+    <select id="yt-identity" value={ytCompat.identity} onchange={e => setYtCompat({ identity: e.currentTarget.value as 'chrome' | 'firefox' | 'off' })}>
+      <option value="chrome">Google Chrome</option><option value="firefox">Firefox</option><option value="off">As Electron is</option>
+    </select>
+    <label for="yt-codecs">Video codecs</label>
+    <select id="yt-codecs" value={ytCompat.codecs} onchange={e => setYtCompat({ codecs: e.currentTarget.value as 'h264' | 'no-av1' | 'off' })}>
+      <option value="h264">H.264 only</option><option value="no-av1">No AV1</option><option value="off">The player's choice</option>
+    </select>
+    <Help>For a video that freezes and goes black a minute in. Google Chrome (the default) gives the player the browser name, client hints and window.chrome that Chrome has, which Electron lacks; Firefox is the other way to ask and is less likely to be believed (the engine is still Chromium). H.264 only keeps the player from VP9 and AV1, the codecs a decoder most often fails on when the stream changes (it caps the picture at 1080p). Both apply the next time the player loads: use Reload in the test, or start the video again. If a video still fails, the party's player tries the other address and the other browser by itself.</Help>
+  </div>
+{/if}
 {#if ytRun}{#key ytRun.key}<YouTubeTestPreview id={ytRun.id} start={ytRun.start} onclose={() => (ytRun = null)} />{/key}{/if}
 
 {#if dev.fileTest}

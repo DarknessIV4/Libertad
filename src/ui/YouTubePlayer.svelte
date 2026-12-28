@@ -342,6 +342,7 @@
       aspectKnown = false;
       reloads = 0;
       pictureFixes = 0; lastFixAt = 0; holdQuality = false; otherHost = false;
+      try { void desktop?.youtubeCompatTry?.(null); } catch { /* the settings' own identity again */ }
       resetPictureWatch();
       srcStartMs = startMs;
       src = buildSrc(id, startMs, now.playing);
@@ -484,7 +485,11 @@
   const PICTURE_EVERY_MS = 2000;
   const FROZEN_AFTER_MS = 5000, DARK_AFTER_MS = 10000, HIDDEN_AFTER_MS = 4000;
   const STALLED_AFTER_MS = 6000;
-  const MAX_PICTURE_FIXES = 3;
+  // Each reload asks again, and what decides whether a stream goes on is partly chance: so there are several, alternating the address
+  // and (from the third) the browser the player is told it runs in
+  const MAX_PICTURE_FIXES = 5;
+  // Streams refused by the video servers: the picture is given up on sooner, and the gentle fix (drawing again) is skipped
+  const NET_FAST_MS = 2000;
   const HOLD_QUALITY = 'hd720';
   let pictureTimer: number | null = null;
   let pictureBusy = false;
@@ -523,9 +528,12 @@
       const was = { frames: seenFrames, time: seenTime };
       seenFrames = p.frames ?? -1;
       seenTime = p.time;
-      const lost = (stalledAt && now - stalledAt >= STALLED_AFTER_MS) ? 'the clock stopped (picture and sound with it)'
+      // Refused or failed requests to the video servers in the last seconds, while nothing moves: the stream was cut, no need to wait long
+      const refused = (p.netErrors ?? 0) >= 2;
+      const stalledMs = refused ? NET_FAST_MS : STALLED_AFTER_MS;
+      const lost = (stalledAt && now - stalledAt >= stalledMs) ? (refused ? 'the video servers refused the stream and the clock stopped' : 'the clock stopped (picture and sound with it)')
         : (pausedSince && now - pausedSince >= STALLED_AFTER_MS) ? 'the player paused itself'
-        : (frozenSince && now - frozenSince >= FROZEN_AFTER_MS) ? 'no new pictures while the clock runs'
+        : (frozenSince && now - frozenSince >= (refused ? NET_FAST_MS : FROZEN_AFTER_MS)) ? (refused ? 'the video servers refused the stream, no new pictures' : 'no new pictures while the clock runs')
         : (darkSince && now - darkSince >= DARK_AFTER_MS) ? 'the picture is black'
         : (hiddenSince && now - hiddenSince >= HIDDEN_AFTER_MS) ? 'the page hides the video'
         : '';
@@ -533,21 +541,31 @@
       // The same trouble is not fixed again before the last fix had time to work
       if (now - lastFixAt < 8000) return;
       const detail = `${lost} at ${p.time.toFixed(1)}s (frames ${was.frames}->${p.frames}, dropped ${p.dropped}, brightness ${p.luma?.toFixed?.(1)}, buffered to ${p.buffered?.toFixed?.(1)}s, paused ${p.paused}, `
-        + `${p.width}x${p.height}, quality ${p.quality || '?'}, ready ${p.ready}, error ${p.error}, shown ${p.shown})`;
+        + `${p.width}x${p.height}, quality ${p.quality || '?'}, ready ${p.ready}, error ${p.error}, shown ${p.shown}, refused requests ${p.netErrors ?? 0})`;
       if (pictureFixes >= MAX_PICTURE_FIXES) { if (pictureFixes === MAX_PICTURE_FIXES) { pictureFixes++; pictureLog(`${detail}; no fixes left for this video`); } return; }
       pictureFixes++;
       lastFixAt = now;
       resetPictureWatch();
-      if (pictureFixes === 1) {
+      if (pictureFixes === 1 && !refused) {
         pictureLog(`${detail}; fix 1: drawing it again`);
         const to = Math.round(tracker.position() * 1000);
         tracker.seek(to);
         command('seekTo', [to / 1000, true]);
         command('playVideo');
       } else {
-        holdQuality = pictureFixes >= 3;
+        holdQuality = pictureFixes >= 2;
         otherHost = !otherHost;
-        pictureLog(`${detail}; fix ${pictureFixes}: loading the player again from the ${otherHost ? 'other' : 'usual'} YouTube address${holdQuality ? ', quality held at 720p' : ''}`);
+        // From the third try on the player is also told it runs in the other browser (Chrome, then Firefox, and so on), for this video only
+        let who = '';
+        if (pictureFixes >= 3 && typeof desktop?.youtubeCompat === 'function' && typeof desktop?.youtubeCompatTry === 'function') {
+          try {
+            const cur = (await desktop.youtubeCompat()).identity;
+            const base = cur === 'firefox' ? 'chrome' : 'firefox';
+            who = pictureFixes % 2 === 1 ? base : (cur === 'off' ? 'chrome' : cur);
+            await desktop.youtubeCompatTry(who as 'chrome' | 'firefox');
+          } catch { who = ''; }
+        }
+        pictureLog(`${detail}; fix ${pictureFixes}: loading the player again from the ${otherHost ? 'other' : 'usual'} YouTube address${holdQuality ? ', quality held at 720p' : ''}${who ? `, as ${who}` : ''}`);
         if (!currentVideoId) return;
         const where = watchTogether.expectedPlayback();
         resetConnection();

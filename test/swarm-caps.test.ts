@@ -9,14 +9,14 @@ test('old viewers and old sharers read each other: missing fields mean legacy', 
   assert.deepEqual(parseCaps(undefined), LEGACY);
   assert.deepEqual(parseCaps(''), LEGACY);
   assert.deepEqual(parseCaps('not json'), LEGACY);
-  assert.deepEqual(parseCaps('{"raw":1}'), { raw: true, enc: [], swarm: false, consent: false, v: 0, small: false, dec: [] });
+  assert.deepEqual(parseCaps('{"raw":1}'), { raw: true, enc: [], swarm: false, consent: false, v: 0, small: false, dec: [], point: false });
   // what an old sharer does with the new text: it only reads raw
   assert.equal(JSON.parse(encodeCaps({ raw: true, enc: ['av1'], swarm: true }))?.raw === 1, true);
 });
 
 test('capabilities round trip, and junk inside them is dropped', () => {
   const c = parseCaps(encodeCaps({ enc: ['av1', 'h264'], swarm: true, consent: true }));
-  assert.deepEqual(c, { raw: false, enc: ['av1', 'h264'], swarm: true, consent: true, v: 1, small: false, dec: [] });
+  assert.deepEqual(c, { raw: false, enc: ['av1', 'h264'], swarm: true, consent: true, v: 1, small: false, dec: [], point: false });
   // consent without being able to take part means nothing
   assert.equal(parseCaps('{"v":1,"enc":[],"swarm":0,"consent":1}').consent, false);
   assert.deepEqual(parseCaps('{"v":1,"enc":["av1","evil",7,"av1"],"swarm":1}').enc, ['av1']);

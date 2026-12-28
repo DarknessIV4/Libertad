@@ -8,6 +8,8 @@
 import { MumbleClient, type User, type Channel } from '../core/client.ts';
 import { createCodec } from '../core/proto.ts';
 import { SHARE_DATA_ID } from '../core/share-signal.ts';
+import { DRAW_DATA_ID } from '../core/draw-signal.ts';
+import { drawRoom } from './draw-room.svelte.ts';
 import { WATCH_DATA_ID } from '../core/watch-together.ts';
 import { SIGNAL_CHANNEL, MAX_SIGNAL, type P2pGroupCall, type SignalChannel } from '../core/p2p-wire.ts';
 import { Session } from './session.svelte.ts';
@@ -45,7 +47,7 @@ class GroupClient extends MumbleClient {
 
   override sendPluginData(receivers: number[], dataId: string, data: Uint8Array): void {
     // Anything else a server session talks about (picture previews, files) is not part of a call
-    const channel: SignalChannel | 0 = dataId === SHARE_DATA_ID ? SIGNAL_CHANNEL.share : dataId === WATCH_DATA_ID ? SIGNAL_CHANNEL.watch : 0;
+    const channel: SignalChannel | 0 = dataId === SHARE_DATA_ID ? SIGNAL_CHANNEL.share : dataId === WATCH_DATA_ID ? SIGNAL_CHANNEL.watch : dataId === DRAW_DATA_ID ? SIGNAL_CHANNEL.draw : 0;
     if (!channel || data.length > MAX_SIGNAL) return;
     for (const r of new Set(receivers)) {
       if (r === this.session || !this.users.has(r)) continue;
@@ -139,6 +141,7 @@ class GroupMedia {
     this.me = -1;
     share.closed(s);
     watchTogether.closed(s);
+    drawRoom.closed(s);
     if (watchTogether.callSession === s) watchTogether.callSession = null;
     s.client = null;
     s.status = 'idle';
@@ -150,6 +153,7 @@ class GroupMedia {
     const from = sessionOf(id);
     if (!s || !this.client?.users.has(from)) return;
     if (channel === SIGNAL_CHANNEL.share) void share.receive(s, from, SHARE_DATA_ID, packet);
+    else if (channel === SIGNAL_CHANNEL.draw) { drawRoom.fast.add(s); drawRoom.receive(s, from, DRAW_DATA_ID, packet); }
     else if (channel === SIGNAL_CHANNEL.watch) void watchTogether.receive(s, from, WATCH_DATA_ID, packet);
   }
 

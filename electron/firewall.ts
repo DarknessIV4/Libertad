@@ -25,7 +25,7 @@ import {
 import { readPort } from './port-state.ts';
 const LOW = 49152, HIGH = 65000;
 
-interface NetFile { port?: number; ports?: Partial<Record<PortId, number>>; granted?: string[]; done?: string; declined?: string }
+interface NetFile { direct?: boolean; port?: number; ports?: Partial<Record<PortId, number>>; granted?: string[]; done?: string; declined?: string }
 export type FirewallResult = 'ok' | 'cancelled' | 'failed' | 'unsupported';
 
 const file = () => path.join(app.getPath('userData'), 'net.json');
@@ -52,6 +52,9 @@ export function portFree(port: number, protos: ('udp' | 'tcp')[] = ['udp']): Pro
 const cfg: Partial<Record<PortId, number>> = {};
 const using: Partial<Record<PortId, number>> = {};
 let assigning: Promise<void> | null = null;
+// "Connect without a server" is on: only then is its port opened. Saved, so that the start-up check knows it before the page does.
+let directOn = false;
+const unused = (d: PortDef) => d.id === 'direct' && !directOn;
 const rand = () => LOW + Math.floor(Math.random() * (HIGH - LOW));
 
 // Every port gets its number once: the saved one, or the fixed one, or a free random one that is saved. A saved port that is taken
@@ -59,13 +62,15 @@ const rand = () => LOW + Math.floor(Math.random() * (HIGH - LOW));
 export function assignPorts(): Promise<void> {
   return (assigning ??= (async () => {
     const n = await readNet();
+    directOn = !!n.direct;
     const saved: Partial<Record<PortId, number>> = { ...(n.ports ?? {}) };
     if (!saved.friends && n.port) saved.friends = n.port; // saved by the first version, which kept only this one
     let changed = false;
     for (const d of PORT_DEFS) {
       if (d.fixed) { cfg[d.id] = using[d.id] = d.fixed; continue; }
       const sv = saved[d.id] ?? 0;
-      const want = sv >= 1024 && sv <= 65535 && !Object.values(cfg).includes(sv) ? sv : 0;
+      const kept = sv >= 1024 && sv <= 65535 ? sv : d.initial ?? 0;
+      const want = kept && !Object.values(cfg).includes(kept) ? kept : 0;
       if (want) { cfg[d.id] = want; using[d.id] = want; continue; }
       // Nothing (valid) saved: a free random port, saved at once
       for (let i = 0; i < 30; i++) {
@@ -137,10 +142,10 @@ export function neededRules(): Rule[] {
   return uniqueRules(out);
 }
 // The saved port, and the one this copy really uses when that is another
-const rulesOf = (d: PortDef): Rule[] => d.scope === 'local' ? []
+const rulesOf = (d: PortDef): Rule[] => d.scope === 'local' || unused(d) ? []
   : [...new Set([cfg[d.id], using[d.id]].filter((x): x is number => !!x))].flatMap(port => d.protos.map(proto => ({ proto, port })));
 // What the start-up prompt is about: the saved ports only (the other ones change with every second copy and would ask each time)
-const savedRules = (): Rule[] => uniqueRules(PORT_DEFS.flatMap(d => d.scope === 'local' || !cfg[d.id] ? [] : d.protos.map(proto => ({ proto, port: cfg[d.id]! }))));
+const savedRules = (): Rule[] => uniqueRules(PORT_DEFS.flatMap(d => d.scope === 'local' || unused(d) || !cfg[d.id] ? [] : d.protos.map(proto => ({ proto, port: cfg[d.id]! }))));
 
 async function applyWindows(rules: Rule[]): Promise<FirewallResult> {
   const script = path.join(os.tmpdir(), `libertad-firewall-${process.pid}.cmd`);
@@ -239,8 +244,9 @@ export async function portRows(): Promise<PortRow[]> {
     // A running part is judged by the port it really has
     const rs = (live.bound && live.bound !== port ? d.protos.map(proto => ({ proto, port: live.bound })) : rulesOf(d).filter(r => r.port === port)).map(r => states.get(ruleKey(r)) ?? 'unknown');
     const firewall: FirewallState = d.scope === 'local' ? 'local'
-      : rs.includes('not-allowed') ? 'not-allowed' : rs.includes('unknown') ? 'unknown' : rs.every(x => x === 'none') && rs.length ? 'none' : 'allowed';
-    const idleNote = d.id === 'friends' || d.id === 'devices' ? 'Not running: the friend network is off or has no friends or linked devices yet.'
+      : unused(d) ? 'none' : rs.includes('not-allowed') ? 'not-allowed' : rs.includes('unknown') ? 'unknown' : rs.every(x => x === 'none') && rs.length ? 'none' : 'allowed';
+    const idleNote = d.id === 'direct' ? (directOn ? 'Not running: it listens while the friend network is online.' : 'Off. Turn on "Connect without a server" in Settings > Networking.')
+      : d.id === 'friends' || d.id === 'devices' ? 'Not running: the friend network is off or has no friends or linked devices yet.'
       : d.id === 'pair' ? 'Opens while a pairing code is showing.' : d.id.startsWith('torrent') ? 'Opens when a torrent is played, and closes a minute after.' : undefined;
     const st = portStatus({ scope: d.scope, port, bound: live.bound, firewall, reachable: live.reachable, starting: live.starting, busy: !!inUse && inUse !== port, unverified: ufwUnverified && firewall === 'allowed', idleNote });
     return { id: d.id, label: d.label, protos: d.protos, scope: d.scope, editable: d.editable, purpose: d.purpose, port, bound: live.bound, firewall, status: st.status, note: st.note };
@@ -264,7 +270,7 @@ export async function setPort(id: string, text: string): Promise<{ ok: boolean; 
   await writeNet({ ...f, ports: { ...(f.ports ?? {}), [d.id]: n } });
   // The new port is asked for at once (the system's permission prompt); the old one is closed with it
   // (when it is refused nothing changes in the firewall, but the port stays saved: Grant permission asks again)
-  return { ok: true, firewall: await grantRules(rulesOf(d)), port: n };
+  return { ok: true, firewall: unused(d) ? undefined : await grantRules(rulesOf(d)), port: n };
 }
 
 // The Check Access button. Linux with ufw: one password prompt, then `ufw status verbose` is read as root, so the statuses are the real
@@ -307,7 +313,12 @@ export async function firewallInfo(): Promise<{ supported: boolean; platform: st
 
 // Every start: if the ports the app needs are not all granted yet (the first start, or a port changed), the system asks for all of
 // them at once. Said no: it is not asked again until the ports change (the button in Settings > Developer asks whenever wanted).
-export async function ensureFirewallAtStart(): Promise<void> {
+// One at a time, so that two askers never show two password prompts for the same ports
+let asking: Promise<void> = Promise.resolve();
+export function ensureFirewallAtStart(): Promise<void> {
+  return (asking = asking.then(askForSaved, askForSaved));
+}
+async function askForSaved(): Promise<void> {
   await assignPorts();
   if (!(await firewallSupported())) return;
   const n = await readNet();
@@ -315,6 +326,17 @@ export async function ensureFirewallAtStart(): Promise<void> {
   if (n.done === key || n.declined === key) return;
   const r = await grantRules(savedRules());
   if (r === 'cancelled' || r === 'failed') await writeNet({ ...(await readNet()), declined: key });
+}
+
+// The checkbox in Networking was changed: the port is asked for like the others when it is turned on, and closed when it is off
+export async function setDirectWanted(on: boolean): Promise<void> {
+  await assignPorts();
+  if (on === directOn) return;
+  directOn = on;
+  cache = null;
+  // Turning it on again asks again, also when it was refused before
+  await writeNet({ ...(await readNet()), direct: on, declined: undefined });
+  await ensureFirewallAtStart();
 }
 
 // Once, when the network is up, friends are saved, nobody shows online and the node says it is firewalled: offers to open the ports

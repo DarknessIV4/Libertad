@@ -13,7 +13,7 @@
 
   // The middle of a group, laid out like a server's chat: the header, the people of the call across the top, the messages, the box to write in
   // docked: the chat sits on the right (see GroupChatPanel); this is then the people of the call alone, filling the middle
-  let { group, showMenu, onmenu, onpanel, docked = false }: { group: P2pSavedGroup; showMenu: boolean; onmenu: () => void; onpanel: () => void; docked?: boolean } = $props();
+  let { group, showMenu, onmenu, onpanel, docked = false, callTimer = false }: { group: P2pSavedGroup; showMenu: boolean; onmenu: () => void; onpanel: () => void; docked?: boolean; callTimer?: boolean } = $props();
 
   // What is on screen is seen: the messages that came in while it was are marked read
   $effect(() => {
@@ -41,7 +41,7 @@
   </header>
   {/if}
 
-  <GroupStage {group} fill={docked} onmembers={showMenu ? onpanel : undefined} />
+  <GroupStage {group} {callTimer} fill={docked} onmembers={showMenu ? onpanel : undefined} />
 
   {#if !docked}
   <div class="logbox">

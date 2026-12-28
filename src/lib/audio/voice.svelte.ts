@@ -1,4 +1,6 @@
 import { WasmEncoder, WasmDecoder, type Opus } from './opus-wasm.ts';
+import { musicGain, MUSIC_DEFAULT } from './music-gain.ts';
+import { AutoLevel } from './auto-level.ts';
 import { loadOpus } from './opus-load.ts';
 // The engines (worklet sources, wasm glue) load when voice first needs one, not when the app starts
 import type { NoiseEngine, NoiseNode } from './noise.ts';
@@ -169,6 +171,7 @@ class VoiceEngine {
   // Watching the microphone: some Windows drivers stop delivering sound without telling anyone, and
   // only start again when another program (a voice chat in Discord, say) opens the device
   private lastFrameAt = 0;        // when the capture worklet last delivered a frame
+  private autoLevel = new AutoLevel();
   private inputOpenedAt = 0;      // when the microphone was last opened
   private zeroFrames = 0;         // frames of exact digital silence in a row
   private watchdog: ReturnType<typeof setInterval> | null = null;
@@ -443,7 +446,7 @@ class VoiceEngine {
         deviceId: deviceId ? { exact: deviceId } : undefined,
         echoCancellation: s.echoCancellation,
         noiseSuppression: false,
-        autoGainControl: s.autoGainControl,
+        autoGainControl: false,   // ours instead (auto-level.ts)
         channelCount: 1,
         sampleRate: SAMPLE_RATE
       }
@@ -470,6 +473,7 @@ class VoiceEngine {
     this.error = '';
     this.inputOpenedAt = this.lastFrameAt = performance.now();
     this.zeroFrames = 0;
+    this.autoLevel.reset();
     this.source = ctx.createMediaStreamSource(this.stream);
     // A second, independent listener on the microphone for the meter: it keeps working when the
     // capture worklet or the noise engine does not deliver
@@ -665,6 +669,9 @@ class VoiceEngine {
     this.unsubscribe = [];
     this.client = null;
     this.target = 0;
+    this.board.length = 0;
+    this.directAt.clear();
+    this.boardKeys.clear();
     for (const s of [...this.decoders.keys()]) this.dropSession(s);
     this.playback?.port.postMessage({ clear: true });
     this.talking = {};
@@ -715,7 +722,63 @@ class VoiceEngine {
     this.encoder = encoder;
   }
 
-  private canTalk(): boolean {
+  // The soundboard on a server: a person has one voice stream there, so its sound is mixed into mine (10 ms pieces, a short queue)
+  private board: Float32Array[] = [];
+  mixBoard(frame: Float32Array): void {
+    if (!this.client || this.call) return;
+    this.board.push(frame);
+    if (this.board.length > 8) this.board.shift();
+  }
+
+  // My voice without the soundboard, for those who get my sound apart (server-board.svelte.ts). Encoded only while it plays.
+  private boardVoice: ((frame: number, last: boolean, opus: Uint8Array) => void) | null = null;
+  private boardLive: () => boolean = () => false;
+  private boardEncoder: AudioEncoder | WasmEncoder | null = null;
+  private boardOpen = false;
+  private boardFrame = 0;
+  private boardTime = 0;
+
+  setBoardVoice(send: ((frame: number, last: boolean, opus: Uint8Array) => void) | null, live: () => boolean): void {
+    this.boardVoice = send;
+    this.boardLive = live;
+    if (send) return;
+    try { this.boardEncoder?.close(); } catch { /* closed */ }
+    this.boardEncoder = null;
+    this.boardOpen = false;
+  }
+
+  private cleanVoice(frame: Float32Array<ArrayBuffer>, wanted: boolean): void {
+    const out = (opus: Uint8Array, last = false) => {
+      this.boardVoice?.(this.boardFrame, last, opus);
+      this.boardFrame += this.settings.frameMs / 10;
+    };
+    // A whisper is for its target only, so it never goes over the direct links
+    if (!wanted || this.target !== 0 || !this.boardLive()) {
+      const e = this.boardEncoder;
+      if (this.boardOpen && e) { this.boardOpen = false; e.flush().then(() => out(new Uint8Array(0), true)).catch(() => {}); }
+      return;
+    }
+    if (!this.boardEncoder || this.boardEncoder.state !== 'configured') {
+      if (this.opus) this.boardEncoder = new WasmEncoder(this.opus, this.allowedBitrate(), this.settings.frameMs, p => out(p));
+      else {
+        const e = new AudioEncoder({
+          output: chunk => { const b = new Uint8Array(chunk.byteLength); chunk.copyTo(b); out(b); },
+          error: () => {}
+        });
+        e.configure(this.encoderConfig());
+        this.boardEncoder = e;
+      }
+    }
+    this.boardOpen = true;
+    const e = this.boardEncoder;
+    if (e instanceof WasmEncoder) { e.push(frame); return; }
+    const data = new AudioData({ format: 'f32-planar', sampleRate: SAMPLE_RATE, numberOfFrames: FRAME, numberOfChannels: 1, timestamp: this.boardTime, data: frame });
+    this.boardTime += 10000;
+    e.encode(data);
+    data.close();
+  }
+
+  canTalk(): boolean {
     if (this.call) return !this.call.muted && !this.call.deafened;
     const self = this.client?.self;
     return !!self && this.client!.synced && !self.selfMute && !self.mute && !self.suppress && !self.selfDeaf && !self.deaf;
@@ -746,6 +809,8 @@ class VoiceEngine {
     this.lastFrameAt = performance.now();
     this.frameCount++;
     this.zeroFrames = rms === 0 ? this.zeroFrames + 1 : 0;
+    // Before the level is read, so the meter and voice activity see what is sent
+    if (this.settings.autoGainControl) rms = this.autoLevel.process(frame, rms, this.settings.inputGain);
     const db = rms > 0 ? 20 * Math.log10(rms) : -100;
     this.levelRaw = Math.max(-100, db);
     const now = performance.now();
@@ -781,9 +846,20 @@ class VoiceEngine {
       this.lastMutedReminder = now;
       this.onTalkingWhileMuted?.();
     }
+    // Soundboard sound goes out whatever the voice gate or push to talk say (not while muted: the server drops a muted person's audio).
+    // While only it is sounding, the microphone is left out of what is sent.
+    const music = this.call ? undefined : this.board.shift();
+    const voiceWanted = wanted;
+    if (this.boardVoice && !this.call) this.cleanVoice(frame.slice(), voiceWanted && this.canTalk());
+    if (music) {
+      if (!voiceWanted) frame.fill(0);
+      for (let i = 0; i < frame.length; i++) frame[i] = Math.max(-1, Math.min(1, frame[i] + music[i]));
+      wanted = true;
+    }
     wanted &&= this.canTalk() && !!this.encoder && this.encoder.state === 'configured';
 
-    const lead = s.mode === 'vad' && s.detector !== 'gate';
+    const lead = s.mode === 'vad' && s.detector !== 'gate' && !music;
+    if (music) this.preroll.length = 0;
     if (wanted && !this.open) {
       this.open = true;
       this.transmitting = true;
@@ -882,7 +958,38 @@ class VoiceEngine {
 
   private receive(raw: Uint8Array): void {
     const p = decodeVoice(raw);
-    if (p) this.play(p);
+    // While a direct link brings this person's sound apart, the server's mix of it is not played too (whispers still are)
+    if (p && !(p.target === 0 && performance.now() - (this.directAt.get(p.session) ?? -1e9) < 600)) this.play(p);
+  }
+
+  // A server user's sound over a direct link: voice and effects follow their own levels, the music has its own
+  private directAt = new Map<number, number>();
+  private boardKeys = new Map<number, string>();
+  private directTalk = new Map<number, ReturnType<typeof setTimeout>>();
+  private static readonly BOARD_SESSION = 0x20000000;
+
+  receiveBoard(user: { session: number; hash: string; name: string }, kind: number, frame: number, last: boolean, opus: Uint8Array): void {
+    if (this.call) return;
+    const id = user.session;
+    this.directAt.set(id, performance.now());
+    const session = VoiceEngine.BOARD_SESSION + kind * 0x100000 + id;
+    const key = userKey(user);
+    this.boardKeys.set(session, ['', 'music:', 'fx:'][kind] + key);
+    this.play({ session, target: 0, frame, opus, last });
+    if (kind !== 0 || this.settings.localMutes[key]) return;
+    this.talking[id] = true;
+    clearTimeout(this.directTalk.get(id));
+    this.directTalk.set(id, setTimeout(() => { delete this.talking[id]; }, 400));
+  }
+
+  setServerMusicVolume(user: { session: number; hash: string; name: string }, volume: number): void {
+    const hash = `music:${userKey(user)}`;
+    this.setUserVolume({ session: VoiceEngine.BOARD_SESSION + 0x100000 + user.session, hash, name: hash }, volume, musicGain(volume));
+    if (volume > 0 && this.settings.localMutes[hash]) this.setServerMusicMute(user, false);
+  }
+  setServerMusicMute(user: { session: number; hash: string; name: string }, muted: boolean): void {
+    const hash = `music:${userKey(user)}`;
+    this.setLocalMute({ session: VoiceEngine.BOARD_SESSION + 0x100000 + user.session, hash, name: hash }, muted);
   }
 
   // ─── Calls with friends ─────────────────────────────────────────────────────
@@ -893,6 +1000,14 @@ class VoiceEngine {
   // A group call's members are sessions above CALL_SESSION: CALL_SESSION + 1 + the member's number in the roster. Their volume and
   // local mute are kept under the member's key (setGroupMembers), as friends' are under their hash.
   static groupSession = (id: number) => VoiceEngine.CALL_SESSION + 1 + id;
+  // A member's music (the soundboard) is a stream of its own beside their voice: its own decoder, and its own volume and mute that follow
+  // `music:` + their key, so nothing of their voice (or of my mute of them) touches it
+  static musicSession = (id: number) => VoiceEngine.CALL_SESSION + 1 + 0x1000 + id;
+  // A member's sound effects are a third stream beside their voice and their music: its own decoder, and its own volume and mute that follow
+  // `fx:` + their key (kept between runs of the app like the others), so a person's effects are as loud as I set them for every effect they play
+  static fxSession = (id: number) => VoiceEngine.CALL_SESSION + 1 + 0x2000 + id;
+  // Every member's effects are muted for me (the Effects menu's speaker button); set by the soundboard, kept by it between runs
+  fxMuteAll = false;
   private groupKeys = new Map<number, string>();
   // A session that has been silent this long gives up its decoder, so at most a few are alive at once
   private static readonly IDLE_MS = 5000;
@@ -958,9 +1073,9 @@ class VoiceEngine {
   }
 
   // A member of a group call, by their number in the roster
-  receiveGroup(memberId: number, frame: number, last: boolean, opus: Uint8Array): void {
+  receiveGroup(memberId: number, frame: number, last: boolean, opus: Uint8Array, music = false, fx = false): void {
     if (!this.call) return;
-    const session = VoiceEngine.groupSession(memberId);
+    const session = fx ? VoiceEngine.fxSession(memberId) : music ? VoiceEngine.musicSession(memberId) : VoiceEngine.groupSession(memberId);
     this.play({ session, target: 0, frame, opus, last });
   }
 
@@ -973,9 +1088,31 @@ class VoiceEngine {
   setMemberVolume(id: number, key: string, volume: number): void { this.setUserVolume({ session: VoiceEngine.groupSession(id), hash: key, name: key }, volume); }
   setMemberMute(id: number, key: string, muted: boolean): void { this.setLocalMute({ session: VoiceEngine.groupSession(id), hash: key, name: key }, muted); }
 
+  // The same for a member's music: what I hear of it, apart from their voice
+  memberMusicVolume = (key: string): number => this.settings.userVolumes[`music:${key}`] ?? MUSIC_DEFAULT;
+  memberMusicMuted = (key: string): boolean => !!this.settings.localMutes[`music:${key}`];
+  setMemberMusicVolume(id: number, key: string, volume: number): void {
+    const hash = `music:${key}`;
+    this.setUserVolume({ session: VoiceEngine.musicSession(id), hash, name: hash }, volume, musicGain(volume));
+    // Moving the slider up from nothing lifts my mute of it, as on any volume control
+    if (volume > 0 && this.memberMusicMuted(key)) this.setMemberMusicMute(id, key, false);
+  }
+  setMemberMusicMute(id: number, key: string, muted: boolean): void { const hash = `music:${key}`; this.setLocalMute({ session: VoiceEngine.musicSession(id), hash, name: hash }, muted); }
+
+  // The same for a member's sound effects: what I hear of the effects they play, apart from their voice and their music
+  memberFxVolume = (key: string): number => this.settings.userVolumes[`fx:${key}`] ?? 1;
+  memberFxMuted = (key: string): boolean => !!this.settings.localMutes[`fx:${key}`];
+  setMemberFxVolume(id: number, key: string, volume: number): void {
+    const hash = `fx:${key}`;
+    this.setUserVolume({ session: VoiceEngine.fxSession(id), hash, name: hash }, volume, musicGain(volume));
+    if (volume > 0 && this.memberFxMuted(key)) this.setMemberFxMute(id, key, false);
+  }
+  setMemberFxMute(id: number, key: string, muted: boolean): void { const hash = `fx:${key}`; this.setLocalMute({ session: VoiceEngine.fxSession(id), hash, name: hash }, muted); }
+
   // Who the group's members are (number and call key): a member who left loses their decoder, and volumes follow the key
   setGroupMembers(members: { id: number; key: string }[]): void {
-    const now = new Map(members.map(m => [VoiceEngine.groupSession(m.id), m.key]));
+    const now = new Map<number, string>();
+    for (const m of members) { now.set(VoiceEngine.groupSession(m.id), m.key); now.set(VoiceEngine.musicSession(m.id), `music:${m.key}`); now.set(VoiceEngine.fxSession(m.id), `fx:${m.key}`); }
     for (const session of [...this.groupKeys.keys()]) if (!now.has(session)) this.dropSession(session);
     this.groupKeys = now;
   }
@@ -991,9 +1128,10 @@ class VoiceEngine {
     const isCall = p.session >= VoiceEngine.CALL_SESSION;
     if (!this.ctx || !this.playback || (isCall ? !this.call || this.call.deafened : self?.selfDeaf || self?.deaf)) return;
     const user = isCall ? undefined : this.client?.users.get(p.session);
-    const memberKey = this.groupKeys.get(p.session);
+    const memberKey = this.groupKeys.get(p.session) ?? this.boardKeys.get(p.session);
     if (user && this.settings.localMutes[userKey(user)]) return;
     if (memberKey && this.settings.localMutes[memberKey]) return;
+    if (memberKey?.startsWith('fx:') && this.fxMuteAll) return;
 
     let d = this.decoders.get(p.session);
     if (!d) {
@@ -1010,7 +1148,10 @@ class VoiceEngine {
       d = { decoder, lastFrame: -1, lastAt: 0, timer: null };
       this.decoders.set(session, d);
       if (user) this.setSessionGain(session, this.settings.userVolumes[userKey(user)] ?? 1);
-      else if (memberKey) this.setSessionGain(session, this.settings.userVolumes[memberKey] ?? 1);
+      else if (memberKey) {
+        const v = this.settings.userVolumes[memberKey] ?? (memberKey.startsWith('music:') ? MUSIC_DEFAULT : 1);
+        this.setSessionGain(session, memberKey.startsWith('music:') || memberKey.startsWith('fx:') ? musicGain(v) : v);
+      }
     }
     const now = performance.now();
     // A packet that comes after a later one (over UDP, or a second path during a change of relay) or twice: played now it would
@@ -1069,10 +1210,13 @@ class VoiceEngine {
     this.playback?.port.postMessage({ session, gain });
   }
 
-  setUserVolume(user: { session: number; hash: string; name: string }, volume: number): void {
+  // `gain` is what is heard when it is not the stored slider position itself (the music goes through a curve)
+  setUserVolume(user: { session: number; hash: string; name: string }, volume: number, gain: number = volume): void {
     this.settings.userVolumes[userKey(user)] = volume;
     this.save();
-    this.setSessionGain(user.session, volume);
+    this.setSessionGain(user.session, gain);
+    // Their voice over a direct link follows the same level
+    if (user.session < VoiceEngine.BOARD_SESSION) this.setSessionGain(VoiceEngine.BOARD_SESSION + user.session, gain);
   }
 
   setLocalMute(user: { session: number; hash: string; name: string }, muted: boolean): void {

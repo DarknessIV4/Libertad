@@ -4,6 +4,8 @@ import { ICON_PATHS } from './icons.ts';
 import { session, sessions } from './session.svelte.ts';
 import { voice, type TransmitMode } from './audio/voice.svelte.ts';
 import { ui } from './ui.svelte.ts';
+import { p2p } from './p2p.svelte.ts';
+import { toggleMute, toggleDeafen, disconnectCall } from './shortcuts.svelte.ts';
 
 type TrayLook = 'offline' | 'idle' | 'talking' | 'muted' | 'deafened';
 
@@ -61,16 +63,18 @@ export function startTray(): void {
       const voiceSession = sessions.voiceSession;
       const connected = session.status === 'connected';
       const vSelf = voiceSession?.self;
-      const muted = !!(vSelf ? vSelf.selfMute || vSelf.mute : self?.selfMute);
-      const deafened = !!(vSelf ? vSelf.selfDeaf || vSelf.deaf : self?.selfDeaf);
-      const look: TrayLook = !connected && !voiceSession ? 'offline'
+      // A call with a friend or a group, when there is one, is the voice the tray shows
+      const peer = p2p.group?.state === 'active' || p2p.call?.state === 'active';
+      const muted = peer ? p2p.muted : !!(vSelf ? vSelf.selfMute || vSelf.mute : self?.selfMute);
+      const deafened = peer ? p2p.deafened : !!(vSelf ? vSelf.selfDeaf || vSelf.deaf : self?.selfDeaf);
+      const look: TrayLook = !connected && !voiceSession && !peer ? 'offline'
         : deafened ? 'deafened' : muted ? 'muted' : voice.transmitting ? 'talking' : 'idle';
       const server = voiceSession?.server?.label ?? session.server?.label ?? '';
       const state = { offline: 'not connected', idle: 'connected', talking: 'talking', muted: 'muted', deafened: 'deafened' }[look];
       return {
         icon: drawIcon(look),
-        tooltip: server ? `Libertad: ${state} on ${server}` : 'Libertad: not connected',
-        connected: !!(voiceSession?.status === 'connected' || connected),
+        tooltip: server ? `Libertad: ${state} on ${server}` : peer ? `Libertad: ${state} in a call` : 'Libertad: not connected',
+        connected: !!(voiceSession?.status === 'connected' || connected || peer),
         server,
         muted,
         deafened,
@@ -84,13 +88,11 @@ export function startTray(): void {
   });
 
   api.onTrayAction(action => {
-    // Tray actions apply where voice runs
-    const target = sessions.voiceSession ?? sessions.active;
-    const self = target.self;
-    if (action === 'toggle-mute' && self) target.setSelfMute(!self.selfMute);
-    else if (action === 'toggle-deafen' && self) target.setSelfDeaf(!self.selfDeaf);
+    // Tray actions apply where voice runs: a call with a friend or a group, or else a server
+    if (action === 'toggle-mute') toggleMute();
+    else if (action === 'toggle-deafen') toggleDeafen();
     else if (action.startsWith('mode:')) voice.update({ mode: action.slice(5) as TransmitMode });
     else if (action === 'settings') { ui.settingsTab = 'quick'; ui.settingsOpen = true; }
-    else if (action === 'disconnect' && target.server) sessions.close(target.server.id);
+    else if (action === 'disconnect') disconnectCall();
   });
 }

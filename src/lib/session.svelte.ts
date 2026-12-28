@@ -1,3 +1,4 @@
+import { drawRoom } from './draw-room.svelte.ts';
 import { defaultRooms } from './default-room.svelte.ts';
 import { createCodec } from '../core/proto.ts';
 import { MumbleClient, describeDenial, type Channel, type User, type TextMessage } from '../core/client.ts';
@@ -48,6 +49,9 @@ export interface ChatEntry {
   channel?: number;
   // The chat it is in
   key?: string;
+  // The author's account name, and the message this one answers
+  account?: string;
+  re?: ReplyRef;
 }
 
 // A file being read before it is announced
@@ -79,6 +83,10 @@ const MAX_LOG = 1000;
 const RETRY_MS = [300, 1000, 2000, 4000, 8000, 15000];
 // Mumble's reject types that go away by themselves: the name is still held by the dead connection (UsernameInUse) and the server is full
 const RETRY_REJECTS = new Set([5, 6]);
+import { serverBoard } from './server-board.svelte.ts';
+import { splitReply, wrapReply, type ReplyRef } from '../core/reply.ts';
+import { replies, snippetOf } from './server-reply.svelte.ts';
+import { notifications } from './notifications.svelte.ts';
 
 export class Session {
   status = $state<'idle' | 'connecting' | 'connected'>('idle');
@@ -367,6 +375,7 @@ export class Session {
     textChannels.closed(this);
     files.closed(this);
     watchTogether.closed(this);
+    drawRoom.closed(this);
     this.dropFrames();
     this.sharing = {};
     this.ownManifest = null;
@@ -457,10 +466,12 @@ export class Session {
     client.on('pluginData', (sender, dataId, data) => {
       if (!live()) return;
       share.receive(this, sender, dataId, data);
+      serverBoard.receive(this, sender, dataId, data);
       thumbs.receive(this, sender, dataId, data);
       textChannels.receive(this, sender, dataId, data);
       files.receive(this, sender, dataId, data);
       watchTogether.receive(this, sender, dataId, data);
+      drawRoom.receive(this, sender, dataId, data);
     });
     client.on('channel', ch => {
       if (live() && client.synced && !client.permissions.has(ch.id)) client.requestPermissions(ch.id);
@@ -572,7 +583,7 @@ export class Session {
       }
       this.receive(client, msg);
       if (msg.actor != null && msg.actor !== client.session) {
-        sounds.play(this.mentionsMe(msg.html) ? 'mention' : msg.channels.length || msg.trees.length ? 'message' : 'privateMessage');
+        sounds.play(this.callsMe(msg.html) ? 'mention' : msg.channels.length || msg.trees.length ? 'message' : 'privateMessage');
       }
     });
 
@@ -613,6 +624,7 @@ export class Session {
       textChannels.closed(this);
       files.closed(this);
       watchTogether.closed(this);
+    drawRoom.closed(this);
       sessions.onClosed(this);
       this.status = 'idle';
       this.error = reason === 'Disconnected' ? '' : reason;
@@ -1026,6 +1038,24 @@ export class Session {
     return !!me && mentions(html, [me.name]);
   }
 
+  // Named in it, or it answers me
+  callsMe(html: string): boolean {
+    const { re, rest } = splitReply(html);
+    return this.mentionsMe(rest) || (!!re && re.n === this.client?.self?.name);
+  }
+
+  // A reply to me goes into the bell. from: who wrote it
+  noteReply(key: string, html: string, from: string, msgId?: string): void {
+    const { re, rest } = splitReply(html);
+    const server = this.server;
+    if (!server || !re || re.n !== this.client?.self?.name) return;
+    const room = key.startsWith('ch:') ? `#${this.client.channels.get(Number(key.slice(3)))?.name || 'Root'}` : 'Direct message';
+    const text = new DOMParser().parseFromString(rest, 'text/html').body.textContent?.trim() || 'Attachment';
+    const id = msgId ?? `${Date.now()}-${nextId++}`;
+    notifications.addMention({ groupId: `server:${server.id}`, group: `${server.label} ${room}`, msgId: id, from, text, at: Date.now(), server: { id: server.id, key, ref: { n: this.client.self.name, s: re.s, i: re.i }, from: msgId } },
+      sessions.active === this && this.visibleKeys().includes(key) && document.hasFocus());
+  }
+
   // A text channel message: live, kept from earlier, or handed over by another client
   addText(m: TextMsg, self: boolean, quiet: boolean, sender: number | null = null): void {
     const client = this.client;
@@ -1033,8 +1063,8 @@ export class Session {
     const online = sender != null ? client.users.get(sender) : self ? client.self : m.k ? [...client.users.values()].find(u => u.hash === m.k) : undefined;
     this.push(`ch:${m.c}`, {
       kind: 'text', author: online ? store.displayName(online) : m.n, authorSession: online?.session ?? null, self,
-      mention: !self && this.mentionsMe(m.h), msgId: m.i, channel: m.c,
-      ...renderIncoming(m.h, store.trustedHosts)
+      mention: !self && this.callsMe(m.h), msgId: m.i, channel: m.c, account: m.n, re: splitReply(m.h).re,
+      ...renderIncoming(splitReply(m.h).rest, store.trustedHosts)
     }, { time: m.t, quiet });
   }
 
@@ -1046,7 +1076,8 @@ export class Session {
 
   // The text of a message that holds nothing but text, for the edit box; null when it holds a picture, GIF, video, audio or a file
   editableText(e: ChatEntry): string | null {
-    const html = e.channel !== undefined && e.msgId ? textChannels.html(this, e.channel, e.msgId) : e.html;
+    let html = e.channel !== undefined && e.msgId ? textChannels.html(this, e.channel, e.msgId) : e.html;
+    if (html !== null) html = splitReply(html).rest;
     if (html === null || /<img/i.test(html) || e.embeds.some(x => x.kind === 'file' || x.kind === 'image' || x.kind === 'video' || x.kind === 'audio')) return null;
     const doc = new DOMParser().parseFromString(html.replace(/<br\s*\/?>/gi, '\n'), 'text/html');
     return (doc.body.textContent ?? '').trim();
@@ -1055,10 +1086,10 @@ export class Session {
   editMessage(e: ChatEntry, text: string): void {
     const t = text.trim();
     if (!t || !e.msgId) return;
-    const html = textToHtml(t);
+    const html = e.re ? wrapReply(e.re, textToHtml(t)) : textToHtml(t);
     if (e.channel === undefined) {
       if (!e.key) return;
-      Object.assign(e, renderIncoming(html, store.trustedHosts));
+      Object.assign(e, renderIncoming(splitReply(html).rest, store.trustedHosts));
       textChannels.notify(this, e.key, TEXT.edit, e.msgId, html);
       return;
     }
@@ -1080,13 +1111,13 @@ export class Session {
     // Only the one who wrote it
     if (!e || e.self || e.authorSession !== sender) return;
     if (html === null) this.logs[key] = log.filter(x => x !== e);
-    else Object.assign(e, renderIncoming(html, store.trustedHosts));
+    else Object.assign(e, renderIncoming(splitReply(html).rest, store.trustedHosts));
   }
 
   // A text channel message was edited or removed (by its author; textChannels has checked that)
   updateText(channel: number, msgId: string, html: string): void {
     const e = this.logs[`ch:${channel}`]?.find(x => x.msgId === msgId);
-    if (e) Object.assign(e, renderIncoming(html, store.trustedHosts));
+    if (e) Object.assign(e, renderIncoming(splitReply(html).rest, store.trustedHosts));
   }
 
   removeText(channel: number, msgId: string): void {
@@ -1094,7 +1125,7 @@ export class Session {
     if (this.logs[key]) this.logs[key] = this.logs[key].filter(x => x.msgId !== msgId);
   }
 
-  private system(key: string, html: string, trusted = false): void {
+  system(key: string, html: string, trusted = false): void {
     const rendered = trusted ? renderIncoming(html, store.trustedHosts) : { html, embeds: [] };
     this.push(key, { kind: 'system', author: '', authorSession: null, self: false, ...rendered });
   }
@@ -1111,11 +1142,13 @@ export class Session {
     if (sender && !msg.channels.length && !msg.trees.length && this.friendMessage(sender, msg.html)) return;
 
     const sentId = MSG_ID.exec(msg.html)?.[1];
-    const rendered = renderIncoming(msg.html.replace(MSG_ID, ''), store.trustedHosts);
+    const rendered = renderIncoming(splitReply(msg.html.replace(MSG_ID, '')).rest, store.trustedHosts);
+    const re = splitReply(msg.html).re;
     if (msg.actor == null) {
       this.push(key, { kind: 'system', author: '', authorSession: null, self: false, ...rendered });
     } else {
-      this.push(key, { kind: 'text', author: sender ? store.displayName(sender) : `#${msg.actor}`, authorSession: msg.actor, self: false, mention: msg.actor !== client.session && this.mentionsMe(msg.html), msgId: sentId, ...rendered });
+      this.push(key, { kind: 'text', author: sender ? store.displayName(sender) : `#${msg.actor}`, authorSession: msg.actor, self: false, mention: msg.actor !== client.session && this.callsMe(msg.html), msgId: sentId, account: sender?.name, re, ...rendered });
+      if (msg.actor !== client.session) this.noteReply(key, msg.html, sender ? store.displayName(sender) : `#${msg.actor}`, sentId);
     }
   }
 
@@ -1172,6 +1205,7 @@ export class Session {
   selectView(key: ViewKey): void {
     this.view = key;
     delete this.unread[key];
+    if (this.server) notifications.readChat(this.server.id, key);
   }
 
   // The view follows once the server confirms the move (see the 'user' handler). Murmur
@@ -1215,21 +1249,26 @@ export class Session {
         return false;
       }
       // Shown in the log by the text channel code once it is on its way
-      textChannels.post(this, Number(key.slice(3)), html).then(problem => { if (problem) this.system(key, escapeHtml(problem)); });
+      const to = replies.get(this, key);
+      replies.set(this, key);
+      textChannels.post(this, Number(key.slice(3)), to ? wrapReply(to, html) : html).then(problem => { if (problem) this.system(key, escapeHtml(problem)); });
       sounds.play('messageSent');
       return true;
     }
+    const re = replies.get(this, key);
+    const wire = re ? wrapReply(re, html) : html;
     const limit = /<img/i.test(html) ? client.config.imageMessageLength : client.config.messageLength;
-    if (limit && html.length > limit) {
-      this.system(key, `Message too long for this server (${html.length} / ${limit} characters)`);
+    if (limit && wire.length > limit) {
+      this.system(key, `Message too long for this server (${wire.length} / ${limit} characters)`);
       return false;
     }
     // Libertad users can then edit or remove it later (needs the plugin data of a 1.4 server)
     const msgId = textChannels.supported(this) ? newId() : undefined;
-    client.sendText(this.target(key), msgId ? `${html}<!--libertad:id=${msgId}-->` : html);
+    client.sendText(this.target(key), msgId ? `${wire}<!--libertad:id=${msgId}-->` : wire);
+    replies.set(this, key);
     sounds.play('messageSent');
     const rendered = renderIncoming(html, store.trustedHosts);
-    this.push(key, { kind: 'text', author: client.self?.name ?? '', authorSession: client.session, self: true, msgId, ...rendered });
+    this.push(key, { kind: 'text', author: client.self?.name ?? '', authorSession: client.session, self: true, msgId, account: client.self?.name, re, ...rendered });
     return true;
   }
 

@@ -438,8 +438,12 @@ export function createP2pApi(backend: AndroidBackend): P2pApi {
       outboxTimer ??= setTimeout(() => { outboxTimer = null; const batch = outbox; outbox = []; backend.cast('p2pGroupAudio', batch); }, 20);
     },
     onGroupAudio: fn => on('groupAudio', (batch: GroupAudioIn[]) => {
-      if (Array.isArray(batch)) for (const p of batch) fn(Number(p.id), Number(p.frame), !!p.last, fromB64(String(p.b64)));
+      if (Array.isArray(batch)) for (const p of batch) fn(Number(p.id), Number(p.frame), !!p.last, fromB64(String(p.b64)), !!p.music, !!p.fx);
     }),
+    // My music in a group call (the soundboard): a packet at a time, and the name of the song
+    groupMusic: (frame, last, opus) => backend.cast('p2pGroupMusic', frame, last, toB64(opus)),
+    groupFx: (frame, last, opus) => backend.cast('p2pGroupFx', frame, last, toB64(opus)),
+    setGroupMusic: name => backend.cast('p2pGroupMusicName', name),
     sendSignal: async (channel, packet) => (await call('p2p.sendSignal', channel, toB64(packet))) === true,
     onSignal: fn => on('signal', (key, channel, packet) => fn(String(key), Number(channel), fromB64(String(packet)))),
     sendGroupSignal: async (to, channel, packet) => (await call('p2p.sendGroupSignal', to, channel, toB64(packet))) === true,

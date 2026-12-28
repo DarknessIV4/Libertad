@@ -11,6 +11,7 @@
   import WatchTogetherBar from './WatchTogetherBar.svelte';
   import StreamHud from './StreamHud.svelte';
   import StunNote from './StunNote.svelte';
+  import { sharePointer } from '../lib/share-pointer.svelte.ts';
   import { share } from '../lib/share.svelte.ts';
   import { watchTogether } from '../lib/watch-together.svelte.ts';
   import { callMedia } from '../lib/call-media.svelte.ts';
@@ -303,8 +304,12 @@
       const host = watchTogether.party?.hostSession;
       if (!watchTogether.isHost && host != null) cap = { get: () => watchFileStreamState.qualityOf(host), set: c => { if (s) watchFileStream.setQuality(s, host, c); } };
     }
-    const stopBar = mountVideoPopoutBar(w, stage, { video, watch, volume, fullscreen: popFullscreen(name),
+    const stopHud = mountVideoPopoutBar(w, stage, { video, watch, volume, fullscreen: popFullscreen(name),
       hud: { cap, speed, frame: !watch && canSaveFrame() ? () => void saveVideoFrame(video) : undefined, onpopin: () => popInPart(part) } });
+    // A shared screen keeps its pointing in its own window
+    const screen = part === 'mine' ? mineKind === 'screen' : part === 'theirs' && pic.sid !== undefined && share.watchOf(pic.sid)?.kind === 'screen';
+    const pointer = sharePointer(stage, screen ? { session: pic.sid ?? 0, own: part === 'mine' } : null);
+    const stopBar = () => { pointer.destroy(); stopHud(); };
     const timer = setInterval(() => { if (w.closed) popInPart(part); }, 400);
     w.addEventListener('pagehide', () => popInPart(part));
     const stopDrop = dockOnDrop(w, name, () => popInPart(part));
@@ -644,7 +649,7 @@
           {/each}
 
           {#each watches as w (w.session)}
-            <div class="pic" role="region" aria-label={w.kind === 'camera' ? 'Camera' : 'Screen'} use:touchReveal>
+            <div class="pic" role="region" aria-label={w.kind === 'camera' ? 'Camera' : 'Screen'} use:touchReveal use:sharePointer={w.kind === 'screen' ? { session: w.session, own: false } : null}>
               <!-- svelte-ignore a11y_media_has_caption -->
               <video bind:this={videos[w.session]} use:media={w.stream} autoplay playsinline></video>
               {#if group}<span class="label who">{nameOf(w.session)}{w.kind === 'camera' ? ' (camera)' : ''}</span>{/if}
@@ -660,7 +665,7 @@
           {/each}
         {:else if mineKind}
           <!-- What you send: a camera mirrored, a screen from a lighter copy -->
-          <div class="pic" class:cam={mineKind === 'camera'} role="region" aria-label="Your {mineKind}" use:touchReveal>
+          <div class="pic" class:cam={mineKind === 'camera'} role="region" aria-label="Your {mineKind}" use:touchReveal use:sharePointer={mineKind === 'screen' ? { session: 0, own: true } : null}>
             <!-- svelte-ignore a11y_media_has_caption -->
             <video bind:this={mineVideo} class:mirror={mineKind === 'camera' && share.mirror} use:media={mineKind === 'screen' ? (share.preview ?? share.stream) : share.stream} autoplay playsinline muted></video>
             <StreamHud video={null} cap={null} fullscreen={fs} onfullscreen={() => fullscreen(part)} />

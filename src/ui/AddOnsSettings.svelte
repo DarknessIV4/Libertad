@@ -2,8 +2,11 @@
   import Help from './Help.svelte';
   // Settings > Add-Ons: things the app would otherwise have fixed in its code, left to the person.
   //  - Torrent providers: links added one by one; Torrent Together searches every one of them.
+  //  - YT-DLP: what fetches the sound of a YouTube video for the soundboard (desktop app): downloaded here, and checked for updates.
   //  - Updates provider: where new versions come from (the app's GitHub page unless changed).
   import Icon from './Icon.svelte';
+  import { onMount } from 'svelte';
+  import { desktop } from '../lib/native.ts';
   import { store } from '../lib/settings.svelte.ts';
   import { pushUpdateSource } from '../lib/addons-sync.ts';
   import { DEFAULT_UPDATE_URL, MAX_PROVIDERS, PROVIDER_EXAMPLE, cleanUpdateUrl, parseProviderInput, providerName, resolveUpdateSource } from '../core/addons.ts';
@@ -32,6 +35,57 @@
     try { await navigator.clipboard.writeText(link); copied = link; setTimeout(() => { if (copied === link) copied = ''; }, 1800); } catch { /* clipboard blocked */ }
   }
   function remove(link: string) { store.removeProvider(link); }
+
+  // YT-DLP (desktop): the app's own copy lives in its data folder; one that the system has is used when there is none
+  const ytdlp = desktop?.youtube?.ytdlp ?? null;
+  type YtState = { state: 'missing' | 'app' | 'system'; version: string };
+  let yt = $state<YtState | null>(null);
+  let ytBusy = $state<'' | 'download' | 'check' | 'remove'>('');
+  let ytPct = $state(0);
+  let ytNote = $state('');
+  let ytError = $state('');
+  const ytText = $derived(
+    ytBusy === 'download' ? (ytPct > 0 && ytPct < 100 ? `Downloading… ${ytPct}%` : 'Downloading…')
+    : ytBusy === 'check' ? 'Checking for updates…'
+    : ytBusy === 'remove' ? 'Removing…'
+    : !yt ? 'Looking…'
+    : yt.state === 'app' ? `Downloaded${yt.version ? ` · ${yt.version}` : ''}`
+    : yt.state === 'system' ? `Found on this computer${yt.version ? ` · ${yt.version}` : ''}`
+    : 'Not downloaded'
+  );
+  const ytMessage = (e: unknown) => (e instanceof Error ? e.message : 'Something went wrong.').replace(/^Error invoking remote method '[^']*': (Error: )?/, '');
+  onMount(() => {
+    if (!ytdlp) return;
+    void ytdlp.status().then(r => { yt = r; }, () => { yt = { state: 'missing', version: '' }; });
+    return ytdlp.onProgress(p => { ytPct = p; });
+  });
+  async function ytDownload() {
+    if (!ytdlp || ytBusy) return;
+    ytBusy = 'download'; ytPct = 0; ytNote = ''; ytError = '';
+    try { yt = await ytdlp.download(); ytNote = 'Downloaded.'; } catch (e) { ytError = ytMessage(e); } finally { ytBusy = ''; }
+  }
+  async function ytCheck() {
+    if (!ytdlp || ytBusy) return;
+    ytBusy = 'check'; ytNote = ''; ytError = '';
+    try {
+      const r = await ytdlp.check();
+      yt = r.status;
+      ytNote = r.result === 'updated' ? `Updated to ${r.latest}.` : r.result === 'current' ? `Up to date (${r.latest}).` : 'Only the copy the app downloads is updated here.';
+    } catch (e) { ytError = ytMessage(e); } finally { ytBusy = ''; }
+  }
+
+  // Takes out the app's own copy (the music already downloaded stays, and so does a yt-dlp the system has)
+  async function ytRemove() {
+    if (!ytdlp || ytBusy) return;
+    ytBusy = 'remove'; ytNote = ''; ytError = '';
+    try { yt = await ytdlp.remove(); ytNote = yt.state === 'system' ? 'Removed. The yt-dlp on this computer is used now.' : 'Removed.'; } catch (e) { ytError = ytMessage(e); } finally { ytBusy = ''; }
+  }
+  // Shows the folder in the app's data where the music downloaded from YouTube is kept
+  async function ytFiles() {
+    if (!ytdlp) return;
+    ytError = '';
+    try { await desktop?.youtube?.library.openFolder(); } catch (e) { ytError = ytMessage(e); }
+  }
 
   // Updates provider: the field shows what is used. A link that does not work is not kept; an empty field is the default again.
   // svelte-ignore state_referenced_locally
@@ -71,6 +125,35 @@
   <p class="help empty">No providers added yet.</p>
 {/if}
 
+{#if ytdlp}
+  <div class="hfield head">
+    <h3>YT-DLP</h3>
+    <Help>Fetches the sound of a YouTube video when you play one from the soundboard's playlist (the YouTube button). The app keeps its own copy in its data folder. If you already have yt-dlp installed it is used until you download the app's own. Every video fetched is kept in the app's data and listed in the playlist under Youtube; Files shows where, and Remove takes out yt-dlp only, never the music.</Help>
+  </div>
+  <div class="ytrow">
+    <span class="ytstate" class:ok={yt?.state === 'app' && !ytBusy} role="status">{ytText}</span>
+    <span class="ytbtns">
+      {#if yt?.state === 'app'}
+        <button class="btn" onclick={ytCheck} disabled={!!ytBusy}>Check for updates</button>
+        <button class="btn" onclick={ytFiles} title="Show the folder where the music downloaded from YouTube is kept">Files</button>
+        <button class="btn danger" onclick={ytRemove} disabled={!!ytBusy}>Remove</button>
+      {:else}
+        <button class="btn" onclick={ytDownload} disabled={!!ytBusy || !yt}>Download</button>
+        <button class="btn" onclick={ytFiles} disabled={!yt} title="Show the folder where the music downloaded from YouTube is kept">Files</button>
+      {/if}
+    </span>
+  </div>
+  {#if ytError}<p class="help warn" role="alert">{ytError}</p>{:else if ytNote}<p class="help">{ytNote}</p>{/if}
+{/if}
+
+<div class="hfield head dthead">
+  <h3>Drawing Together</h3>
+  <Help>Adds Draw Together to the Watch Together menu, beside Torrent Together: one white page to draw on, with colors, brushes and layers. Off by default.</Help>
+  <label class="sw" title={s.drawTogether ? 'Drawing Together is on' : 'Drawing Together is off'}>
+    <input type="checkbox" role="switch" aria-label="Drawing Together" checked={s.drawTogether} onchange={e => { s.drawTogether = e.currentTarget.checked; store.saveSettings(); }} /><span class="track" aria-hidden="true"></span>
+  </label>
+</div>
+
 <div class="hfield head">
   <h3>Updates provider</h3>
   <Help>Where Libertad looks for new versions. By default this is the app's GitHub page. Another GitHub repository link works, and so does any other link that answers the way a GitHub release does.</Help>
@@ -95,6 +178,21 @@
   .link { flex: 1; min-width: 0; overflow-wrap: anywhere; font-size: 14px; }
   .link .full { color: var(--text-faint); margin-left: 6px; font-size: 12px; }
   .reset { margin-top: 10px; }
+  .ytrow { display: flex; align-items: center; justify-content: space-between; gap: 12px; margin-top: 12px; padding: 6px 6px 6px 10px; border: 1px solid var(--line); }
+  /* The toggle sits at the right of the title (the same switch as elsewhere in the app) */
+  .dthead > :first-child { flex: 1; }
+  .sw { --tr: 0px; --kr: 0px; position: relative; flex: none; width: 36px; height: 20px; margin: 0; }
+  :global(:root[data-rounded]) .sw { --tr: calc(var(--round, 0) * 10px); --kr: max(1px, calc(var(--round, 0) * 10px - 2px)); }
+  .sw input { position: absolute !important; inset: 0; width: 100% !important; height: 100% !important; margin: 0 !important; opacity: 0; cursor: pointer; z-index: 1; }
+  .track { position: absolute; inset: 0; background: var(--line-strong, var(--line)); border-radius: var(--tr) !important; transition: background 120ms var(--ease); pointer-events: none; }
+  .track::after { content: ''; position: absolute; top: 2px; left: 2px; width: 16px; height: 16px; background: #fff; border-radius: var(--kr) !important; transition: transform 120ms var(--ease); }
+  .sw input:checked + .track { background: var(--accent); }
+  .sw input:checked + .track::after { transform: translateX(16px); }
+  .sw input:focus-visible + .track { outline: 2px solid color-mix(in srgb, var(--accent) 60%, transparent); outline-offset: 2px; }
+  .ytbtns { flex: none; display: inline-flex; flex-wrap: wrap; justify-content: flex-end; gap: 6px; }
+  .ytrow { flex-wrap: wrap; }
+  .ytstate { min-width: 0; font-size: 14px; color: var(--text-dim); }
+  .ytstate.ok { color: var(--text); }
   input { margin-top: 12px; }
   .add input { margin-top: 0; }
 </style>

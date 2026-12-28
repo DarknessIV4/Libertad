@@ -8,6 +8,9 @@
   import { callOrJoin, callLabel, groupMenu, askCall, callTitle, groupMemberMenu, openPersonProfile, addChannel, channelMenu, moveChannel, type GroupPerson, type ShowCard } from '../lib/group-actions.ts';
   import GroupMemberCard from './GroupMemberCard.svelte';
   import GroupRelayInfo from './GroupRelayInfo.svelte';
+  import CallTimer from './CallTimer.svelte';
+  import SoundboardBar from './SoundboardBar.svelte';
+  import { soundboard as sb } from '../lib/soundboard.svelte.ts';
   import type { CardAnchor } from '../lib/anchored-card.ts';
   import { groupLine, memberLabel, memberPicture, myCallIn, mayDo, callInChannel, channelsOf, rowsOf, chatUnder, mainVoice } from '../lib/group-helpers.ts';
   import { wireChannel } from '../core/group-roles.ts';
@@ -100,7 +103,7 @@
     const name = g ? memberLabel(g) : m.friend ? p2p.nameOf(m.friend) : m.name || 'Member';
     const self = m.id === call?.me;
     const person: GroupPerson = { key: m.key, name, self, friend: g?.friend ?? m.friend, online: true, id: m.id };
-    return { id: m.id, name, self, person, src: self ? offlineAvatar() : g ? memberPicture(g) : m.friend ? p2p.avatarOf(m.friend) : null, muted: m.muted };
+    return { id: m.id, name, self, person, src: self ? offlineAvatar() : g ? memberPicture(g) : m.friend ? p2p.avatarOf(m.friend) : null, muted: m.muted, key: m.key, music: m.music ?? '' };
   }));
   // Clicking a person in the call opens their profile card and right-clicking opens their menu, as for a person in a server's channel
   let card = $state<{ person: GroupPerson; at?: CardAnchor } | null>(null);
@@ -129,7 +132,7 @@
             draggable={canEdit} ondragstart={e => dragStart(e, v.id, 'voice')} ondragover={e => dragOver(e, v.id, 'voice')} ondrop={drop} ondragend={dragEnd}
             oncontextmenu={e => channelMenu(e, group, { id: v.id, name: v.name, kind: 'voice' })}>
             <Icon name="channel" size={18} />
-            <span class="label">{v.name}</span>
+            <span class="label timed"><span class="chname">{v.name}</span>{#if on?.since !== undefined}<CallTimer since={on.since} />{/if}</span>
             {#if on && !(call && callCh === w)}<span class="count">{on.size}</span>{/if}
             <button class="mini" disabled={blocked || !!call} title={callTitle(group, w)} onclick={() => startOrJoin(w)} oncontextmenu={e => askCall(e, group, w)}>{callLabel(group, w)}</button>
           </div>
@@ -145,6 +148,22 @@
                     {#if u.muted}<Icon name="mic-off" size={13} />{/if}
                   </button>
                 </li>
+                <!-- The music a person plays (the soundboard), as a branch under them: its name, and the sound control to the right of it. The music is a
+                     stream of its own beside their voice: the volume and the mute here are only what I hear of it (mine for my own, set apart for each person) -->
+                {#if u.self ? sb.playing && sb.current : u.music}
+                  {@const vol = u.self ? sb.volume : voice.memberMusicVolume(u.key)}
+                  {@const silent = u.self ? sb.muted || sb.volume === 0 : voice.memberMusicMuted(u.key) || voice.memberMusicVolume(u.key) === 0}
+                  {@const title = u.self ? sb.current!.name : u.music}
+                  <li class="music">
+                    <span class="label" {title}>{title}</span>
+                    <span class="vol">
+                      <input class="vol-range" type="range" min="0" max="1" step="0.01" value={silent ? 0 : vol} style:--pct="{(silent ? 0 : vol) * 100}%"
+                        aria-label="Music volume" title="Music volume" oninput={e => { const v = Number(e.currentTarget.value); if (u.self) sb.setVolume(v); else voice.setMemberMusicVolume(u.id, u.key, v); }} />
+                      <button class="icon-btn vol-btn" class:off={silent} aria-pressed={silent} title={silent ? 'Unmute the music' : 'Mute the music'} aria-label={silent ? 'Unmute the music' : 'Mute the music'}
+                        onclick={() => { if (u.self) sb.toggleMute(); else voice.setMemberMusicMute(u.id, u.key, !voice.memberMusicMuted(u.key)); }}><Icon name={silent ? 'volume-off' : 'volume'} size={15} /></button>
+                    </span>
+                  </li>
+                {/if}
               {/each}
             </ul>
           {/if}
@@ -180,6 +199,7 @@
         <span>{myLine}</span>
       </span>
     </div>
+    <SoundboardBar />
     <div class="tools">
       <!-- Mute and deafen work before the call too: the call then starts with them set -->
       <button class="icon-btn" class:on={p2p.muted} aria-pressed={p2p.muted} title={p2p.muted ? 'Unmute' : 'Mute'} aria-label={p2p.muted ? 'Unmute' : 'Mute'} onclick={() => p2p.setMuted(!p2p.muted)}><Icon name={p2p.muted ? 'mic-off' : 'mic'} size={18} /></button>
@@ -223,11 +243,33 @@
   .row.live { color: var(--text); }
   .row.live :global(svg) { color: var(--speaking); }
   .label { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .label.timed { display: flex; align-items: center; gap: 8px; }
+  .chname { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
   .count { flex: none; font-size: 12px; color: var(--text-dim); }
   .mini { flex: none; padding: 2px 10px; font-size: 12px; background: var(--bg-3); }
   .mini:hover:not(:disabled) { background: var(--accent); color: var(--accent-text); }
   .users { margin: 2px 0 6px 20px; }
   .users li { display: flex; align-items: center; min-height: 28px; color: var(--text); }
+  /* A branch under a person: a line from their picture down to it */
+  .users li.music { position: relative; margin-left: 11px; padding-left: 16px; min-height: 26px; gap: 6px; font-size: 12px; color: var(--text-dim); }
+  .users li.music::before { content: ''; position: absolute; left: 0; top: 0; height: 50%; width: 12px; border-left: 1px solid var(--line-strong); border-bottom: 1px solid var(--line-strong); }
+  .vol { flex: none; display: inline-flex; align-items: center; }
+  .vol-btn { width: 24px; height: 24px; color: var(--accent); }
+  .vol-btn.off, .vol-btn.off:hover { color: var(--text-dim); }
+  /* The slider is there when the pointer rests on the sound control (or it has the keyboard) */
+  .vol-range { -webkit-appearance: none; appearance: none; width: 0; height: 14px; margin: 0; padding: 0; opacity: 0; cursor: pointer; transition: width 140ms var(--ease), opacity 140ms var(--ease), margin 140ms var(--ease); }
+  .vol:hover .vol-range, .vol:focus-within .vol-range { width: 64px; margin: 0 4px; opacity: 1; }
+  .vol-range::-webkit-slider-runnable-track { height: 4px; background: linear-gradient(to right, var(--accent) var(--pct, 0%), var(--bg-3) var(--pct, 0%)); }
+  .vol-range::-moz-range-track { height: 4px; background: var(--bg-3); }
+  .vol-range::-moz-range-progress { height: 4px; background: var(--accent); }
+  .vol-range::-webkit-slider-thumb { -webkit-appearance: none; width: 10px; height: 10px; margin-top: -3px; background: var(--text); border: 0; }
+  .vol-range::-moz-range-thumb { width: 10px; height: 10px; background: var(--text); border: 0; border-radius: 0; }
+  /* One rule per engine: a selector list holding a pseudo-element the browser does not know is dropped whole, which left the thumb square */
+  :global(:root[data-rounded]) .vol-range::-webkit-slider-runnable-track { border-radius: var(--r-pill); }
+  :global(:root[data-rounded]) .vol-range::-moz-range-track { border-radius: var(--r-pill); }
+  :global(:root[data-rounded]) .vol-range::-moz-range-progress { border-radius: var(--r-pill); }
+  :global(:root[data-rounded]) .vol-range::-webkit-slider-thumb { border-radius: var(--r-tile); }
+  :global(:root[data-rounded]) .vol-range::-moz-range-thumb { border-radius: var(--r-tile); }
   .person { flex: 1; min-width: 0; display: flex; align-items: center; gap: 8px; min-height: 28px; padding: 2px 8px; color: var(--text); text-align: left; transition: background 100ms var(--ease); }
   .person:hover { background: var(--bg-hover); }
   :global(:root[data-rounded]) .person { border-radius: var(--r-item) !important; }

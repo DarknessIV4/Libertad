@@ -128,7 +128,7 @@ test('the group code imports nothing network-related but the DHT handle it is gi
 
 // ─── Nodes on a local test network ────────────────────────────────────────────
 
-interface Heard { id: number; frame: number; last: boolean; opus: Uint8Array }
+interface Heard { id: number; frame: number; last: boolean; opus: Uint8Array; music?: boolean; fx?: boolean }
 interface Signalled { id: number; channel: number; packet: Uint8Array }
 interface Peer { heard: Heard[]; signals: Signalled[]; node: P2p; name: string; states: P2pState[]; latest: () => P2pState; group: () => P2pGroupCall | null; dht: Dht; pem: string; friendKey: string; callPair: { publicKey: Uint8Array; secretKey: Uint8Array } }
 
@@ -143,7 +143,7 @@ async function peer(bootstrap: unknown, name: string, dir: string, opts: { ringM
   p.node = new P2p({
     dht, keyPair, callKeyPair: callPair, store, name, retryMs: [200, 400], ringMs: opts.ringMs ?? 3000, groupGraceMs: 700, groupJoinMs: 8000,
     onState: s => p.states.push(s), onAudio: () => {},
-    onGroupAudio: (id, frame, last, opus) => p.heard.push({ id, frame, last, opus }),
+    onGroupAudio: (id, frame, last, opus, music, fx) => p.heard.push({ id, frame, last, opus, ...(music && { music }), ...(fx && { fx }) }),
     onGroupSignal: (id, channel, packet) => p.signals.push({ id, channel, packet })
   });
   return p;
@@ -989,5 +989,82 @@ test('with no call, a signal goes nowhere', { ...needDht, timeout: 60000 }, asyn
   const w = await world(['Ann']);
   try {
     assert.equal(w.peers[0].node.sendGroupSignal(1, SIGNAL_CHANNEL.share, new Uint8Array([1])), false);
+  } finally { await w.close(); }
+});
+
+test('music is a stream of its own: it reaches everyone who hears, whatever the sender\'s mute is, does not disturb voices, and its name is told to the call', { ...needDht, timeout: 120000 }, async () => {
+  const { w, admin, members } = await activeCall(['Ann', 'Bob', 'Cy', 'Di']);
+  const [bob, cy, di] = members;
+  try {
+    const idOf = (p: Peer) => admin.group()!.members.find(m => m.key === hexOf(p.callPair.publicKey))!.id;
+    const frameOf = (n: number) => new Uint8Array([n & 255, 1, 2, 3]);
+    for (const p of [admin, ...members]) p.heard.length = 0;
+    // Bob is muted and Di is deafened: the music is about neither; Cy talks meanwhile
+    bob.node.setMute(true, false);
+    di.node.setMute(false, true);
+    await pause(200);
+    let f = 0;
+    for (let i = 0; i < 20; i++) {
+      bob.node.sendGroupMusic(f, false, frameOf(i));
+      cy.node.sendGroupAudio(f, false, -20, frameOf(100 + i));
+      f += 2;
+      await pause(20);
+    }
+    bob.node.sendGroupMusic(f, true, new Uint8Array(0));
+    await until('Ann and Cy hear the music', () => [admin, cy].every(p => p.heard.filter(h => h.music && h.id === idOf(bob)).length >= 15 && p.heard.some(h => h.music && h.last)));
+    for (const p of [admin, cy]) {
+      const music = p.heard.filter(h => h.music);
+      assert.ok(music.every(h => h.id === idOf(bob)));
+      assert.ok(music.some(h => h.last), 'the end of the music arrives');
+      assert.ok(music.some(h => h.opus.length === 4 && h.opus[1] === 1), 'the packets are the ones sent');
+    }
+    // Ann hears Cy's voice as voice, all of it, with the music going at the same time
+    assert.ok(admin.heard.filter(h => !h.music && h.id === idOf(cy)).length >= 15, 'the voice is not pushed out by the music');
+    assert.ok(admin.heard.filter(h => !h.music).every(h => h.id === idOf(cy)), 'the music is never taken for a voice');
+    // The deaf one hears nothing, and Bob hears nothing of his own
+    assert.equal(di.heard.length, 0);
+    assert.equal(bob.heard.filter(h => h.music).length, 0);
+
+    // The name: told to all, kept apart from mute and deafen, and gone when it is cleared
+    bob.node.setGroupMusic('Abba - Lay All Your Love On Me');
+    await until('everyone sees the name', () => [admin, cy, di].every(p => p.group()!.members.find(m => m.id === idOf(bob))?.music === 'Abba - Lay All Your Love On Me'));
+    assert.equal(admin.group()!.members.find(m => m.id === idOf(bob))!.muted, true, 'the mute is still Bob\'s');
+    assert.equal(admin.group()!.members.find(m => m.id === idOf(cy))!.music, undefined);
+    bob.node.setMute(false, false);
+    await until('the mute is lifted', () => admin.group()!.members.find(m => m.id === idOf(bob))!.muted === false);
+    assert.equal(cy.group()!.members.find(m => m.id === idOf(bob))!.music, 'Abba - Lay All Your Love On Me', 'lifting the mute leaves the name');
+    bob.node.setGroupMusic('');
+    await until('the name is gone', () => [admin, cy, di].every(p => p.group()!.members.find(m => m.id === idOf(bob))?.music === undefined));
+  } finally { await w.close(); }
+});
+
+test('a sound effect is a stream of its own: apart from voice and music, whatever the sender\'s mute is, and no name of it is told to the call', { ...needDht, timeout: 120000 }, async () => {
+  const { w, admin, members } = await activeCall(['Ann', 'Bob', 'Cy']);
+  const [bob, cy] = members;
+  try {
+    const idOf = (p: Peer) => admin.group()!.members.find(m => m.key === hexOf(p.callPair.publicKey))!.id;
+    const frameOf = (n: number) => new Uint8Array([n & 255, 7, 2, 3]);
+    for (const p of [admin, ...members]) p.heard.length = 0;
+    bob.node.setMute(true, false);
+    await pause(200);
+    let f = 0;
+    for (let i = 0; i < 20; i++) {
+      bob.node.sendGroupFx(f, false, frameOf(i));
+      cy.node.sendGroupMusic(f, false, frameOf(100 + i));
+      f += 2;
+      await pause(20);
+    }
+    bob.node.sendGroupFx(f, true, new Uint8Array(0));
+    await until('Ann and Cy hear the effect', () => [admin, cy].every(p => p.heard.filter(h => h.fx && h.id === idOf(bob)).length >= 15 && p.heard.some(h => h.fx && h.last)));
+    for (const p of [admin, cy]) {
+      const fx = p.heard.filter(h => h.fx);
+      assert.ok(fx.every(h => h.id === idOf(bob) && !h.music), 'an effect is never taken for music or a voice');
+      assert.ok(fx.some(h => h.opus.length === 4 && h.opus[1] === 7), 'the packets are the ones sent');
+    }
+    // Cy's music still arrives as music, with the effect going at the same time
+    assert.ok(admin.heard.filter(h => h.music && !h.fx && h.id === idOf(cy)).length >= 15, 'the music is not pushed out by the effect');
+    assert.equal(bob.heard.filter(h => h.fx).length, 0, 'Bob hears nothing of his own');
+    // Nothing of it is shown under Bob
+    assert.equal(admin.group()!.members.find(m => m.id === idOf(bob))!.music, undefined);
   } finally { await w.close(); }
 });

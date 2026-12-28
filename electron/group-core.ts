@@ -29,7 +29,7 @@ import type { Dht, DhtServer, DhtSocket } from './p2p-core.ts';
 import { probeLink } from '../src/core/dht-net.ts';
 import { P2P, MAX_SIGNAL, encodeJson, type P2pGroupCall, type P2pGroupEndReason, type P2pGroupInvite } from '../src/core/p2p-wire.ts';
 import {
-  GROUP, MAX_GROUP, AUDIO_FLAG, AUDIO_HEADER, AUDIO_TAG, MAX_GROUP_OPUS, MAX_MLS_BODY, MLS_KIND, PROBE, ActiveSet, FrameReader, decodeJson, cleanCallKey, encodeGroupFrame, encodeGroupJson, cleanMemberName, toHex, unhex,
+  GROUP, MAX_GROUP, AUDIO_FLAG, AUDIO_HEADER, AUDIO_TAG, MAX_GROUP_OPUS, MAX_MLS_BODY, MLS_KIND, PROBE, ActiveSet, FrameReader, decodeJson, cleanCallKey, encodeGroupFrame, encodeGroupJson, cleanMemberName, cleanMusicName, toHex, unhex,
   parseInvite, parseReply, parseHello, parseGrant, type GroupGrant, parseRoster, rosterBytes, decodeGroupAudio, groupAudioPayload, levelByte, encodeMls, decodeMls, parseAttach, parseFull, encodePing, decodePing,
   encodeProbeData, encodeProbeEnd, encodeProbeResult, groupSigPayload, decodeGroupSig, type GroupRoster, type MlsFrame, type GroupAttach, type AttachRole
 } from '../src/core/group-wire.ts';
@@ -82,7 +82,8 @@ export interface GroupHost {
   // The state changed: the page is told
   changed(): void;
   // One Opus packet of a member (by roster number) arrived for me to play
-  audio?(id: number, frame: number, last: boolean, opus: Uint8Array): void;
+  // music: the frame is the member's music, not their voice
+  audio?(id: number, frame: number, last: boolean, opus: Uint8Array, music?: boolean, fx?: boolean): void;
   // A setup message for something a member shares (screen, camera, Watch Together) arrived from this member (by roster number)
   signal?(id: number, channel: number, packet: Uint8Array): void;
   // Saved groups (electron/group-hub.ts). groupInfo: a group I am in, as the admin of a call of it hands it to a new member. granted: the admin of
@@ -92,7 +93,7 @@ export interface GroupHost {
   joined?(groupId: string, key: string, name: string): void;
   // The host of a call of a saved group is gone (it left, or dropped out): the people still in it, who pass the call on among themselves.
   // staying: I am still in the old call (it limps on without its host).
-  handover?(h: { groupId: string; callId: string; name: string; successors: string[]; staying: boolean; channel?: string }): void;
+  handover?(h: { groupId: string; callId: string; name: string; successors: string[]; staying: boolean; channel?: string; since?: number }): void;
   // One line for libertad.log: what the relay machinery did (a relay link found silent, a failover, a new assignment) and, every 5 s, how
   // the call's audio is going. Without it nothing is written.
   log?(line: string): void;
@@ -159,6 +160,11 @@ const LISTENER_QUEUE = 6144;
 const UPLOAD_QUEUE = 8192;
 // The bitrate the voice settings go up to (kbit/s): what one sender may use is counted from at least this, whatever the room is told
 const MAX_AUDIO_KBPS = 128;
+// Music is sent at a higher rate than a voice; its allowance at the relay is kept apart from the voice's (the key is the sender's number plus this)
+const MAX_MUSIC_KBPS = 192;
+const MUSIC_BUCKET = 0x10000;
+// The same for the sound effects (a stream of their own)
+const FX_BUCKET = 0x20000;
 // A talk burst that pauses this long in the middle gets a silence keepalive, so listeners do not take it for gone
 const KEEPALIVE_AFTER_MS = 400;
 
@@ -228,6 +234,8 @@ interface Session {
   relay: string;               // the call key being dialed (the admin's, in this version)
   roster: GroupRoster | null;  // the newest verified roster
   muted: Map<number, Mute>;
+  // What each member plays as music (the name of the song); a member who plays none has no entry
+  music: Map<number, string>;
   // Admin only
   secret?: Uint8Array;
   server?: DhtServer;
@@ -266,6 +274,8 @@ interface Session {
   // The saved group this call belongs to
   // channel: the voice channel of the group this call is in (absent: the group's own Call)
   group?: { id: string; channel?: string };
+  // When a saved group's call started, by my own clock (Date.now, which the page counts from). Unknown to a member until the admin says.
+  since?: number;
   // Member: what the leaving admin handed me before it named me its successor
   takeover?: { secret: Uint8Array; nextId: number; v: number; logSeq: number; members: { key: string; id: number; name: string }[] };
   // Member only. reply: how my answer goes back when the ring did not come over a friend link (a door of the group)
@@ -361,6 +371,8 @@ export class GroupCalls {
   private starting = false;
   private closing: Promise<void> = Promise.resolve();
   private mine: Mute = { muted: false, deafened: false };
+  // The song I play as music now ('' when none): told to the call, and again to a call I join while it plays
+  private myMusic = '';
   // Muted or deafened by someone with the power to (a role of the group): I can not undo it myself; it ends with the call or when they lift it
   private forced: Mute = { muted: false, deafened: false };
   lastEnd: { callId: string; name: string; reason: P2pGroupEndReason } | null = null;
@@ -407,6 +419,13 @@ export class GroupCalls {
 
   // The network changed (see p2p-core): every link of the call is held to a shorter silence for a moment, so that a dead one closes and
   // is dialed again (or its relay replaced) within seconds
+  // The servers of the call (the one people join through, and the one this member relays with) tell the network where they are again
+  refreshServers(): void {
+    const s = this.s;
+    if (!s) return;
+    for (const x of [s.server, s.serving]) { try { x?.refresh?.(); } catch { /* closing */ } }
+  }
+
   probeLinks(): void {
     const s = this.s;
     if (!s) return;
@@ -415,21 +434,25 @@ export class GroupCalls {
 
   // Starts a call and invites friends. The call server is up before the first invite goes out, so the relay is reachable by the
   // time anyone rings. False when there is nobody to invite (a friend who is offline, or has not greeted yet, cannot be).
-  async create(friendKeys: string[], label = '', group?: { id: string; secret: Uint8Array; name: string; channel?: string }): Promise<boolean> {
+  async create(friendKeys: string[], label = '', group?: { id: string; secret: Uint8Array; name: string; channel?: string; since?: number }): Promise<boolean> {
     if (this.busy() || this.host.inCall()) return false;
     const targets = this.targets(friendKeys, new Set(), INITIAL_CAP - 1);
     // A call of a saved group needs nobody on the friend list: the group's own people are rung through its doors
     if (!targets.length && !group) return false;
-    const callId = toHex(randomBytes(16));
+    // A saved group's call id starts with the time it was made (6 bytes of milliseconds, then random): of two calls in one channel the lower id
+    // wins, so everyone picks the same one and a call that was already on beats a new one (electron/group-hub.ts, converge)
+    const callId = group ? Date.now().toString(16).padStart(12, '0') + toHex(randomBytes(10)) : toHex(randomBytes(16));
     this.starting = true;
     const s: Session = {
       callId, name: cleanMemberName(label) || group?.name || `${this.host.selfName()}'s call`, role: 'admin', state: 'active',
-      admin: this.callKey, relay: this.callKey, roster: null, muted: new Map(), secret: group ? groupCallSecret(group.secret, callId) : new Uint8Array(randomBytes(32)),
-      ...(group && { group: { id: group.id, ...(group.channel && { channel: group.channel }) } }),
+      admin: this.callKey, relay: this.callKey, roster: null, muted: new Map(), music: new Map(), secret: group ? groupCallSecret(group.secret, callId) : new Uint8Array(randomBytes(32)),
+      ...(group && { group: { id: group.id, ...(group.channel && { channel: group.channel }) }, since: group.since ?? Date.now() }),
       admitted: new Set(), members: new Map([[this.callKey, { id: 0, name: this.host.selfName() }]]), nextId: 1, v: 0, links: new Map(), invitees: new Map(), seq: 0, active: new ActiveSet(), buckets: new Map(),
       ...this.keyState(), ...this.relayState(), known: new Set([this.callKey])
     };
     try {
+      // The server of a call I just ended is still closing for a moment, and a second one on the same key pair cannot listen until it has
+      await this.closing;
       // No keys, no call: this runtime has to be able to make them, and a call is never started without
       if (!(await this.canKey())) throw new Error('no keys');
       s.mls = this.newMls(s);
@@ -579,6 +602,14 @@ export class GroupCalls {
         this.host.changed();
         return;
       }
+      case GROUP.music: {
+        // The song a member plays: kept per member, and told to the others by the admin (it is separate from mute and deafen)
+        const name = cleanMusicName(decodeJson(payload)?.name);
+        if (name) s.music.set(link.id, name); else s.music.delete(link.id);
+        if (s.role === 'admin') this.broadcast(s, encodeGroupJson(GROUP.music, { id: link.id, name }), link);
+        this.host.changed();
+        return;
+      }
       case GROUP.leave:
         if (link.kind === 'attach') { link.left = true; link.socket.end(); }
         else { link.left = true; this.removeMember(s, link.key, false); }
@@ -642,11 +673,12 @@ export class GroupCalls {
     // A call of a saved group: the person who got in has the group from now on (this is how a friend who accepted a call comes to have it)
     if (s.group) {
       const info = this.host.groupInfo?.(s.group.id);
-      if (info) link.socket.write(encodeGroupJson(GROUP.grant, { groupId: s.group.id, name: info.name, secret: hex(info.secret), members: info.members, ...(info.owner && { owner: info.owner }) }));
+      if (info) link.socket.write(encodeGroupJson(GROUP.grant, { groupId: s.group.id, name: info.name, secret: hex(info.secret), members: info.members, ...(info.owner && { owner: info.owner }), ...(s.since !== undefined && { age: Math.max(0, Date.now() - s.since) }) }));
       this.host.joined?.(s.group.id, link.key, member.name);
     }
     if (s.assign) link.socket.write(encodeGroupJson(GROUP.assign, s.assign));
     for (const [id, mute] of s.muted) link.socket.write(encodeGroupJson(GROUP.state, { id, ...mute }));
+    for (const [id, name] of s.music) link.socket.write(encodeGroupJson(GROUP.music, { id, name }));
     if (!link.media && this.relaying(s)) { this.stats.attachFull++; link.socket.write(encodeGroupJson(GROUP.attachFull, { reason: 'room', cap: s.cap })); }
     this.schedulePlan(s);
     this.host.changed();
@@ -879,7 +911,7 @@ export class GroupCalls {
     }
     const m: Session = {
       callId: msg.callId, name: msg.name || 'Group call', role: 'member', state: 'ringing', admin: msg.relayKey, relay: msg.relayKey, roster: null,
-      muted: new Map(), admitted: new Set(), members: new Map(), nextId: 0, v: 0, links: new Map(), invitees: new Map(), seq: 0, active: new ActiveSet(), buckets: new Map(), inviter: from, token: msg.token, ...(msg.groupId && { group: { id: msg.groupId } }),
+      muted: new Map(), music: new Map(), admitted: new Set(), members: new Map(), nextId: 0, v: 0, links: new Map(), invitees: new Map(), seq: 0, active: new ActiveSet(), buckets: new Map(), inviter: from, token: msg.token, ...(msg.groupId && { group: { id: msg.groupId } }),
       ...this.keyState(), ...this.relayState(), known: new Set([msg.relayKey, this.callKey])
     };
     m.catchUp = true;
@@ -898,7 +930,7 @@ export class GroupCalls {
     const token = hex(mac(groupCallSecret(group.secret, ring.callId), unhex(ring.callId), unhex(this.callKey)));
     const m: Session = {
       callId: ring.callId, name: ring.name || 'Group call', role: 'member', state: 'ringing', admin: ring.relayKey, relay: ring.relayKey, roster: null,
-      muted: new Map(), admitted: new Set(), members: new Map(), nextId: 0, v: 0, links: new Map(), invitees: new Map(), seq: 0, active: new ActiveSet(), buckets: new Map(), token,
+      muted: new Map(), music: new Map(), admitted: new Set(), members: new Map(), nextId: 0, v: 0, links: new Map(), invitees: new Map(), seq: 0, active: new ActiveSet(), buckets: new Map(), token,
       group: { id: group.id, ...(ring.ch && { channel: ring.ch }) }, reply,
       ...this.keyState(), ...this.relayState(), known: new Set([ring.relayKey, this.callKey])
     };
@@ -919,13 +951,34 @@ export class GroupCalls {
   }
 
   // The call of a saved group that I am in (or joining), for the group's people to be told that it is on
-  groupCall(): { groupId: string; callId: string; name: string; admin: string; size: number; ch?: string } | null {
+  groupCall(): { groupId: string; callId: string; name: string; admin: string; size: number; ch?: string; since?: number } | null {
     const s = this.s;
     if (!s?.group || s.state === 'ringing') return null;
-    return { groupId: s.group.id, callId: s.callId, name: s.name, admin: s.admin, size: Math.max(1, s.roster?.members.length ?? s.members.size), ...(s.group.channel && { ch: s.group.channel }) };
+    return { groupId: s.group.id, callId: s.callId, name: s.name, admin: s.admin, size: Math.max(1, s.roster?.members.length ?? s.members.size), ...(s.group.channel && { ch: s.group.channel }), ...(s.since !== undefined && { since: s.since }) };
   }
   // The call of a saved group that is ringing me
   ringingGroup(): string | null { return this.s?.group && this.s.state === 'ringing' ? this.s.group.id : null; }
+  // Which call of a saved group is ringing me
+  ringingCall(): { groupId: string; callId: string; ch?: string } | null {
+    const s = this.s;
+    return s?.group && s.state === 'ringing' ? { groupId: s.group.id, callId: s.callId, ...(s.group.channel && { ch: s.group.channel }) } : null;
+  }
+
+  // Leaves the call of a saved group that I am in (or joining) and goes into another one of the same group. As admin mine ends and is not
+  // passed on, since its people go to the other one too. A moderator's mute or deafen stays.
+  switchTo(group: { id: string; secret: Uint8Array }, ring: { callId: string; name: string; relayKey: string; ch?: string }): boolean {
+    const s = this.s;
+    if (!s || s.group?.id !== group.id || s.state === 'ringing' || s.callId === ring.callId) return false;
+    const forced = { ...this.forced };
+    if (s.role === 'admin') this.end();
+    else {
+      if (s.link && !s.link.socket.destroyed) s.link.socket.write(encodeGroupFrame(GROUP.leave));
+      this.finish(s, 'left');
+    }
+    if (this.ringIn(group, ring, () => {}) !== 'ringing') return false;
+    this.forced = forced;
+    return this.accept();
+  }
 
   accept(): boolean {
     const s = this.s;
@@ -955,7 +1008,8 @@ export class GroupCalls {
     s.dialing = true;
     let socket: DhtSocket;
     try { socket = this.o.dht.connect(unhex(s.relay), { keyPair: this.o.keyPair }); } catch { s.dialing = false; return this.redial(s); }
-    socket.on('error', () => {});
+    let why = '';
+    socket.on('error', e => { why = (e as { code?: string })?.code || (e as Error)?.message || 'error'; });
     let opened = false;
     socket.once('open', () => {
       opened = true;
@@ -964,7 +1018,13 @@ export class GroupCalls {
       if (this.s !== s || s.closing) return void socket.destroy();
       this.attachToRelay(s, socket);
     });
-    socket.once('close', () => { if (!opened) { s.dialing = false; this.redial(s); } });
+    socket.once('close', () => {
+      if (opened) return;
+      s.dialing = false;
+      // Said in libertad.log (the first try and every fifth): why a join does not get through (the call server not found, or no way through the router)
+      if (s.redials % 5 === 0) { try { this.o.host.log?.(`${s.role} dial: could not reach the call at ${this.short(s.relay)} (try ${s.redials + 1}): ${why || 'closed'} | bootstrapped ${this.o.dht.bootstrapped} | firewalled ${this.o.dht.firewalled} | randomized ${this.o.dht.randomized}`); } catch { /* the log must not stop a call */ } }
+      this.redial(s);
+    });
   }
 
   private redial(s: Session): void {
@@ -1030,6 +1090,7 @@ export class GroupCalls {
     if (link !== s.link) {
       if (type === GROUP.audio) this.onMemberAudio(s, link, payload);
       else if (type === GROUP.state) this.onMemberState(s, payload);
+      else if (type === GROUP.music) this.onMemberMusic(s, payload);
       return;
     }
     if (type === GROUP.roster) return this.onRoster(s, parseRoster(payload));
@@ -1040,7 +1101,11 @@ export class GroupCalls {
     if (type === GROUP.grant) {
       // Only the admin of the call, over the link I dialed to it, gives a group; and only the group this call belongs to
       const g = parseGrant(payload);
-      if (g && s.group?.id === g.groupId && link.key === s.admin && s.state === 'active') this.host.granted?.(g);
+      if (g && s.group?.id === g.groupId && link.key === s.admin && s.state === 'active') {
+        if (g.age !== undefined) s.since = Date.now() - g.age;
+        this.host.granted?.(g);
+        this.host.changed();
+      }
       return;
     }
     if (type === GROUP.mls) {
@@ -1049,6 +1114,7 @@ export class GroupCalls {
       return this.job(s, () => this.onMemberMls(s, m));
     }
     if (type === GROUP.state) this.onMemberState(s, payload);
+    if (type === GROUP.music) this.onMemberMusic(s, payload);
   }
 
   private onMemberState(s: Session, payload: Uint8Array): void {
@@ -1057,6 +1123,16 @@ export class GroupCalls {
     const id = st?.id;
     if (typeof id !== 'number' || !s.roster.members.some(m => m.id === id)) return;
     s.muted.set(id, { muted: st?.muted === true, deafened: st?.deafened === true });
+    this.host.changed();
+  }
+
+  private onMemberMusic(s: Session, payload: Uint8Array): void {
+    if (!s.roster) return;
+    const st = decodeJson(payload);
+    const id = st?.id;
+    if (typeof id !== 'number' || !s.roster.members.some(m => m.id === id)) return;
+    const name = cleanMusicName(st?.name);
+    if (name) s.music.set(id, name); else s.music.delete(id);
     this.host.changed();
   }
 
@@ -1080,6 +1156,7 @@ export class GroupCalls {
     // for a moment, and a member who was in and out while my link was down is in commits I am about to be sent)
     for (const m of r.members) s.known.add(m.key);
     for (const id of [...s.muted.keys()]) if (!r.members.some(m => m.id === id)) s.muted.delete(id);
+    for (const id of [...s.music.keys()]) if (!r.members.some(m => m.id === id)) s.music.delete(id);
     // The control link works again: the admin is not given up on, and may carry my audio again
     s.deadRelays.delete(s.admin);
     s.allowed = new Set(r.members.map(m => m.key));
@@ -1089,6 +1166,7 @@ export class GroupCalls {
       s.state = 'active';
       clearTimeout(s.joinTimer);
       s.link?.socket.write(encodeGroupJson(GROUP.state, this.mine));
+      if (this.myMusic) s.link?.socket.write(encodeGroupJson(GROUP.music, { name: this.myMusic }));
       s.started = this.now();
       this.startTimers(s);
       this.ensureServing(s);
@@ -1171,6 +1249,40 @@ export class GroupCalls {
     this.emit(s, frame, last, levelByte(levelDb), opus, 0);
   }
 
+  // My music in the call: one Opus packet of it, from the page. It is a stream of its own (the music flag) and goes whether I am muted or
+  // deafened or not: those are about my voice and what I hear. `last` ends the music (it was paused or finished), as it ends a talk; it is never part of the voice's burst.
+  sendMusic(frame: number, last: boolean, opus: Uint8Array): void {
+    const s = this.s;
+    if (!s || s.state !== 'active' || !s.roster || opus.length > MAX_GROUP_OPUS - AUDIO_TAG) return;
+    if (!s.keys.cur) { this.stats.unkeyed++; return; }
+    this.emit(s, frame, last, 127, opus, AUDIO_FLAG.music);
+  }
+
+  // One packet of a sound effect I play: a stream of its own (the fx flag), apart from my voice and from my music. No name of it is told to the call.
+  sendFx(frame: number, last: boolean, opus: Uint8Array): void {
+    const s = this.s;
+    if (!s || s.state !== 'active' || !s.roster || opus.length > MAX_GROUP_OPUS - AUDIO_TAG) return;
+    if (!s.keys.cur) { this.stats.unkeyed++; return; }
+    this.emit(s, frame, last, 127, opus, AUDIO_FLAG.fx);
+  }
+
+  // The name of the song I play ('' for none), told to everyone in the call; it is kept for a call I join later
+  setMusic(name: string): void {
+    this.myMusic = cleanMusicName(name);
+    const s = this.s;
+    if (!s || s.state !== 'active') return;
+    if (s.role === 'admin') {
+      const me = s.members.get(this.callKey)?.id ?? 0;
+      if (this.myMusic) s.music.set(me, this.myMusic); else s.music.delete(me);
+      this.broadcast(s, encodeGroupJson(GROUP.music, { id: me, name: this.myMusic }));
+    } else if (s.link && !s.link.socket.destroyed) {
+      const me = s.roster?.members.find(m => m.key === this.callKey);
+      if (me) { if (this.myMusic) s.music.set(me.id, this.myMusic); else s.music.delete(me.id); }
+      s.link.socket.write(encodeGroupJson(GROUP.music, { name: this.myMusic }));
+    }
+    this.host.changed();
+  }
+
   private emit(s: Session, frame: number, last: boolean, level: number, opus: Uint8Array, flags: number): void {
     const id = this.myId(s);
     const keys = s.keys.cur;
@@ -1179,7 +1291,9 @@ export class GroupCalls {
     // A counter that is used up is not wrapped round: a new epoch would start it again, and nothing else may
     if (s.seq >= 0xffffffff) return;
     // The burst's keepalive: while a burst is on and the page goes quiet mid-way, a silent packet keeps listeners from dropping it
-    if (last) { if (s.burst) clearInterval(s.burst.timer); s.burst = undefined; }
+    // (the music is not part of the voice's burst)
+    if (flags & (AUDIO_FLAG.music | AUDIO_FLAG.fx)) { /* no burst */ }
+    else if (last) { if (s.burst) clearInterval(s.burst.timer); s.burst = undefined; }
     else if (!(flags & AUDIO_FLAG.keepalive)) this.touchBurst(s, frame);
     const header = groupAudioPayload({ flags: flags | (last ? AUDIO_FLAG.last : 0), sender: id, seq: s.seq, frame, level, epoch: keys.low, opus: new Uint8Array(0) });
     const sealed = keys.seal(id, s.seq, header, opus);
@@ -1242,12 +1356,16 @@ export class GroupCalls {
     void frame;
     const now = this.now();
     s.audioAt = now;
+    // Music is a stream of its own: its own allowance, and it is not one of the loudest speakers, so it never pushes a voice out (or is pushed out)
+    const fx = (payload[0] & AUDIO_FLAG.fx) !== 0;
+    const music = (payload[0] & AUDIO_FLAG.music) !== 0 || fx;
     if (from === 'local') {
       // Each sender may use 1.5 times the nominal bitrate plus the header and the tag, with half a second of slack for bursts
       // Counted from the highest bitrate a person can pick (it was 64 kbit/s: someone who set 96 or 128 was cut short, a packet in every few, for as long as they talked)
-      const perSecond = 1.5 * (Math.max(this.o.audioKbps ?? 0, MAX_AUDIO_KBPS) * 125 + (AUDIO_HEADER + AUDIO_TAG) * 100);
-      let b = s.buckets.get(sender);
-      if (!b) s.buckets.set(sender, b = { tokens: perSecond / 2, at: now });
+      const perSecond = 1.5 * (Math.max(this.o.audioKbps ?? 0, music ? MAX_MUSIC_KBPS : MAX_AUDIO_KBPS) * 125 + (AUDIO_HEADER + AUDIO_TAG) * 100);
+      const slot = fx ? sender + FX_BUCKET : music ? sender + MUSIC_BUCKET : sender;
+      let b = s.buckets.get(slot);
+      if (!b) s.buckets.set(slot, b = { tokens: perSecond / 2, at: now });
       b.tokens = Math.min(perSecond / 2, b.tokens + (now - b.at) * perSecond / 1000);
       b.at = now;
       if (b.tokens < payload.length) { this.stats.rateLimited++; return; }
@@ -1258,7 +1376,8 @@ export class GroupCalls {
     const router = s.router ??= makeRouter(s.active, s.local);
     const level = payload[11] & 0x7f;
     let toClients: boolean, toRelays = false;
-    if (from === 'peer') toClients = router.remote(sender, level, last, now).toClients;
+    if (music) { toClients = true; toRelays = from !== 'peer'; }
+    else if (from === 'peer') toClients = router.remote(sender, level, last, now).toClients;
     else ({ toClients, toRelays } = router.local(sender, level, last, now));
     // The end of a burst goes to everyone either way, so that listeners can clear who is speaking
     if (!toClients && !toRelays) { this.stats.notActive++; return; }
@@ -1318,7 +1437,7 @@ export class GroupCalls {
     }
     this.stats.opened++;
     this.stats.received++;
-    this.o.host.audio?.(a.sender, a.frame, (a.flags & AUDIO_FLAG.last) !== 0, r.opus);
+    this.o.host.audio?.(a.sender, a.frame, (a.flags & AUDIO_FLAG.last) !== 0, r.opus, (a.flags & AUDIO_FLAG.music) !== 0, (a.flags & AUDIO_FLAG.fx) !== 0);
   }
 
   // The keys a frame was sealed with: this epoch's, or the last one's for a moment; 'later' when it is for an epoch ahead of me
@@ -2428,7 +2547,7 @@ export class GroupCalls {
   private handOver(s: Session, staying: boolean): void {
     if (!s.group || s.role !== 'member' || !s.roster) return;
     const successors = s.roster.members.map(m => m.key).filter(k => k !== s.admin);
-    this.host.handover?.({ groupId: s.group.id, callId: s.callId, name: s.name, successors, staying, ...(s.group.channel && { channel: s.group.channel }) });
+    this.host.handover?.({ groupId: s.group.id, callId: s.callId, name: s.name, successors, staying, ...(s.group.channel && { channel: s.group.channel }), ...(s.since !== undefined && { since: s.since }) });
   }
 
   // The call of a saved group that I am in without its host
@@ -2458,7 +2577,8 @@ export class GroupCalls {
     const members = (roster?.members ?? []).map(m => {
       const friend = m.key === this.callKey ? undefined : this.host.friendOfCallKey(m.key);
       const mute = s.muted.get(m.id);
-      return { id: m.id, key: m.key, ...(friend && { friend }), name: m.name, muted: mute?.muted === true, deafened: mute?.deafened === true };
+      const music = s.music.get(m.id);
+      return { id: m.id, key: m.key, ...(friend && { friend }), name: m.name, muted: mute?.muted === true, deafened: mute?.deafened === true, ...(music && { music }) };
     });
     return {
       callId: s.callId, name: s.name, role: s.role, state: s.state, relay: s.assign?.primary ?? s.relay,

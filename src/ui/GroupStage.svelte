@@ -4,6 +4,7 @@
   import MediaFill from './MediaFill.svelte';
   import VoiceStage from './VoiceStage.svelte';
   import { groupMedia } from '../lib/group-media.svelte.ts';
+  import CallTimer from './CallTimer.svelte';
   import type { StageView } from '../lib/stage-view.ts';
   import ResizeHandle from './ResizeHandle.svelte';
   import { p2p } from '../lib/p2p.svelte.ts';
@@ -23,7 +24,9 @@
   // the name and the call's buttons, and cards that fill the room, as tall as the stage was dragged (the handle under it; the size is the
   // same as the server's). Right-click a card: your own opens its card background (like in a server), another person's their volume.
   // Without a call here, one line that says so and offers to start or join it.
-  let { group, onmembers, fill = false }: { group: P2pSavedGroup; onmembers?: () => void; fill?: boolean } = $props();
+  let { group, onmembers, fill = false, callTimer = false }: { group: P2pSavedGroup; onmembers?: () => void; fill?: boolean; callTimer?: boolean } = $props();
+  // The phone's layout has no channel list to show the counter in, so the call's bar does
+  const since = $derived(callTimer ? group.call?.since : undefined);
 
   const call = $derived(myCallIn(group));
   const active = $derived(call?.state === 'active');
@@ -135,7 +138,7 @@
 </script>
 
 {#if call && stage}
-  <VoiceStage group={stage} {fill}>
+  <VoiceStage group={stage} {fill} {since}>
     {#snippet actions()}
       {#if onmembers}<button class="icon-btn" title="People" aria-label="People" onclick={onmembers}><Icon name="users" size={18} /></button>{/if}
     {/snippet}
@@ -146,6 +149,7 @@
       <button class="title" onclick={toggle} aria-expanded={!folded}>
         <svg class="caret" class:collapsed={folded} width="10" height="10" viewBox="0 0 10 10" aria-hidden="true"><path d="M2 3l3 4 3-4" fill="none" stroke="currentColor" stroke-width="1.6" /></svg>
         <span class="name">{group.name}</span>
+        {#if since !== undefined}<CallTimer {since} />{/if}
         <span class="count">{cards.length}</span>
         <span class="live"><Icon name="channel" size={14} /> {active ? summary(call) : 'Joining…'}</span>
         {#if folded}
@@ -187,7 +191,7 @@
   <div class="stage idle" aria-label="Call">
     <header class="top">
       {#if group.call}
-        <span class="liner"><span class="live"><Icon name="channel" size={14} /> Call in progress, {group.call.size} {group.call.size === 1 ? 'person' : 'people'}</span></span>
+        <span class="liner"><span class="live"><Icon name="channel" size={14} /> Call in progress, {group.call.size} {group.call.size === 1 ? 'person' : 'people'}</span>{#if since !== undefined} <CallTimer {since} />{/if}</span>
         <button class="btn primary" disabled={blocked} onclick={() => callOrJoin(group)}><Icon name="phone" size={16} />{callLabel(group)}</button>
       {:else}
         <span class="liner dim">{note || 'No call right now. Starting one rings the members who are online.'}</span>

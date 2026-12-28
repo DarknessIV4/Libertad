@@ -58,7 +58,7 @@ export function decodeJson(payload: Uint8Array): Record<string, unknown> | null 
 
 // Screen sharing, the camera and Watch Together signal each other with the same packets they send through a Mumble
 // server as plugin data. In a call they travel on the call's own connection instead: [channel][packet].
-export const SIGNAL_CHANNEL = { share: 1, watch: 2 } as const;
+export const SIGNAL_CHANNEL = { share: 1, watch: 2, draw: 3 } as const;
 export type SignalChannel = typeof SIGNAL_CHANNEL[keyof typeof SIGNAL_CHANNEL];
 // Larger than one packet of any signal (they are cut to 1000 bytes), far below MAX_FRAME
 export const MAX_SIGNAL = 8 * 1024;
@@ -73,7 +73,7 @@ export const encodeSignalFrame = (channel: SignalChannel, packet: Uint8Array): U
 export function decodeSignalFrame(payload: Uint8Array): { channel: SignalChannel; packet: Uint8Array } | null {
   if (payload.length < 2 || payload.length > MAX_SIGNAL + 1) return null;
   const channel = payload[0];
-  if (channel !== SIGNAL_CHANNEL.share && channel !== SIGNAL_CHANNEL.watch) return null;
+  if (channel !== SIGNAL_CHANNEL.share && channel !== SIGNAL_CHANNEL.watch && channel !== SIGNAL_CHANNEL.draw) return null;
   return { channel, packet: payload.slice(1) };
 }
 
@@ -219,6 +219,8 @@ export interface P2pGroupMember {
   name: string;
   muted: boolean;
   deafened: boolean;
+  // The music this member plays in the call (the name of the song); absent when none
+  music?: string;
 }
 // What became of someone I invited (admin only). 'joining': they accepted and are connecting.
 export interface P2pGroupInvite { key: string; name: string; state: 'ringing' | 'joining' | 'declined' | 'busy' | 'unanswered' | 'offline' | 'failed' }
@@ -287,8 +289,9 @@ export interface P2pSavedGroupMember {
   self: boolean;
 }
 // A call of the group that is on. mine: I am in it (joining or active). size: how many people are in it.
-// ch: the voice channel it is in (absent: the group's own Call)
-export interface P2pSavedGroupCall { callId: string; name: string; admin: string; size: number; mine: boolean; ch?: string }
+// ch: the voice channel it is in (absent: the group's own Call). since: when it started by this device's clock, for the counter (absent while
+// not known, or when its host runs an older version)
+export interface P2pSavedGroupCall { callId: string; name: string; admin: string; size: number; mine: boolean; ch?: string; since?: number }
 export interface P2pSavedGroup {
   id: string;
   name: string;

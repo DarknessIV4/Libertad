@@ -18,7 +18,7 @@ class StreamLite {
   }
 
   get active(): boolean {
-    return streamLiteActive(store.settings.streamLite !== false, this.facts);
+    return streamLiteActive(store.settings.streamLite === true, this.facts);
   }
 }
 

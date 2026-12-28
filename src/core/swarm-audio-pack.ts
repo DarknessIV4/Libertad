@@ -1,4 +1,4 @@
-// Sound in the swarm: Opus packets (20 ms each) are put together in packs of up to 5 (100 ms), and a pack is one swarm frame
+// Sound in the swarm: Opus packets (20 ms each) are put together in small packs (swarm-audio.ts uses 2, 40 ms), and a pack is one swarm frame
 // with FLAG_AUDIO. Pure code, no DOM (test/swarm-audio-pack.test.ts). Strict: anything off is null.
 //
 //   byte 0: version (1)   byte 1: channels (1 or 2)   bytes 2..5: sample rate   byte 6: packet count (1..10)

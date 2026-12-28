@@ -1,6 +1,7 @@
 <script lang="ts">
   import Icon from './Icon.svelte';
   import Avatar from './Avatar.svelte';
+  import ServerMusicRow from './ServerMusicRow.svelte';
   import ChannelNode from './ChannelNode.svelte';
   import { session } from '../lib/session.svelte.ts';
   import { menu } from '../lib/menu.svelte.ts';
@@ -307,6 +308,7 @@
               <span class="state" class:admin={u.mute || u.suppress} title={u.mute ? 'Muted by server' : u.suppress ? 'Suppressed' : 'Muted'}><Icon name="mic-off" size={14} /></span>
             {/if}
           </button>
+          <ServerMusicRow user={u} indent={30 + depth * 14} />
         </li>
       {/each}
     </ul>

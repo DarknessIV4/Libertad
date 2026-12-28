@@ -106,11 +106,19 @@
   let bootProblem = $state('');
   async function saveBootstrap() {
     const { list, bad } = parseBootstrap(bootText);
-    bootProblem = bad.length ? `Not used, because it is not host:port (a name or address, a colon, and a port): ${bad.join(', ')}` : '';
+    bootProblem = bad.length ? `Not used, because it is not host:port (a name or address, a colon, and a port) or a wss:// address: ${bad.join(', ')}` : '';
     s.dhtBootstrap = list.join('\n');
     bootText = s.dhtBootstrap;
     store.saveSettings();
     await p2p.setBootstrap(s.dhtBootstrap);
+  }
+
+  // ─── Connect without a server: kept as a "direct:on" line in the same list ───
+  const directOn = $derived(/^direct:/m.test(s.dhtBootstrap));
+  function setDirect(on: boolean) {
+    const rest = s.dhtBootstrap.split('\n').filter(l => l && !l.startsWith('direct:'));
+    bootText = [...rest, ...(on ? ['direct:on'] : [])].join('\n');
+    void saveBootstrap();
   }
 
   // ─── Chat and files ───
@@ -206,18 +214,25 @@
 
 {#if fw?.supported}
   <h3>Firewall</h3>
-  <div class="hfield">
-    <button type="button" onclick={fixFirewall} disabled={fwBusy}>{fwBusy ? 'Waiting for permission...' : fw.done ? 'Allow through the firewall again' : 'Allow Libertad through the firewall'}</button>
+  <div class="hrow">
+    <button class="btn" type="button" onclick={fixFirewall} disabled={fwBusy}>{fwBusy ? 'Waiting for permission...' : fw.done ? 'Allow through the firewall again' : 'Allow Libertad through the firewall'}</button>
     <Help>Friends reach you over UDP. If your friends and you are both online but do not see each other, a firewall is usually blocking it. {fw.platform === 'win32' ? 'This adds one Windows Firewall rule for Libertad (Windows asks for permission).' : `This opens UDP ${fw.port}-${fw.port + 1} in ufw or firewalld (you are asked for your password). By hand: sudo ufw allow ${fw.port}:${fw.port + 1}/udp`}</Help>
   </div>
   {#if fwText}<p class="help">{fwText}</p>{/if}
 {/if}
 
+<div class="hrow">
+  <label class="check"><input type="checkbox" checked={directOn} onchange={e => setDirect(e.currentTarget.checked)} /> Connect without a server when UDP is blocked</label>
+  <Help>
+    <p>For friends, calls and groups. This computer takes encrypted connections on TCP port 8443 (changeable in Developer, Network Ports), asks to open it in your firewall and asks your router to open it (UPnP), so a friend whose network blocks UDP can reach you, or reach another friend through you. Your computer then also passes their HyperDHT traffic on as UDP. Turn it on for both people.</p>
+    <p>To find each other, your IP address is published on public BitTorrent trackers under a code made from your friend key. Anyone who has your friend code can look it up. It only works if at least one person involved, or a friend you both have, can be reached from the internet.</p>
+  </Help>
+</div>
 <h3>Advanced</h3>
-<label for="s-boot">DHT bootstrap nodes <span class="opt">(optional)</span></label>
+<label for="s-boot">DHT bootstrap nodes and tunnels <span class="opt">(optional)</span></label>
 <div class="hfield">
-  <textarea id="s-boot" rows="3" bind:value={bootText} onchange={saveBootstrap} placeholder="bootstrap.example.com:49737" autocomplete="off" spellcheck="false"></textarea>
-  <Help>Friends and group calls find each other through the HyperDHT network, which starts from a few public nodes. Leave this empty to use them. Name your own (one host:port on each line) if your network blocks the public ones or you run your own. Group calls and friend calls need no other server. Going online again applies a change.</Help>
+  <textarea id="s-boot" rows="3" bind:value={bootText} onchange={saveBootstrap} placeholder="bootstrap.example.com:49737  or  wss://tunnel.example.com" autocomplete="off" spellcheck="false"></textarea>
+  <Help>Friends and group calls find each other through the HyperDHT network, which starts from a few public nodes. Leave this empty to use them. Name your own (one host:port on each line) if your network blocks the public ones or you run your own. If a network blocks UDP, friends, calls and groups cannot connect this way: add the address of a tunnel (wss://, scripts/tunnel.mjs) on both people's devices. It is used only when a direct try fails, and it sees your IP address but not what is said. Going online again applies a change.</Help>
 </div>
 {#if bootProblem}<p class="help warn">{bootProblem}</p>{/if}
 

@@ -6,6 +6,8 @@ export const ICON_PATHS: Record<string, string> = {
   'headphones-off': 'M3 14v-2a9 9 0 0 1 18 0v2M21 14v7h-4v-7zM3 14v7h4v-7zM3 3l18 18',
   settings: 'M4 21v-7M4 10V3M12 21v-9M12 8V3M20 21v-5M20 12V3M1 14h6M9 8h6M17 16h6',
   plus: 'M12 5v14M5 12h14',
+  'chevron-down': 'M6 9l6 6 6-6',
+  folder: 'M3 6a1 1 0 0 1 1-1h5l2 2h9a1 1 0 0 1 1 1v10a1 1 0 0 1-1 1H4a1 1 0 0 1-1-1V6z',
   'flip-h': 'M12 3v18M8 7L3 17h5zM16 7l5 10h-5z',
   'flip-v': 'M3 12h18M7 8h10l-5-5zM7 16h10l-5 5z',
   pen: 'M4 20h4L19 9l-4-4L4 16v4zM13 7l4 4',
@@ -64,6 +66,12 @@ export const ICON_PATHS: Record<string, string> = {
   eraser: 'M20 20H7L3 16l10-10 7 7-6.5 7M6 11l7 7',
   'skip-previous': 'M6 6l6 12-6 12V6zM18 6l6 12-6 12V6z',
   'skip-next': 'M6 6l6 12-6 12V6zM18 6l6 12-6 12V6z',
+  // Previous and next sound: a bar and a triangle, in the 24 box
+  'sb-prev': 'M19 5v14L8 12zM5 5v14',
+  'sb-next': 'M5 5v14l11-7zM19 5v14',
+  // Shuffle (two crossing arrows) and repeat one sound (a loop with a 1)
+  shuffle: 'M16 3h5v5M4 20L21 3M21 16v5h-5M15 15l6 6M4 4l5 5',
+  'repeat-one': 'M17 2l4 4-4 4M3 11V10a4 4 0 0 1 4-4h14M7 22l-4-4 4-4M21 13v1a4 4 0 0 1-4 4H3M11 10h1v4',
   play: 'M6 4l14 8-14 8V4z',
   pause: 'M6 4h4v16H6zM14 4h4v16h-4z',
   volume: 'M3 9v6h4l5 5V4L7 9H3zm13.5 3c0-1.7-1.3-3-3-3s-3 1.3-3 3 1.3 3 3 3 3-1.3 3-3z',

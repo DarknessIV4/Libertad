@@ -107,7 +107,7 @@
   <main>
     <div class="screen">
       {#if screen === 'rooms'}<Rooms {onadd} {onedit} {onbrowse} onchat={() => (chosen = 'chat')} />
-      {:else if screen === 'chat' && group}<GroupMain {group} showMenu={!wide} onmenu={() => (chosen = 'rooms')} onpanel={() => (groupPanel = !groupPanel)} />
+      {:else if screen === 'chat' && group}<GroupMain {group} callTimer showMenu={!wide} onmenu={() => (chosen = 'rooms')} onpanel={() => (groupPanel = !groupPanel)} />
       {:else if screen === 'chat'}<ChatScreen back={!wide} onback={() => (chosen = 'rooms')} />
       {:else if screen === 'voice'}<VoiceScreen onrooms={() => (chosen = 'rooms')} onchat={() => (chosen = 'chat')} />
       {:else if screen === 'friends'}<FriendsScreen onchat={() => (chosen = 'chat')} />

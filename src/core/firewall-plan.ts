@@ -3,7 +3,7 @@
 export const RULE_NAME = 'Libertad';
 
 export type Proto = 'udp' | 'tcp';
-export type PortId = 'friends' | 'devices' | 'torrent' | 'torrentDht' | 'pair' | 'app';
+export type PortId = 'friends' | 'devices' | 'direct' | 'torrent' | 'torrentDht' | 'pair' | 'app';
 // internet: other computers reach it from outside; lan: only the local network; local: only this computer (127.0.0.1), no firewall rule needed
 export type PortScope = 'internet' | 'lan' | 'local';
 
@@ -15,6 +15,8 @@ export interface PortDef {
   editable: boolean;
   // The port when nothing else is saved; 0 = one is chosen at random once and then kept
   fixed: number;
+  // For an editable port with a usual number: what it starts as, instead of a random one
+  initial?: number;
   purpose: string;
 }
 
@@ -23,6 +25,8 @@ export const PORT_DEFS: PortDef[] = [
     purpose: 'Finding friends, calls and group chats. HyperDHT is UDP only; a blocked port makes friends show offline.' },
   { id: 'devices', label: 'HyperDHT (linked devices)', protos: ['udp'], scope: 'internet', editable: true, fixed: 0,
     purpose: 'The second HyperDHT node that keeps your own devices linked.' },
+  { id: 'direct', label: 'Direct connections (no server)', protos: ['tcp'], scope: 'internet', editable: true, fixed: 0, initial: 8443,
+    purpose: 'Friends on networks that block UDP connect here. Open only while "Connect without a server" is on in Networking.' },
   { id: 'torrent', label: 'Torrent peers', protos: ['tcp', 'udp'], scope: 'internet', editable: true, fixed: 0,
     purpose: 'Torrent Together: other peers connect here (TCP, and UDP for uTP).' },
   { id: 'torrentDht', label: 'Torrent DHT', protos: ['udp'], scope: 'internet', editable: true, fixed: 0,

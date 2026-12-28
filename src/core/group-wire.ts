@@ -29,7 +29,8 @@ export const GROUP = {
   probe: 16,      // Step 4: the paced burst that measures a member's upload (see Probe below)
   grant: 17,      // admin -> a member who has just been let in, in a call that belongs to a saved group: the group itself (see Saved groups below)
   takeover: 18,   // leaving admin -> the member who takes over: what only the admin held (the call's secret, the member numbers); only on the control link
-  handoff: 19     // leaving admin -> every member, signed: the call goes on under this member as admin
+  handoff: 19,    // leaving admin -> every member, signed: the call goes on under this member as admin
+  music: 20       // { name } from a member; { id, name } from the relay: what the member plays as music in the call ('' when nothing); not tied to mute or deafen
 } as const;
 export type GroupType = typeof GROUP[keyof typeof GROUP];
 
@@ -101,7 +102,7 @@ export function groupSigPayload(peer: number, channel: number, packet: Uint8Arra
 export function decodeGroupSig(payload: Uint8Array): { peer: number; channel: number; packet: Uint8Array } | null {
   if (payload.length <= SIG_HEADER || payload.length > SIG_HEADER + MAX_SIGNAL) return null;
   const channel = payload[2];
-  if (channel !== SIGNAL_CHANNEL.share && channel !== SIGNAL_CHANNEL.watch) return null;
+  if (channel !== SIGNAL_CHANNEL.share && channel !== SIGNAL_CHANNEL.watch && channel !== SIGNAL_CHANNEL.draw) return null;
   return { peer: new DataView(payload.buffer, payload.byteOffset, payload.byteLength).getUint16(0), channel, packet: payload.slice(SIG_HEADER) };
 }
 
@@ -115,7 +116,14 @@ export const AUDIO_HEADER = 14;
 export const AUDIO_TAG = 16;
 // The most the sealed part may be (an Opus packet is far smaller); a packet of Opus may be this much less the tag
 export const MAX_GROUP_OPUS = 4000;
-export const AUDIO_FLAG = { last: 1, keepalive: 2 } as const;
+// music: the frame is the member's music (the soundboard), a stream of its own beside their voice: it has its own place in the relay and its own decoder at the listener
+// fx: the frame is a sound effect the member plays (the soundboard's Effects), a third stream of its own, apart from the voice and from the music: its own place in the relay,
+// its own decoder, and a volume and mute of its own at each listener. No name of it is told to the call.
+export const AUDIO_FLAG = { last: 1, keepalive: 2, music: 4, fx: 8 } as const;
+
+// The longest name of music that is passed on
+export const MAX_MUSIC_NAME = 120;
+export const cleanMusicName = (v: unknown): string => typeof v === 'string' ? v.replace(/[\u0000-\u001f\u007f]/g, ' ').trim().slice(0, MAX_MUSIC_NAME) : '';
 
 // opus: what follows the header. On the wire in a call that is the sealed packet (ciphertext and tag); the member code opens it.
 export interface GroupAudio { flags: number; sender: number; seq: number; frame: number; level: number; epoch: number; opus: Uint8Array }
@@ -733,7 +741,10 @@ export function parseDoorHello(payload: Uint8Array): DoorHello | null {
 }
 
 // ch: the voice channel the call is in (absent: the group's own Call)
-export interface DoorCallState { callId: string; name: string; relayKey: string; size: number; active: boolean; ch?: string }
+export interface DoorCallState { callId: string; name: string; relayKey: string; size: number; active: boolean; ch?: string; age?: number; since?: number }
+// How long a call has been on, in ms, as told over the network. A length of time and not a clock time, so computers whose clocks differ agree.
+// since (never sent): when it started by my own clock, worked out from the age on arrival.
+export const cleanAge = (v: unknown): number | undefined => (typeof v === 'number' && Number.isFinite(v) && v >= 0 && v < 366 * 86400000 ? Math.floor(v) : undefined);
 const cleanCh = (v: unknown): string | undefined => (typeof v === 'string' && /^[0-9a-f]{8}$/.test(v) ? v : undefined);
 export function parseCallState(payload: Uint8Array): DoorCallState | null {
   const o = decodeJson(payload);
@@ -743,7 +754,8 @@ export function parseCallState(payload: Uint8Array): DoorCallState | null {
   if (o.active === false) return { callId, name: '', relayKey: '', size: 0, active: false };
   const relayKey = cleanCallKey(o.relayKey);
   const ch = cleanCh(o.ch);
-  return relayKey ? { callId, name: cleanMemberName(o.name), relayKey, size, active: true, ...(ch && { ch }) } : null;
+  const age = cleanAge(o.age);
+  return relayKey ? { callId, name: cleanMemberName(o.name), relayKey, size, active: true, ...(ch && { ch }), ...(age !== undefined && { age }) } : null;
 }
 
 // The ring over a door is the same as an invite over a friend link, without "from" (the door link says who is ringing)
@@ -756,7 +768,7 @@ export function parseDoorRing(payload: Uint8Array): DoorRing | null {
 }
 
 // What the admin hands a member it has just let in: the group (its secret, so the member can be in it from now on) and the people it knows
-export interface GroupGrant { groupId: string; name: string; secret: string; members: { key: string; name: string }[]; owner: string }
+export interface GroupGrant { groupId: string; name: string; secret: string; members: { key: string; name: string }[]; owner: string; age?: number }
 export function parseGrant(payload: Uint8Array): GroupGrant | null {
   const o = decodeJson(payload);
   const groupId = cleanGroupId(o?.groupId), secret = cleanGroupSecret(o?.secret);
@@ -767,5 +779,6 @@ export function parseGrant(payload: Uint8Array): GroupGrant | null {
     const key = cleanCallKey(e?.key);
     if (e && key) members.push({ key, name: cleanMemberName(e.name) });
   }
-  return { groupId, name: cleanGroupName(o.name), secret, members, owner: cleanCallKey(o.owner) };
+  const age = cleanAge(o.age);
+  return { groupId, name: cleanGroupName(o.name), secret, members, owner: cleanCallKey(o.owner), ...(age !== undefined && { age }) };
 }

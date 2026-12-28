@@ -247,7 +247,7 @@ export class SwarmHost {
       ...(h.why ? [['Encoder choice', h.why] as [string, string]] : []),
       ['Video bitrate', `${h.kbit} kbit/s at ${h.fps} fps`],
       ['Viewers in the swarm', `${this.recs.size} (${this.directCount} fed directly)`],
-      ['Sound', this.audio.active ? `${this.audio.kbit} kbit/s, Opus, sent like the picture` : 'none'],
+      ['Sound', this.audio.status],
       ['Sent to seeds', `${Math.round(n.bytesOut / 1000)} kB`],
       ['Seeds (fed directly)', this.names([...this.recs.values()].filter(r => r.direct).map(r => r.id)) || 'none'],
       ...(this.noSeed.size ? [['Direct connection failed', `${this.names([...this.noSeed].filter(id => this.recs.has(id)))}, fed by other viewers`] as [string, string]] : []),

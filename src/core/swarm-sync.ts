@@ -88,6 +88,52 @@ export class PlayoutSync {
   get holds(): Readonly<Record<Kind, number>> { return this.lastHold; }
 }
 
+// Sound waiting to be played, in the order it was captured, a little behind its fastest path. Packs come in bursts and out of
+// order (several neighbors feed a viewer): played as they arrive that crackles, and the older of two swapped packs is lost.
+// The cushion follows the jitter that was measured, so a clean link waits little and a poor one waits longer.
+export class SoundBuffer<T> {
+  private low = new WindowMin(6000);
+  // the slowest path seen, kept as the smallest of the negated values
+  private high = new WindowMin(6000);
+  private ref: number | null = null;
+  private q: { ts: number; due: number; item: T }[] = [];
+  private played: number | null = null;
+  private minMs: number;
+  private maxMs: number;
+  cushionMs: number;
+
+  constructor(minMs = 60, maxMs = 250) { this.minMs = minMs; this.maxMs = maxMs; this.cushionMs = minMs; }
+
+  // False when it cannot be used: a repeat, or older than what was already played. holdMs: the least to wait (the picture)
+  push(item: T, ts: number, now: number, holdMs = 0): boolean {
+    if (this.played !== null) {
+      const behind = diff(this.played, ts);
+      // far behind is not late: the sharer's clock started again
+      if (behind >= 0 && behind < 5000) return false;
+    }
+    if (this.q.some(x => x.ts === ts)) return false;
+    const raw = diff(now, ts);
+    this.ref ??= raw;
+    const lag = (raw - this.ref) | 0;
+    this.low.add(now, lag);
+    this.high.add(now, -lag);
+    const fast = this.low.get(now)!, slow = -this.high.get(now)!;
+    this.cushionMs = Math.min(this.maxMs, Math.max(this.minMs, slow - fast + 10));
+    const due = now + Math.max(holdMs, fast + this.cushionMs - lag);
+    let i = this.q.length;
+    while (i > 0 && diff(this.q[i - 1].ts, ts) > 0) i--;
+    this.q.splice(i, 0, { ts, due, item });
+    return true;
+  }
+  take(now: number): T[] {
+    const out: T[] = [];
+    while (this.q.length && this.q[0].due <= now) { const x = this.q.shift()!; this.played = x.ts; out.push(x.item); }
+    return out;
+  }
+  next(): number | null { return this.q.length ? this.q[0].due : null; }
+  clear(): void { this.q = []; this.played = null; }
+}
+
 // Frames waiting for their time. First in, first out: a frame never overtakes an earlier one.
 export class HoldQueue<T> {
   private q: { due: number; item: T }[] = [];

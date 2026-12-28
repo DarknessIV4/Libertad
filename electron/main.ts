@@ -3,6 +3,7 @@ import { isIgnorable } from './error-noise.ts';
 import { registerTorrent } from './torrent.ts';
 import { registerProfiles } from './profiles.ts';
 import { app, BrowserWindow, desktopCapturer, dialog, globalShortcut, ipcMain, net, screen, shell, session, systemPreferences, type WebContents } from 'electron';
+import { showPointer, hidePointer, clearPointers, probeScreens, askScreen, type ShownPointer } from './share-pointer.ts';
 import { promises as fs, createReadStream, readFileSync, existsSync, readdirSync, cpSync, mkdirSync, writeFileSync, appendFileSync, statSync, renameSync } from 'node:fs';
 import http from 'node:http';
 import { spawn } from 'node:child_process';
@@ -26,12 +27,15 @@ import { registerDeveloper, devStats } from './developer.ts';
 import { listGpus, planGpu } from './gpu.ts';
 import { udpChannel } from './udp-voice.ts';
 import { registerYoutubeAccount } from './youtube-account.ts';
+import { registerYoutubeAudio } from './youtube-audio.ts';
 import { registerOpensubtitlesAccount } from './opensubtitles-account.ts';
+import { registerYoutubeCompat } from './yt-compat.ts';
 import { setYoutubeQuality, setYoutubeRate, getYoutubeVideoSize, getYoutubeFrame, getYoutubePicture, hideYoutubeIndicator } from './yt-quality.ts';
 import { checkForUpdate, installUpdate, listReleases, installVersion, checkOnStartup, setUpdateSource, currentReleaseNotes } from './updater.ts';
 import { cleanUpdateUrl } from '../src/core/addons.ts';
 import { ShareAudio, pipewireAvailable, descendsFrom, VIRTUAL_MIC_LABEL, type AudioTarget } from './pipewire.ts';
 import { WindowsShareAudio, windowsExcludeSupported } from './win-audio.ts';
+import { registerSoundboard } from './soundboard.ts';
 
 // Linux on a Wayland desktop: the app runs on X11 (through XWayland) unless Settings > System says Wayland. As a native Wayland window
 // the call bar that is dragged out of the app (an always-on-top window that follows the cursor and goes back in when it is dropped on
@@ -196,7 +200,10 @@ function serveDist(): Promise<string> {
 // Screen sharing connects Libertad users directly. Chromium would hide this computer's addresses
 // behind names that only resolve on the local network, so two people on IPv6 could not reach
 // each other without a helper server. Only this app's own page runs here.
-const disabledFeatures = ['WebRtcHideLocalIpsWithMdns'];
+// CalculateNativeWinOcclusion: on Windows Chromium asks the system which windows are covered and marks a covered (or unfocused,
+// behind another app) window hidden, whatever the throttle setting says. A hidden page stops drawing, so a shared screen froze for
+// the viewers, and voice (played and mixed in the page) went quiet both ways until the window was in front again.
+const disabledFeatures = ['WebRtcHideLocalIpsWithMdns', 'CalculateNativeWinOcclusion'];
 // Lets the page list and switch the audio tracks of a video (the voice-over menu of Torrent Together)
 app.commandLine.appendSwitch('enable-blink-features', 'AudioVideoTracks');
 // Lets Settings > Developer force a garbage collection in the page to hunt leaks
@@ -455,14 +462,16 @@ ipcMain.on('window:hiddenApplied', (e, hidden: boolean, stats?: Record<string, n
   const wc = e.sender;
   void (async () => {
     const heap = async () => { const h = await wc.debugger.sendCommand('Runtime.getHeapUsage') as { usedSize: number; totalSize: number }; return `${Math.round(h.usedSize / 1048576)}/${Math.round(h.totalSize / 1048576)}MB used/total`; };
+    // The player's compatibility layer (yt-compat.ts) keeps the debugger attached: only let go of it if it was attached here
+    const wasAttached = wc.debugger.isAttached();
     try {
-      if (!wc.debugger.isAttached()) wc.debugger.attach('1.3');
+      if (!wasAttached) wc.debugger.attach('1.3');
       const before = await heap();
       await wc.debugger.sendCommand('HeapProfiler.collectGarbage');
       await wc.debugger.sendCommand('Memory.simulatePressureNotification', { level: 'critical' }).catch(() => {});
       if (dev()) console.log(`[throttle] page JS heap ${before} -> ${await heap()} after garbage collection and a memory-pressure signal`);
     } catch (err) { if (dev()) console.log('[throttle] could not trim the page:', (err as Error).message); }
-    finally { try { if (wc.debugger.isAttached()) wc.debugger.detach(); } catch { /* gone */ } }
+    finally { try { if (!wasAttached && wc.debugger.isAttached()) wc.debugger.detach(); } catch { /* gone */ } }
     if (dev()) console.log(`[throttle] ${mainHeap()} (before collecting)`);
     collectMain?.();
     setTimeout(() => { if (pageHidden) { collectMain?.(); if (dev()) console.log(`[throttle] after trimming | ${memory()} | ${mainHeap()}`); } }, 3000);
@@ -542,6 +551,7 @@ const conns = new Map<string, Conn>();
 
 registerFileStore();
 registerProfiles();
+registerSoundboard();
 const torrentEngine = registerTorrent(hardwareAcceleration);
 // A call with a friend (no Mumble connection) still needs the page: see applyHidden and armSleep
 const p2pCall = registerP2p(identities, () => { log('friend call', p2pCall.inCall() ? 'active' : 'ended'); applyHidden('friend call'); }, line => log('group', line));
@@ -747,6 +757,21 @@ ipcMain.handle('share:sources', async (_e, thumbnails: boolean) => {
   };
 });
 ipcMain.on('share:pick', (_e, id: string) => { pickedSource = String(id); });
+// Viewers pointing at the shared screen. Only the app's own window may ask
+// LIBERTAD_POINTER_PROBE: the test runs the Wayland way of finding the shared screen on X11
+const screenUnknown = () => onWayland() || !!process.env.LIBERTAD_POINTER_PROBE;
+ipcMain.handle('share:pointerAsk', e => e.sender === mainWindow?.webContents && screenUnknown() ? askScreen() : 0);
+ipcMain.handle('share:pointerDisplays', e => e.sender === mainWindow?.webContents && screenUnknown()
+  ? screen.getAllDisplays().map(d => ({ id: d.id, width: Math.round(d.bounds.width * d.scaleFactor), height: Math.round(d.bounds.height * d.scaleFactor) }))
+  : []);
+ipcMain.handle('share:pointerProbe', (e, round: number | null) =>
+  e.sender === mainWindow?.webContents && screenUnknown() ? probeScreens(round === 0 || round === 1 ? round : null) : []);
+ipcMain.on('share:pointerShow', (e, p: ShownPointer) => {
+  if (e.sender !== mainWindow?.webContents || !p || ![p.id, p.x, p.y, p.width, p.height, p.display].every(Number.isFinite)) return;
+  showPointer({ id: p.id, name: String(p.name).slice(0, 64), x: Math.min(1, Math.max(0, p.x)), y: Math.min(1, Math.max(0, p.y)),
+    sourceId: String(p.sourceId), surface: String(p.surface), width: p.width, height: p.height, display: p.display }, screenSources, screenUnknown());
+});
+ipcMain.on('share:pointerHide', (e, id: number) => { if (e.sender === mainWindow?.webContents) hidePointer(id); });
 
 ipcMain.on('tray:update', (_e, state: tray.TrayState) => tray.update(state));
 
@@ -1041,6 +1066,9 @@ function createWindow(woke = false): BrowserWindow {
   });
 
   mainWindow = win;
+  // Their windows must not outlive the page that moves them (nor keep the app open)
+  win.on('closed', clearPointers);
+  win.webContents.on('render-process-gone', clearPointers);
   // The page draws the title bar, so it is told when the window is maximized or full screen
   const sendState = () => { if (!win.isDestroyed()) win.webContents.send('window:state', { maximized: win.isMaximized(), fullscreen: win.isFullScreen() }); };
   win.on('maximize', sendState);
@@ -1111,7 +1139,10 @@ app.whenReady().then(async () => {
   // macOS asks once per app for microphone access
   if (process.platform === 'darwin') await systemPreferences.askForMediaAccess('microphone').catch(() => false);
   hideYoutubeIndicator();
+  // Before the first window: the player's frame is told what browser it is in, and which codecs it may use, as it is created
+  registerYoutubeCompat();
   registerYoutubeAccount(() => mainWindow);
+  registerYoutubeAudio();
   registerOpensubtitlesAccount(() => mainWindow);
   // (the referrer YouTube's embeds need is added in youtube-account.ts, which owns the session's header listener)
 

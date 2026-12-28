@@ -207,7 +207,14 @@ export interface P2pApi {
   sendAudio(frame: number, last: boolean, opus: Uint8Array): void;
   // Group calls: one Opus packet of my voice (level: my input level in dBFS), and one of a member's (by their number in the roster)
   groupAudio(frame: number, last: boolean, level: number, opus: Uint8Array): void;
-  onGroupAudio(fn: (id: number, frame: number, last: boolean, opus: Uint8Array) => void): () => void;
+  // music: the packet is the member's music (the soundboard), a stream of its own beside their voice
+  // fx: the packet is a sound effect the member plays (the soundboard's Effects), a stream of its own beside their voice and their music
+  onGroupAudio(fn: (id: number, frame: number, last: boolean, opus: Uint8Array, music?: boolean, fx?: boolean) => void): () => void;
+  // My music in a group call, sent whatever my mute and deafen are, and the name of the song ('' for none). Desktop only.
+  groupMusic?(frame: number, last: boolean, opus: Uint8Array): void;
+  // A sound effect I play in a group call: a stream of its own, no name of it is told to the call
+  groupFx?(frame: number, last: boolean, opus: Uint8Array): void;
+  setGroupMusic?(name: string): void;
   // Setup messages for what is shared in the call (core/p2p-wire.ts SIGNAL_CHANNEL); false when no call is active
   sendSignal(channel: number, packet: Uint8Array): Promise<boolean>;
   onSignal(fn: (key: string, channel: number, packet: Uint8Array) => void): () => void;
@@ -294,6 +301,10 @@ interface NativeApi extends PlatformApi {
     // Asks where to save a picture and writes it; the path, or null when cancelled
     saveFrame(name: string, bytes: Uint8Array): Promise<string | null>;
   };
+  // The soundboard's playlist: music on this computer (desktop only; see electron/soundboard.ts)
+  soundboard: SoundboardApi;
+  // The soundboard's effects, kept in the app's own data (desktop; see electron/soundboard.ts)
+  effects: EffectsApi;
   // Torrent Together (desktop only). Errors come back as rejections with a sentence a person can read, see torrentError.
   torrent: {
     // A magnet link, a bare info hash or the address of a .torrent file; resolves once the file list is known
@@ -435,6 +446,25 @@ interface NativeApi extends PlatformApi {
   youtube: {
     // Videos matching a title typed by the person
     search(query: string): Promise<YoutubeResult[]>;
+    // The audio of a video as a file's bytes and its extension (webm, m4a...), to play in the soundboard (see electron/youtube-audio.ts). It is kept in
+    // the app's data under the video's title (`path`: where; empty when it could not be kept) and read from there when asked for again.
+    audio(id: string, title?: string): Promise<{ bytes: Uint8Array; ext: string; path: string }>;
+    // The music kept in the app's data: the tracks (the playlist's Youtube section), deleting one, and showing the folder in the file manager
+    library: {
+      list(): Promise<{ path: string; name: string; id: string }[]>;
+      remove(file: string): Promise<void>;
+      openFolder(): Promise<string>;
+    };
+    // yt-dlp, which fetches that audio: the app's own copy (in its data folder), one the system has, or none
+    ytdlp: {
+      status(): Promise<{ state: 'missing' | 'app' | 'system'; version: string }>;
+      download(): Promise<{ state: 'missing' | 'app' | 'system'; version: string }>;
+      // Replaces the app's own copy when a newer release is out
+      check(): Promise<{ status: { state: 'missing' | 'app' | 'system'; version: string }; result: 'current' | 'updated' | 'unavailable'; latest: string }>;
+      // Deletes the app's own copy (the music it downloaded stays); the status after: a copy on the system, or none
+      remove(): Promise<{ state: 'missing' | 'app' | 'system'; version: string }>;
+      onProgress(fn: (pct: number) => void): () => void;
+    };
     account(): Promise<YoutubeAccountState>;
     // The app's own sign-in window (asks like Firefox; Google may still refuse); resolves when it closes
     signIn(): Promise<YoutubeAccountState>;
@@ -472,9 +502,14 @@ interface NativeApi extends PlatformApi {
   // Sets the playback speed inside the YouTube player's frame
   youtubeRate(rate: number): Promise<{ method: 'api' | 'menu' | 'none'; rate?: number; error?: string }>;
   // What the YouTube picture is really doing (clock, decoded frames, brightness), to notice that it has gone black; null without a player
-  youtubePicture(): Promise<{ video: boolean; time?: number; paused?: boolean; ended?: boolean; ready?: number; width?: number; height?: number; frames?: number; dropped?: number; luma?: number; quality?: string; error?: number; shown?: boolean; failure?: string; buffered?: number; seeking?: boolean } | null>;
+  youtubePicture(): Promise<{ video: boolean; time?: number; paused?: boolean; ended?: boolean; ready?: number; width?: number; height?: number; frames?: number; dropped?: number; luma?: number; quality?: string; error?: number; shown?: boolean; failure?: string; buffered?: number; seeking?: boolean; netErrors?: number } | null>;
   // The latest failed requests to YouTube's video servers, newest first
   youtubeNet(): Promise<string[]>;
+  // What the player is told about the browser (chrome, firefox or off) and which codecs it may pick (h264 only, no AV1, or its own choice); applied when the player loads
+  youtubeCompat?(): Promise<{ identity: 'chrome' | 'firefox' | 'off'; codecs: 'h264' | 'no-av1' | 'off'; effective: 'chrome' | 'firefox' | 'off' }>;
+  youtubeSetCompat?(next: { identity?: 'chrome' | 'firefox' | 'off'; codecs?: 'h264' | 'no-av1' | 'off' }): Promise<{ identity: 'chrome' | 'firefox' | 'off'; codecs: 'h264' | 'no-av1' | 'off'; effective: 'chrome' | 'firefox' | 'off' }>;
+  // For one video: another identity after the first did not help (null puts it back)
+  youtubeCompatTry?(who: 'chrome' | 'firefox' | 'off' | null): Promise<unknown>;
   // Writes a line to libertad.log in the data folder
   youtubeLog(text: string): Promise<void>;
   // The size of the picture the YouTube player plays (null while unknown)
@@ -487,6 +522,16 @@ interface NativeApi extends PlatformApi {
   publicServers(url: string): Promise<PublicServer[]>;
   onContextMenu(fn: (params: ContextParams) => void): void;
   editAction(action: string, arg?: unknown): void;
+  // A viewer's pointer on the real screen, over what is shared (electron/share-pointer.ts). Desktop only
+  pointerShow?(pointer: { id: number; name: string; x: number; y: number; sourceId: string; surface: string; width: number; height: number; display: number }): void;
+  // Puts a coloured square on each display (round 0 or 1; null takes them away) when the system does not say which one is
+  // shared (Wayland); empty otherwise
+  pointerProbe?(round: number | null): Promise<{ display: number; rgb: [number, number, number] }[]>;
+  // The displays and their sizes in real pixels, where the screen has to be looked for; empty otherwise
+  pointerDisplays?(): Promise<{ id: number; width: number; height: number }[]>;
+  // A button on each display for the person to say which one they share (0: none, a window)
+  pointerAsk?(): Promise<number>;
+  pointerHide?(id: number): void;
   // Screens and windows that can be shared; pick one before calling getDisplayMedia
   // chosen: the system's own picker already asked (Wayland), so `sources` is the one answer
   // Thumbnails are slower to get and can fail; ask for the names first
@@ -528,6 +573,36 @@ export interface ContextParams {
   editFlags: { canUndo: boolean; canRedo: boolean; canCut: boolean; canCopy: boolean; canPaste: boolean; canSelectAll: boolean };
 }
 
+// What the soundboard needs of the device's files: the desktop app reads the computer's folders (electron/soundboard.ts); the phone keeps
+// copies of the music files it was given inside the app (lib/soundboard-source.ts)
+export interface SoundboardApi {
+  // A Choose-a-folder or Choose-music window: the paths and names chosen, or null when cancelled
+  pick(kind: 'folder' | 'file'): Promise<{ path: string; name: string }[] | null>;
+  // The music inside each folder now, as a tree (the music in it and the folders under it that hold music), or null for a folder that is not there any more
+  scan(folders: string[]): Promise<{ path: string; tree: SoundboardNode | null }[]>;
+  exist(files: string[]): Promise<{ path: string; exists: boolean }[]>;
+  // The bytes of one music file, to play it (rejects when it is gone, is not music or is too large)
+  read(file: string): Promise<Uint8Array>;
+  // The tags of music files (title, artist, album, album artist, genre, year), for searching; a file whose tags can not be read has none. Asked a few at a time.
+  meta(files: string[]): Promise<{ path: string; title?: string; artist?: string; album?: string; albumArtist?: string; genre?: string; year?: string }[]>;
+  // Lets go of a single file that was taken out of the playlist (the phone deletes its copy; the desktop has nothing to do)
+  forget?(file: string): Promise<void>;
+  // false: only music files can be added, not folders (the phone)
+  folders: boolean;
+}
+// The effects live inside the app (the desktop's data folder; the phone's own storage), copied from what the person chose, so the original may be deleted
+export interface EffectsApi {
+  // A Choose-a-folder or Choose-sounds window; what is chosen is copied into the app. How many sounds were added (0 when cancelled).
+  add(kind: 'folder' | 'file'): Promise<number>;
+  // The sounds the app holds: `files` are the single ones (Local), `folders` the added folders with their folders under them
+  list(): Promise<SoundboardNode>;
+  read(id: string): Promise<Uint8Array>;
+  // Deletes a sound, or a folder of them, from the app
+  remove(id: string): Promise<void>;
+  // false: only sound files can be added, not folders (the phone)
+  folders: boolean;
+}
+export interface SoundboardNode { path: string; name: string; files: { path: string; name: string }[]; folders: SoundboardNode[] }
 export interface ScreenSource { id: string; name: string; thumbnail: string }
 export interface PublicServer { name: string; host: string; port: number; url: string; country: string; countryCode: string; continent: string; ca: boolean }
 export interface PingResult { ping: number; users: number; maxUsers: number; bandwidth: number; version: string }

@@ -1,4 +1,6 @@
 <script lang="ts">
+  import DrawPage from './ui/DrawPage.svelte';
+  import { drawRoom } from './lib/draw-room.svelte.ts';
   import ServerRail from './ui/ServerRail.svelte';
   import { applyCustom, clearCustom, cleanColors } from './lib/theme.ts';
   import Sidebar from './ui/Sidebar.svelte';
@@ -27,6 +29,10 @@
   import IdentityWizard from './ui/IdentityWizard.svelte';
   import QuickAudio from './ui/QuickAudio.svelte';
   import ShareSoundMenu from './ui/ShareSoundMenu.svelte';
+  import SoundboardMenu from './ui/SoundboardMenu.svelte';
+  import SoundboardSettings from './ui/SoundboardSettings.svelte';
+  import SoundboardAddDialog from './ui/SoundboardAddDialog.svelte';
+  import { soundboardLibrary, effectsLibrary } from './lib/soundboard-library.svelte.ts';
   import UserInfoDialog from './ui/UserInfoDialog.svelte';
   import ChannelDialog from './ui/ChannelDialog.svelte';
   import PublicServers from './ui/PublicServers.svelte';
@@ -289,6 +295,10 @@
 {#if ui.settingsOpen}<SettingsDialog tab={ui.settingsTab} onclose={() => { ui.settingsOpen = false; ui.settingsTab = 'quick'; }} />{/if}
 {#if ui.quickAudio}<QuickAudio />{/if}
 {#if ui.shareSound && share.stream && share.kind === 'screen'}<ShareSoundMenu />{/if}
+{#if ui.soundboardMenu}<SoundboardMenu />{/if}
+{#if ui.soundboardSettings}<SoundboardSettings />{/if}
+{#if soundboardLibrary.pending[0]}{#key soundboardLibrary.pending[0].path}<SoundboardAddDialog item={soundboardLibrary.pending[0]} />{/key}
+{:else if effectsLibrary.pending[0]}{#key effectsLibrary.pending[0].path}<SoundboardAddDialog item={effectsLibrary.pending[0]} lib={effectsLibrary} />{/key}{/if}
 {#if ui.userInfo != null && session.status === 'connected'}
   {#key ui.userInfo}<UserInfoDialog target={ui.userInfo} onclose={() => (ui.userInfo = null)} />{/key}
 {/if}
@@ -299,6 +309,7 @@
 {#if ui.channelDialog && session.status === 'connected'}
   {#key ui.channelDialog}<ChannelDialog {...ui.channelDialog} onclose={() => (ui.channelDialog = null)} />{/key}
 {/if}
+{#if drawRoom.view}{#key drawRoom.view}<DrawPage width={drawRoom.view.w} height={drawRoom.view.h} onclose={() => drawRoom.leave()} />{/key}{/if}
 {#if share.dialog}<ShareDialog onclose={() => (share.dialog = null)} />{/if}
 {#if ui.roomPicker}<RoomPicker serverId={ui.roomPicker.serverId} onclose={() => (ui.roomPicker = null)} />{/if}
 <UpdateDialog />

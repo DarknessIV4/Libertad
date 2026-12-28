@@ -21,3 +21,10 @@ export function fullTime(at: number): string {
   const local = new Date(at).toLocaleString([], { weekday: 'long', year: 'numeric', month: 'long', day: 'numeric', hour: 'numeric', minute: '2-digit', second: '2-digit', timeZoneName: 'short' });
   return `${local}\nUTC ${new Date(at).toISOString().replace('T', ' ').replace(/\.\d+Z$/, '')}`;
 }
+
+// How long something has been going on: 0:07, 12:45, 1:02:03
+export function elapsedOf(ms: number): string {
+  const s = Math.max(0, Math.floor(ms / 1000)), h = Math.floor(s / 3600), m = Math.floor(s / 60) % 60;
+  const two = (n: number) => String(n).padStart(2, '0');
+  return h ? `${h}:${two(m)}:${two(s % 60)}` : `${m}:${two(s % 60)}`;
+}

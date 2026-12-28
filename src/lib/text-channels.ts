@@ -208,9 +208,10 @@ class TextChannels {
         if (!m || !from || !ch || !(isTextChannel(ch.description) || (ch.descriptionHash && !ch.description))) return;
         const msg: TextMsg = { ...m, t: Date.now(), n: from.name, k: from.hash };
         if (!this.keep(st, [msg]).length) return;
+        s.noteReply(`ch:${m.c}`, msg.h, from.name, msg.i);
         if (st.shown.has(m.c)) {
           s.addText(msg, false, false, sender);
-          sounds.play(s.mentionsMe(msg.h) ? 'mention' : 'message');
+          sounds.play(s.callsMe(msg.h) ? 'mention' : 'message');
         }
         break;
       }

@@ -12,7 +12,38 @@
   import { markMentions } from '../lib/mentions.ts';
   import { urlPictureItems, saveImage } from '../lib/banner-actions.ts';
 
+  import { replies, snippetOf } from '../lib/server-reply.svelte.ts';
+  import { sessions } from '../lib/session.svelte.ts';
+
   let { entry, grouped }: { entry: ChatEntry; grouped: boolean } = $props();
+
+  // The thread this answers, the oldest first, as in a saved group
+  const thread = $derived.by(() => {
+    const out: { name: string; text: string; at?: number }[] = [];
+    const log = session.logs[entry.key ?? ''] ?? [];
+    const seen = new Set([entry.id]);
+    let r = entry.re;
+    while (r && out.length < 6) {
+      const q = replies.find(log, r);
+      if (q && seen.has(q.id)) break;
+      if (q) seen.add(q.id);
+      out.unshift({ name: q ? q.self ? 'You' : q.author : r.n, text: q ? snippetOf(q) : r.s, at: q?.id });
+      r = q?.re;
+    }
+    return out;
+  });
+  let row = $state<HTMLElement>();
+  let flash = $state(false);
+  $effect(() => {
+    if (replies.jump !== entry.id || !row) return;
+    replies.jump = null;
+    row.scrollIntoView({ block: 'center' });
+    flash = true;
+    setTimeout(() => (flash = false), 1600);
+  });
+  function reply() {
+    if (entry.key) replies.set(sessions.active, entry.key, { n: entry.account ?? entry.author, s: snippetOf(entry), ...(entry.msgId && { i: entry.msgId }) });
+  }
 
   const time = $derived(new Date(entry.time));
 
@@ -38,9 +69,12 @@
   }
   // Right-click on your own message in a text channel: edit (text only) and delete, for everybody
   function messageMenu(e: MouseEvent) {
-    if (e.defaultPrevented || entry.kind !== 'text' || !session.ownMessage(entry)) return;
+    if (e.defaultPrevented || entry.kind !== 'text' || (e.target as Element | null)?.closest?.('a:not(:has(img))')) return;
+    const items: MenuItem[] = [{ label: 'Reply', action: reply }];
+    const plain = entry.html.replace(/<br\s*\/?>/gi, '\n').replace(/<[^>]*>/g, '').trim();
+    if (plain) items.push({ label: 'Copy Message', action: () => void navigator.clipboard.writeText(new DOMParser().parseFromString(plain, 'text/html').body.textContent ?? '').catch(() => {}) });
+    if (!session.ownMessage(entry)) { menu.show(e, items); return; }
     const text = session.editableText(entry);
-    const items: MenuItem[] = [];
     if (text !== null) items.push({ label: 'Edit', action: () => (ui.prompt = {
       title: 'Edit message', label: 'Everybody sees the new text', confirm: 'Save', initial: text,
       onsubmit: v => session.editMessage(entry, v)
@@ -79,17 +113,25 @@
     <div class="html">{@html entry.html} <span class="time">{hhmm}</span></div>
   </div>
 {:else}
-  <article class="msg" class:grouped class:mention={entry.mention} oncontextmenu={messageMenu}>
+  <article class="msg" class:grouped={grouped && !entry.re} class:mention={entry.mention} class:flash bind:this={row} oncontextmenu={messageMenu}>
     <time class="stamp" datetime={time.toISOString()}>{full}</time>
     <div class="gutter">
-      {#if !grouped}<button class="face" tabindex="-1" aria-hidden="true" onclick={authorCard} oncontextmenu={authorMenu}><Avatar name={entry.author} size={40} src={session.avatar(authorId)} /></button>{/if}
+      {#if !grouped || entry.re}<button class="face" tabindex="-1" aria-hidden="true" onclick={authorCard} oncontextmenu={authorMenu}><Avatar name={entry.author} size={40} src={session.avatar(authorId)} /></button>{/if}
     </div>
     <div class="content">
-      {#if !grouped}
+      {#if !grouped || entry.re}
         <header>
           <button class="author" onclick={authorCard} oncontextmenu={authorMenu}><strong class:self={entry.self}>{entry.author}</strong></button>
           <time datetime={time.toISOString()} title={full}>{when}</time>
         </header>
+      {/if}
+      {#if thread.length}
+        <div class="thread">
+          {#each thread as q, k (k)}
+            <!-- svelte-ignore a11y_click_events_have_key_events, a11y_no_static_element_interactions -->
+            <div class="quote" style:margin-left="{k * 12}px" onclick={() => { if (q.at != null) replies.jump = q.at; }}><strong>{q.name}</strong><span>{q.text}</span></div>
+          {/each}
+        </div>
       {/if}
       {#if body}
         <!-- svelte-ignore a11y_click_events_have_key_events, a11y_no_static_element_interactions -->
@@ -156,4 +198,9 @@
   .system .mark::before { content: ''; width: 6px; height: 6px; background: var(--text-faint); }
   .system .time { margin-left: 6px; }
   .system .html { flex: 1; min-width: 0; }
+  .msg.flash { background: color-mix(in srgb, var(--accent) 22%, transparent); }
+  .thread { margin: 2px 0 4px; }
+  .quote { display: flex; align-items: baseline; gap: 6px; margin: 0 0 2px; padding: 2px 8px; border-left: 3px solid var(--accent); font-size: 12px; color: var(--text-dim); cursor: pointer; min-width: 0; max-width: 100%; }
+  .quote strong { flex: none; font-size: 12px; font-weight: 650; color: var(--text); }
+  .quote span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; min-width: 0; }
 </style>
