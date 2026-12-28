@@ -33,6 +33,7 @@ All notable changes to Libertad.
 - YT-DLP, can be installed in add-ons, used for downloading music directly from youtube, in soundboard.
 - New Stickers icon in chat bar, Stickers.
 - Polls, in groups only currently.
+- For NAT blocked friends or people, you can enable relay in your network settings (they need to enable it too), the client will try to relay for them so they can use p2p features normally.
 
 ## 0.7.2 - 2026-12-19
 
