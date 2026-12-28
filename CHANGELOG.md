@@ -2,6 +2,38 @@
  
 All notable changes to Libertad.
 
+## 0.7.3 - 2026-12-28
+
+### Fixed:
+
+- Saved Groups: When multiple people start a call at the same time, they all enter separate calls instead of the same call.
+- Saved Groups: keyboard shortcuts not working.
+- When reconnecting in saved groups, it sometimes gets you in a new call without your friends.
+- in Windows, For specific people, sometimes when they hide the app, it fully freezes without sound or shares working.
+- Youtube: not working at all for several reasons (not fully understanding the issue) but currently solved by identifying the app as google chrome, and limiting some other info from the player.
+- Screen Share: Swarm not having sound at all.
+- Screen Share: sudden drops or reconnects without a reason.
+- All Players: mute and deafen options in the player not working.
+- Other UI and share stuff.
+
+### Changed:
+
+- Default settings for some options.
+- Developer tab options, added more stuff, auto disable.
+- Youtube player defaults.
+- Start Screen UI: removed the lower panel.
+- Servers: The chat Bar, and most other advantages in Groups, has been added to servers too.
+- Chat Bar: the paperclip icon now has files, camera, and polls.
+- File sharing in saved groups, are much faster than servers currently.
+
+### Added:
+
+- Draw together (experimental), can be enabled in add-ons, will appear in watch together menu.
+- Soundboard: can add playlists, or effects to play (effects currently can't be paused).
+- YT-DLP, can be installed in add-ons, used for downloading music directly from youtube, in soundboard.
+- New Stickers icon in chat bar, Stickers.
+- Polls, in groups only currently.
+
 ## 0.7.2 - 2026-12-19
 
 ### Fixed:
