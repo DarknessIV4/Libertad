@@ -58,7 +58,8 @@ class GroupFiles {
   }
 
   // Sends files and pictures, the first with the words (and the reply). Stops at the first that fails and says which did not go.
-  async send(id: string, list: File[], text = '', re?: string): Promise<SendReport> {
+  // original: a picture too big for a message goes as a file, untouched, instead of being made smaller
+  async send(id: string, list: File[], text = '', re?: string, original = false): Promise<SendReport> {
     const report: SendReport = { sent: 0, failed: [] };
     let words = text, reply = re;
     for (const file of list) {
@@ -67,7 +68,7 @@ class GroupFiles {
       if (file.size > most) { report.failed.push(`${file.name || 'file'} is too big (at most ${formatSize(most)}, Settings > Networking)`); continue; }
       let ok = false;
       try {
-        const pic = file.type.startsWith('image/') ? await pictureBytes(file).catch(() => null) : null;
+        const pic = file.type.startsWith('image/') && !(original && file.size > MAX_GROUP_IMG) ? await pictureBytes(file).catch(() => null) : null;
         ok = pic ? (await p2pApi?.sgSendImage(id, pic, words, reply)) === true : await this.sendFile(id, file, words, reply);
       } catch { ok = false; }
       if (!ok) { report.failed.push(file.name || 'file'); continue; }

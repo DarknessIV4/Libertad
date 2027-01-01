@@ -9,7 +9,7 @@ import { voice } from './audio/voice.svelte.ts';
 // Settings > System > Throttle when hidden. While the window is hidden or minimized the desktop app says so, and then:
 //  - the main view is not drawn (App.svelte), which frees the pictures, GIFs, videos and blurred layers it held
 //  - files announced in chat are not fetched by themselves, even under "download files up to"; they start when the window is back
-// What carries on, because none of it needs the view: voice, the connection to the server, chat messages and files
+// The app only says so while nothing is connected (see applyHidden in electron/main.ts). What carries on: voice, the connection to the server, chat messages and files
 // being added to the log, and other people's profile changes (their pictures are fetched as they arrive).
 // What the page holds with nothing drawn (development logging): its JS heap, and the things that usually make it large
 function stats(): Record<string, number> {

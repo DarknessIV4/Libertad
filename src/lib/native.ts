@@ -340,6 +340,7 @@ interface NativeApi extends PlatformApi {
   updateTray(state: { icon: string; tooltip: string; connected: boolean; server: string; muted: boolean; deafened: boolean; mode: string }): void;
   onTrayAction(fn: (action: string) => void): void;
   // The window is hidden or minimized (true) or back (false); the page then draws and fetches nothing but what the connection needs
+  setBusy(busy: boolean): void;
   onHidden(fn: (hidden: boolean) => void): () => void;
   reportHidden(hidden: boolean, stats?: Record<string, number>): void;
   // Chromium's audio service died and came back: the audio streams of the page have to be built again
@@ -449,6 +450,11 @@ interface NativeApi extends PlatformApi {
     // The audio of a video as a file's bytes and its extension (webm, m4a...), to play in the soundboard (see electron/youtube-audio.ts). It is kept in
     // the app's data under the video's title (`path`: where; empty when it could not be kept) and read from there when asked for again.
     audio(id: string, title?: string): Promise<{ bytes: Uint8Array; ext: string; path: string }>;
+    // How far a video's audio being fetched is (0 to 100)
+    onAudioProgress(fn: (id: string, pct: number) => void): () => void;
+    // The size of that music and its limit (MB); past the limit, when on, the oldest downloads are deleted
+    storage(): Promise<{ bytes: number; count: number; on: boolean; mb: number }>;
+    setLimit(on: boolean, mb: number): Promise<{ bytes: number; count: number; on: boolean; mb: number }>;
     // The music kept in the app's data: the tracks (the playlist's Youtube section), deleting one, and showing the folder in the file manager
     library: {
       list(): Promise<{ path: string; name: string; id: string }[]>;

@@ -1,21 +1,18 @@
 <script lang="ts">
-  import { p2p } from '../lib/p2p.svelte.ts';
-  import { tallyPoll } from '../core/group-wire.ts';
-  import type { P2pGroupMessage } from '../core/p2p-wire.ts';
+  import { tallyPoll, type GroupPoll, type PollVote } from '../core/group-wire.ts';
 
-  // A poll in a group's chat: the question, each answer with how many picked it, and my own pick. A press on an answer is my vote (a press on the answer
-  // I picked takes it back); the vote goes to everybody in the group like a message. The count is made from the votes held (tallyPoll), so it is the
-  // same on every device that holds the same votes.
-  let { id, msg, votes, selfKey, nameOf, note }: {
-    id: string;
-    msg: P2pGroupMessage;
-    votes: P2pGroupMessage[];
+  // A poll in a chat (a saved group's or a server's): the question, each answer with how many picked it, and my own pick. A press on an answer is my
+  // vote (a press on the answer I picked takes it back). The count is made from the votes held (tallyPoll), so it is the same on every device that holds
+  // the same votes. onvote sends my vote and says what went wrong itself.
+  let { question, poll, votes, selfKey, nameOf, onvote }: {
+    question: string;
+    poll: GroupPoll;
+    votes: PollVote[];
     selfKey: string;
     nameOf: (key: string) => string;
-    note: (text: string) => void;
+    onvote: (picks: number[]) => Promise<void>;
   } = $props();
 
-  const poll = $derived(msg.poll!);
   const tally = $derived(tallyPoll(poll, votes));
   const mine = $derived(poll.opts.flatMap((_, i) => (tally.voters[i].includes(selfKey) ? [i] : [])));
 
@@ -36,7 +33,7 @@
     const next = poll.multi ? (mine.includes(i) ? mine.filter(x => x !== i) : [...mine, i]) : (mine.includes(i) ? [] : [i]);
     busy = true;
     try {
-      if (!(await p2p.voteGroup(id, msg.id, next))) note(p2p.state.running ? 'The vote could not be sent.' : 'You are offline: go online in Friends to vote.');
+      await onvote(next);
     } finally { busy = false; }
   }
 
@@ -49,8 +46,8 @@
   const pct = (i: number) => (tally.total ? Math.round((tally.counts[i] / tally.total) * 100) : 0);
 </script>
 
-<div class="poll" role="group" aria-label="Poll: {msg.text}">
-  <p class="q">{msg.text}</p>
+<div class="poll" role="group" aria-label="Poll: {question}">
+  <p class="q">{question}</p>
   <p class="how">{poll.multi ? 'Select one or more' : 'Select one'}{poll.hide ? ' · Names hidden' : ''}</p>
   <ul>
     {#each poll.opts as o, i (i)}

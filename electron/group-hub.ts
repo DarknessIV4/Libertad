@@ -78,6 +78,10 @@ interface Link {
 // A file of a group on its way in: from one link at a time, written to <hash>.part as it comes (src/core/group-wire.ts, DOOR.fileWant)
 // Several people may send different stretches of it at once (src/core/range-plan.ts): `srcs` is who sends which, `tried` who has said no or failed
 interface Download { id: string; h: string; total: number; got: number; fd: number; writer: PlacedWriter; hasher: PrefixHasher; paused: Set<Link>; plan: RangePlan; srcs: Map<Link, Seg>; probing: Link | null; tried: Set<string>; last: number; checking: boolean; retries: number; wait?: ReturnType<typeof setTimeout> }
+// A link that drops is dialed again at once; its member stays shown as online this long, so a short break makes no flicker and no sounds
+const AWAY_GRACE_MS = 10_000;
+// A download whose sender was linked this recently waits for the link to come back before it gives up
+const RELINK_WAIT_MS = 45_000;
 interface Upload { id: string; path: string; fd: number; writer: PlacedWriter; hash: Hash; size: number; got: number; name: string; mime: string; at: number; loading?: boolean }
 // Bytes of an upload waiting for the disk before the page is made to wait too
 const UPLOAD_QUEUE = 8 * 1024 * 1024;
@@ -87,7 +91,7 @@ const LOAD_BLOCK = 4 * 1024 * 1024;
 const MAX_SENDS = 4;
 const UPLOAD_IDLE_MS = 10 * 60 * 1000;
 
-interface Live { typers: TypingTracker; typeTimer?: ReturnType<typeof setTimeout>; mine: { on: boolean; at: number }; expect?: { old: string; until: number }; merging?: { callId: string; since: number }; mergeTimer?: ReturnType<typeof setTimeout>; rec: GroupRecord; st: RolesState; pending: RoleEntry[]; secret: Uint8Array; door?: DhtServer; doorUp?: boolean; doorBusy?: boolean; doorSince?: number; doorStep?: number; doorNext?: number; links: Map<string, Link>; dialing: Map<string, { step: number; next: number; busy: boolean }>; sentCall: string;
+interface Live { typers: TypingTracker; typeTimer?: ReturnType<typeof setTimeout>; mine: { on: boolean; at: number }; expect?: { old: string; until: number }; merging?: { callId: string; since: number }; mergeTimer?: ReturnType<typeof setTimeout>; rec: GroupRecord; st: RolesState; pending: RoleEntry[]; secret: Uint8Array; door?: DhtServer; doorUp?: boolean; doorBusy?: boolean; doorSince?: number; doorStep?: number; doorNext?: number; away: Map<string, ReturnType<typeof setTimeout>>; lost: Map<string, number>; links: Map<string, Link>; dialing: Map<string, { step: number; next: number; busy: boolean }>; sentCall: string;
   // The channels the page is in: where my next message goes (a chat channel; '' is the group's own Chat) and where the next call I start or join is (a voice channel; '' is the group's own Call). Set by the page (use), not kept.
   // The group's own Call or Chat may have been removed: then '' stands for the first channel of its kind that is left (see chOf).
   sendCh: string; callCh: string }
@@ -170,6 +174,8 @@ export class GroupHub {
   private async shut(g: Live): Promise<void> {
     for (const l of g.links.values()) { l.socket.destroy(); }
     g.links.clear();
+    for (const t of g.away.values()) clearTimeout(t);
+    g.away.clear();
     clearTimeout(g.typeTimer);
     clearTimeout(g.mergeTimer);
     await g.door?.close().catch(() => {});
@@ -178,7 +184,7 @@ export class GroupHub {
   private async open(rec: GroupRecord): Promise<void> {
     if (this.live.has(rec.id)) return;
     const secret = unhex(rec.secret);
-    const g: Live = { typers: new TypingTracker(), mine: { on: false, at: 0 }, rec, st: foldCached(rec.roles ?? [], rec.owner ?? ''), pending: [], secret, links: new Map(), dialing: new Map(), sentCall: '', sendCh: '', callCh: '' };
+    const g: Live = { typers: new TypingTracker(), mine: { on: false, at: 0 }, rec, st: foldCached(rec.roles ?? [], rec.owner ?? ''), pending: [], secret, away: new Map(), lost: new Map(), links: new Map(), dialing: new Map(), sentCall: '', sendCh: '', callCh: '' };
     this.live.set(rec.id, g);
     // I am one of my group's people, seen now
     this.mergeIn(g, { members: [{ key: this.selfKey, name: this.o.name(), at: this.now() }], gone: [] });
@@ -365,6 +371,7 @@ export class GroupHub {
     socket.on('close', () => {
       if (g.links.get(link.key) === link) {
         g.links.delete(link.key);
+        if (link.ready) this.linkLost(g, link.key);
         // What they said about a call goes with the link, and so does their "writing"
         if (link.call) this.o.changed();
         for (const s of link.sending?.values() ?? []) s.stop = true;
@@ -373,6 +380,19 @@ export class GroupHub {
         if (link.ready) this.o.changed();
       }
     });
+  }
+
+  // A working link closed by itself (not because the group was shut or the person left or was banned)
+  private linkLost(g: Live, key: string): void {
+    if (!this.running || this.live.get(g.rec.id) !== g || g.st.banned.has(key) || !this.isMember(g, key)) return;
+    g.lost.set(key, this.now());
+    clearTimeout(g.away.get(key));
+    g.away.set(key, unref(setTimeout(() => { g.away.delete(key); this.o.changed(); }, AWAY_GRACE_MS)));
+    // Not left to the next tick. The short wait lets a link that replaces this one arrive first
+    unref(setTimeout(() => {
+      if (!this.running || this.live.get(g.rec.id) !== g || g.links.has(key) || g.dialing.get(key)?.busy || !this.isMember(g, key)) return;
+      this.dial(g, key);
+    }, 300));
   }
 
   private onDoor(g: Live, socket: DhtSocket): void {
@@ -479,6 +499,8 @@ export class GroupHub {
     link.ready = true;
     g.links.set(link.key, link);
     g.dialing.delete(link.key);
+    clearTimeout(g.away.get(link.key));
+    g.away.delete(link.key);
     this.mergeIn(g, { members: [{ key: link.key, name, at: this.now() }], gone: [] }, link);
     const s = link.socket;
     s.write(frame(DOOR.members, { members: g.rec.people.members, gone: g.rec.people.gone }));
@@ -1538,7 +1560,12 @@ export class GroupHub {
       if (job.victim) this.restartOf(d, job.victim);
       this.ask(d, link, job.seg);
     }
-    if (!d.srcs.size && !d.wait) this.endDownload(d, 'failed', whyNot);
+    if (d.srcs.size || d.wait) return;
+    // Nobody to ask this moment. Someone whose link just dropped is dialed again, so the download waits for them
+    const now = this.now();
+    const back = g.rec.people.members.some(p => !d.tried.has(p.key) && now - (g.lost.get(p.key) ?? -Infinity) < RELINK_WAIT_MS);
+    if (!back) return this.endDownload(d, 'failed', whyNot);
+    d.wait = setTimeout(() => { d.wait = undefined; this.feed(g, d, whyNot); }, 1000);
   }
   private ask(d: Download, link: Link, seg: Seg): void {
     link.socket.write(frame(DOOR.fileWant, { h: d.h, off: seg.pos, end: seg.end }));
@@ -1669,6 +1696,7 @@ export class GroupHub {
       d.writer.add(bytes, at);
       if (d.writer.error) return this.endDownload(d, 'failed', 'Could not write the file.');
       d.got = d.plan.done;
+      d.retries = 0;
       // This person has the file: the next one may be tried
       if (d.probing === link) { d.probing = null; this.feed(g, d, 'Nobody who has it is online right now.'); }
     }
@@ -1774,7 +1802,7 @@ export class GroupHub {
       const remote = g ? this.remoteCall(g) : null;
       const inMine = mineCall?.groupId === rec.id ? mineCall : null;
       return describe(rec, msgs, this.selfKey, {
-        online: key => !!g?.links.get(key)?.ready,
+        online: key => !!g?.links.get(key)?.ready || !!g?.away.has(key),
         friendOf: key => this.o.friendOfCallKey(key),
         friendName: f => this.o.friendName(f),
         friends: this.o.friends?.(),

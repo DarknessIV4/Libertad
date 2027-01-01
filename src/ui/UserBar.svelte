@@ -95,7 +95,7 @@
   /* You on top, the buttons in one row below, spread over the width */
   .me { flex: none; display: flex; flex-direction: column; gap: 4px; padding: 6px 8px 6px; background-color: var(--glass-0, transparent); background-image: linear-gradient(rgb(0 0 0 / var(--panel-shade, 0.4)), rgb(0 0 0 / var(--panel-shade, 0.4))); backdrop-filter: blur(var(--panel-blur, 10px)); border-top: 1px solid var(--line); }
   .tools { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; }
-  /* The buttons and dividers fit the default width (260px) in one row */
+  /* The buttons and dividers fit the panel's smallest width in one row */
   .tools .icon-btn { width: 30px; }
   .me.inline { flex-direction: row; flex-wrap: wrap; align-items: center; gap: 4px 16px; padding: 6px 16px; }
   .me.inline .profile, .me.inline .offline-who { flex: 0 1 220px; }

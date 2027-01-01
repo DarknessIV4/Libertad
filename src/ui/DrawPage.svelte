@@ -2,14 +2,17 @@
   import { onMount, untrack, onDestroy } from 'svelte';
   import { clampSide } from '../lib/draw-size.ts';
   import { drawRoom } from '../lib/draw-room.svelte.ts';
+  import { composePage, savePage, sendPage } from '../lib/draw-export.ts';
   import { boundsOf, copiesOf, drawShape, flatten as flat, renderOp } from '../lib/draw-render.ts';
   import { BRUSHES, brushStroke, type BrushId } from '../core/brush.ts';
   import { DRAW_MAX_POINTS, thin, type DrawOp } from '../core/draw-signal.ts';
+  import { PALETTE, RECENT_MAX, addRecent, cleanRecent } from '../core/draw-colors.ts';
 
   // Draw Together: one white page to draw on, over the whole window, shared with everyone who joined it (draw-room.svelte.ts). The page has the size the host chose (width x height in pixels), so a point on it means the same place whatever the window
   // is; it opens scaled to fit the window. Ctrl + wheel zooms the view (the page itself keeps its size), and what lies outside the page is
   // black and cannot be drawn on. A wheel without Ctrl, the middle button, or Ctrl or Space + drag moves the view.
-  //   - left: color picker, opacity and size      - bottom: pencil, brush, line, shapes, rulers, erase, bucket, eyedrop      - bottom right: layers
+  //   - left: color picker, opacity and size, and under them the palette (the last colors used, then the common ones)
+  //       - bottom: pencil, brush, line, shapes, rulers, erase, bucket, eyedrop      - bottom right: layers
   //   - shapes: a menu of shapes; one is chosen, then dragged out on the page (a polyline is clicked point by point: double-click or Enter ends it)
   //   - rulers: guides drawn over the page with handles to move them. With one on, a stroke of the pencil, brush or eraser takes its shape where
   //     it begins (parallel lines, circles around the centre, ...), and a symmetry ruler draws the mirrors of every stroke as well
@@ -172,6 +175,17 @@
     const m = /^#?([0-9a-f]{6})$/i.exec(text.trim());
     if (m) { const n = parseInt(m[1], 16); [h, s, v] = rgbToHsv((n >> 16) & 255, (n >> 8) & 255, n & 255); }
   }
+  // The last colors I drew with, kept on this device between sketches
+  const RECENT_KEY = 'libertad.draw.recent';
+  function loadRecent(): string[] {
+    try { return cleanRecent(JSON.parse(localStorage.getItem(RECENT_KEY) ?? '[]')); } catch { return []; }
+  }
+  let recent = $state(loadRecent());
+  function usedColor(c: string) {
+    if (recent[0] === c) return;
+    recent = addRecent(recent, c);
+    try { localStorage.setItem(RECENT_KEY, JSON.stringify(recent)); } catch { /* not kept: the list lasts as long as this page */ }
+  }
   function dragSquare(e: PointerEvent) {
     const el = e.currentTarget as HTMLElement;
     const move = (ev: PointerEvent) => {
@@ -263,9 +277,19 @@
   const redoN = $derived(redoStack.length);
   function undo() { const o = [...drawRoom.log].reverse().find(mine); if (o) { drawRoom.undo(o.id); redoStack = [...redoStack, o]; dirty = true; } }
   function redo() { const o = redoStack[redoStack.length - 1]; if (o) { redoStack = redoStack.slice(0, -1); drawRoom.add(o); dirty = true; } }
+  // Empties the layer I am on, for everybody in the sketch; other layers are left as they are
+  function clearLayer() {
+    if (drawing) return;
+    finishPoly();
+    // Nothing on it: no step to undo
+    const top = drawRoom.log.filter(x => x.layer === activeId).pop();
+    if (top && top.t !== 'clear') emit('clear', activeId, []);
+  }
   function emit(t: DrawOp['t'], layer: number, pts: Pt[], extra: Partial<DrawOp> = {}) {
     redoStack = [];
     dirty = true;
+    // A color counts as used when it lands on the page (the eraser and clearing a layer use none)
+    if (t !== 'erase' && t !== 'clear') usedColor(hex);
     drawRoom.add({ id: newId(), layer, t, c: hex, s: size, o: opacity, p: thin(pts.flatMap(p => [Math.round(p.x * 10) / 10, Math.round(p.y * 10) / 10])), ...extra });
   }
 
@@ -797,6 +821,28 @@
   }
   // The area of like color around the point (what is seen, whatever the layer), found a row at a time
   function fill(p: Pt) { emit('fill', activeId, [p]); }
+  // ─── Save and send ──────────────────────────────────────────────────────────
+  let exporting = $state(false);
+  async function exportPage(to: 'save' | 'chat') {
+    if (exporting || drawing) return;
+    exporting = true;
+    try {
+      finishPoly();
+      // A long sketch may still be painting: wait, so nothing is missing from the picture
+      for (paint(); behind(); paint()) await new Promise(requestAnimationFrame);
+      const file = await composePage(layers.filter(l => l.visible).map(l => canvases.get(l.id)).filter(c => !!c), W, H);
+      if (to === 'chat') {
+        say('Sending...');
+        const told = await sendPage(file);
+        if (told === 'Sent to the chat.') dirty = false;
+        say(told);
+      } else if (await savePage(file)) { dirty = false; say('Saved.'); }
+    } catch (e) {
+      say(to === 'save' ? 'Could not save the picture.' : 'Could not send the picture.');
+      console.warn(e);
+    } finally { exporting = false; }
+  }
+
   // ─── Window ─────────────────────────────────────────────────────────────────
   function requestClose() {
     if (!dirty || armed) { onclose(); return; }
@@ -968,26 +1014,51 @@
     {/if}
   </div>
 
-  <button class="dp-btn close" onclick={requestClose} aria-label="Close drawing" title="Close (Esc)">
-    {armed ? 'Close without saving' : 'Close'}
-  </button>
+  <div class="topbar">
+    <button class="dp-btn top" disabled={exporting} title="Send the drawing to the chat, as you (hidden layers are left out)" onclick={() => exportPage('chat')}>Send to chat</button>
+    <button class="dp-btn top" disabled={exporting} title="Save the drawing on this device (hidden layers are left out)" onclick={() => exportPage('save')}>Save</button>
+    <button class="dp-btn close" onclick={requestClose} aria-label="Close drawing" title="Close (Esc)">
+      {armed ? 'Close without saving' : 'Close'}
+    </button>
+  </div>
 
-  <!-- Left: color, opacity, size -->
-  <div class="panel left" role="group" aria-label="Color, opacity and size">
-    <div class="sq" style:--hue={h} onpointerdown={dragSquare} role="slider" tabindex="0" aria-label="Color saturation and brightness" aria-valuenow={Math.round(s * 100)}>
-      <span class="knob" style:left="{s * 100}%" style:top="{(1 - v) * 100}%"></span>
+  <!-- Left: color, opacity, size; under them the palette -->
+  <div class="leftcol">
+    <div class="panel left" role="group" aria-label="Color, opacity and size">
+      <div class="sq" style:--hue={h} onpointerdown={dragSquare} role="slider" tabindex="0" aria-label="Color saturation and brightness" aria-valuenow={Math.round(s * 100)}>
+        <span class="knob" style:left="{s * 100}%" style:top="{(1 - v) * 100}%"></span>
+      </div>
+      <input class="hue" type="range" min="0" max="360" step="1" bind:value={h} aria-label="Hue" />
+      <div class="hexrow">
+        <span class="swatch" style:background={hex}></span>
+        <input bind:this={hexEl} class="hex" type="text" value={hexText} oninput={e => typeHex(e.currentTarget.value)} maxlength="7" spellcheck="false" autocomplete="off" aria-label="Color as hex" />
+      </div>
+      <label class="slide"><span>Opacity</span><b>{opacity}%</b>
+        <input type="range" min="1" max="100" step="1" bind:value={opacity} />
+      </label>
+      <label class="slide" onpointerenter={showSize} onpointerleave={() => { if (!sizeHeld) sizeAt = null; }} onpointerdown={holdSize} onfocusin={showSize} onfocusout={() => (sizeAt = null)}><span>Size</span><b>{size}px</b>
+        <input type="range" min="1" max="100" step="1" bind:value={size} />
+      </label>
     </div>
-    <input class="hue" type="range" min="0" max="360" step="1" bind:value={h} aria-label="Hue" />
-    <div class="hexrow">
-      <span class="swatch" style:background={hex}></span>
-      <input bind:this={hexEl} class="hex" type="text" value={hexText} oninput={e => typeHex(e.currentTarget.value)} maxlength="7" spellcheck="false" autocomplete="off" aria-label="Color as hex" />
+    <div class="panel palette" role="group" aria-label="Color palette">
+      <div class="colors" role="group" aria-label="Last used colors">
+        {#each { length: RECENT_MAX } as _, i}
+          {@const c = recent[i]}
+          {#if c}
+            <button class="chip" class:on={hex === c} style:background={c} aria-label="Last used {c}" title={c} onclick={() => typeHex(c)}></button>
+          {:else}
+            <span class="chip none" title="Colors you draw with show here"></span>
+          {/if}
+        {/each}
+      </div>
+      <hr />
+      <div class="colors" role="group" aria-label="Common colors">
+        {#each PALETTE as [c, name] (c)}
+          <button class="chip" class:on={hex === c} style:background={c} aria-label={name} title={name} onclick={() => typeHex(c)}></button>
+        {/each}
+      </div>
+      <button class="dp-btn clearlayer" title="Erase the layer you are on, for everyone (Ctrl+Z brings it back)" onclick={clearLayer}>Clear layer</button>
     </div>
-    <label class="slide"><span>Opacity</span><b>{opacity}%</b>
-      <input type="range" min="1" max="100" step="1" bind:value={opacity} />
-    </label>
-    <label class="slide" onpointerenter={showSize} onpointerleave={() => { if (!sizeHeld) sizeAt = null; }} onpointerdown={holdSize} onfocusin={showSize} onfocusout={() => (sizeAt = null)}><span>Size</span><b>{size}px</b>
-      <input type="range" min="1" max="100" step="1" bind:value={size} />
-    </label>
   </div>
 
   {#if sizeAt}
@@ -1133,7 +1204,15 @@
   .guides :global(.hd) { pointer-events: all; cursor: move; touch-action: none; }
 
   .panel { position: absolute; z-index: 10; background: #fff; border: 1px solid #cfcfd8; box-shadow: 0 4px 18px rgb(0 0 0 / 0.14); padding: 10px; }
-  .left { z-index: 10; top: 12px; left: 12px; width: 200px; transform: scale(var(--u, 1)); transform-origin: top left; display: flex; flex-direction: column; gap: 10px; }
+  .leftcol { position: absolute; z-index: 10; top: 12px; left: 12px; width: 200px; transform: scale(var(--u, 1)); transform-origin: top left; display: flex; flex-direction: column; gap: 8px; pointer-events: none; }
+  .leftcol .panel { position: static; pointer-events: auto; }
+  .left { display: flex; flex-direction: column; gap: 10px; }
+  .palette hr { height: 1px; margin: 8px 0; border: 0; background: #cfcfd8; }
+  .colors { display: grid; grid-template-columns: repeat(4, 1fr); gap: 6px; }
+  .chip { height: 24px; margin: 0; padding: 0; border: 1px solid #cfcfd8; border-radius: 0; cursor: pointer; }
+  .chip.on { outline: 2px solid #3b6cf4; outline-offset: 1px; }
+  .clearlayer { width: 100%; height: 30px; margin-top: 10px; border-color: #cfcfd8; font-weight: 600; }
+  .chip.none { border-style: dashed; background: #f4f4f8; cursor: default; }
   .sq { position: relative; height: 130px; cursor: pointer; touch-action: none; border: 1px solid #cfcfd8;
     background: linear-gradient(to top, #000, transparent), linear-gradient(to right, #fff, hsl(var(--hue), 100%, 50%)); }
   .knob { position: absolute; width: 12px; height: 12px; margin: -6px 0 0 -6px; border: 2px solid #fff; box-shadow: 0 0 0 1px #000; border-radius: 50%; pointer-events: none; }
@@ -1174,7 +1253,9 @@
   .dp-btn:disabled { opacity: 0.35; cursor: default; }
   .dp-btn.tool { width: 40px; height: 40px; padding: 0; }
   .dp-btn.tool.on { background: #3b6cf4; color: #fff; }
-  .close { position: absolute; z-index: 10; top: 12px; right: 12px; transform: scale(var(--u, 1)); transform-origin: top right; height: 32px; padding: 0 14px; border-color: #cfcfd8; background: #fff; }
+  .topbar { position: absolute; z-index: 10; top: 12px; right: 12px; display: flex; gap: 8px; transform: scale(var(--u, 1)); transform-origin: top right; }
+  .top, .close { height: 32px; padding: 0 14px; border-color: #cfcfd8; background: #fff; }
+  .top:disabled { opacity: 0.5; cursor: default; }
 
   .layers { position: absolute; z-index: 10; right: 14px; bottom: 14px; transform: scale(var(--u, 1)); transform-origin: bottom right; display: flex; flex-direction: column; align-items: flex-end; gap: 8px; }
   .zoomp { position: absolute; z-index: 10; left: 14px; bottom: 14px; min-width: 64px; transform: scale(var(--u, 1)); transform-origin: bottom left; font-variant-numeric: tabular-nums; }

@@ -147,6 +147,16 @@ function target(p: ShownPointer, found: DesktopCapturerSource[], onWayland: bool
   return displays[index]?.bounds ?? null;
 }
 
+// Goes to libertad.log: where a pointer was put, or why it was not. Once for each capture and place, not for every move
+let report: (line: string) => void = () => {};
+export const setPointerLog = (fn: (line: string) => void): void => { report = fn; };
+const reported = new Set<string>();
+function note(key: string, line: string): void {
+  if (reported.has(key)) return;
+  reported.add(key);
+  report(line);
+}
+
 let sources: DesktopCapturerSource[] = [];
 let wayland = false;
 
@@ -211,9 +221,14 @@ function makeMark(p: ShownPointer): Mark {
 function place(m: Mark, found: DesktopCapturerSource[], onWayland: boolean): void {
   if (m.win.isDestroyed() || !m.ready) return;
   const p = m.last, rect = target(p, found, onWayland);
-  if (!rect) { m.win.hide(); return; }
+  if (!rect) {
+    note(`none ${p.sourceId} ${p.surface} ${p.display}`, `not shown on the desktop: the shared place is unknown (source ${p.sourceId.split(':')[0] || 'none'}, surface ${p.surface || 'unknown'}, display ${p.display}, ${screen.getAllDisplays().length} display(s), wayland ${onWayland})`);
+    m.win.hide();
+    return;
+  }
   m.win.setBounds({ x: Math.round(rect.x + p.x * rect.width - TIP_X), y: Math.round(rect.y + p.y * rect.height - TIP_Y), width: m.width, height: HEIGHT });
   if (!m.win.isVisible()) { m.win.showInactive(); m.win.moveTop(); }
+  note(`shown ${p.sourceId} ${JSON.stringify(rect)}`, `placed in ${JSON.stringify(rect)}, window ${JSON.stringify(m.win.getBounds())}, visible ${m.win.isVisible()}`);
 }
 
 export function showPointer(p: ShownPointer, found: DesktopCapturerSource[], onWayland: boolean): void {
@@ -332,6 +347,7 @@ ${link('none', 'I am sharing one window', 'color:#bbb;font-size:13px')}</div>`, 
 // Sharing stopped, or the app's window is gone
 export function clearPointers(): void {
   closeProbes();
+  reported.clear();
   for (const id of [...marks.keys()]) hidePointer(id);
   helper?.kill();
   helper = null;

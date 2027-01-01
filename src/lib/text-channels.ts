@@ -2,7 +2,9 @@
 // Messages go to everyone on the server as plugin data; the server has checked the sender's
 // certificate, so a live message is known to come from that user. Messages handed over by
 // another client after connecting are that client's word for what was said.
-import { TEXT, TEXT_DATA_ID, KEEP, MAX_HTML, TextAssembler, encodeText, encodeHistory, parseMsg, parseEdit, parseDel, parseHistory, mergeMsgs, newId, isTextChannel, type TextMsg, type TextType } from '../core/text-signal.ts';
+import { TEXT, TEXT_DATA_ID, KEEP, HAND_OVER, MAX_HTML, TextAssembler, encodeText, encodeHistory, parseMsg, parseEdit, parseDel, parseHistory, parsePollVote, parsePollVotes, mergeMsgs, newId, isTextChannel, type TextMsg, type TextType } from '../core/text-signal.ts';
+import { cleanServerVote, splitPoll, MAX_VOTED_POLLS, type ServerVote } from '../core/server-poll.ts';
+import { splitReply } from '../core/reply.ts';
 import type { Session } from './session.svelte.ts';
 import { pluginDataSupported } from '../core/client.ts';
 import { getData, putData } from './blobstore.ts';
@@ -17,6 +19,8 @@ const ANSWER_MS = 6000;
 const MAX_ASKED = 3;
 
 interface State {
+  // Whose poll votes are saved with the messages (Session.votes)
+  session: Session;
   assembler: TextAssembler;
   msgs: Map<number, TextMsg[]>;
   // Channels whose kept messages are in the chat log already
@@ -56,7 +60,7 @@ class TextChannels {
     const client = s.client;
     if (!client || !this.supported(s) || !s.server) return;
     const st: State = {
-      assembler: new TextAssembler(), msgs: new Map(), shown: new Set(), loaded: false, queue: [], level: 0, levelAt: Date.now(), timer: undefined,
+      session: s, assembler: new TextAssembler(), msgs: new Map(), shown: new Set(), loaded: false, queue: [], level: 0, levelAt: Date.now(), timer: undefined,
       peers: [], asked: [], caughtUp: false, askTimer: undefined, saveTimer: undefined,
       storeKey: `text:${s.server.host.toLowerCase()}:${s.server.port}`, deleted: new Set()
     };
@@ -68,6 +72,11 @@ class TextChannels {
       if (s.client !== client) return;
       for (const [id, list] of Object.entries(kept ?? {})) {
         if (Array.isArray(list)) st.msgs.set(Number(id), mergeMsgs(st.msgs.get(Number(id)) ?? [], list).all);
+      }
+      const votes = await getData<Record<string, unknown[]>>(voteKey(st));
+      if (s.client !== client) return;
+      for (const [poll, list] of Object.entries(votes ?? {})) {
+        if (Array.isArray(list)) for (const v of list) { const vote = cleanServerVote(v); if (vote) s.setVote(poll, vote); }
       }
     } catch { /* no storage: start empty */ }
     if (s.client !== client) return;
@@ -131,6 +140,25 @@ class TextChannels {
     return null;
   }
 
+  // My vote in a poll of the chat `key`; none picked takes it back. The people of a direct message are the two of us;
+  // otherwise everybody is told, since a poll is read from outside its channel too.
+  async vote(s: Session, key: string, pollId: string, picks: number[]): Promise<boolean> {
+    const st = this.states.get(s);
+    const client = s.client;
+    const self = client?.self;
+    if (!st || !client || !self || s.status !== 'connected') return false;
+    const [kind, n] = key.split(':');
+    if (kind === 'dm' && !client.users.has(Number(n))) return false;
+    const to = kind === 'dm' ? [Number(n)] : this.everyone(s);
+    let packets: Uint8Array[];
+    try { packets = await encodeText(TEXT.vote, { p: pollId, v: picks }); } catch { return false; }
+    if (this.states.get(s) !== st) return false;
+    if (s.setVote(pollId, { k: voterKey(self), n: self.name, t: Date.now(), v: picks })) this.saveSoon(st);
+    for (const packet of packets) st.queue.push({ to, packet });
+    this.flush(s, st);
+    return true;
+  }
+
   // Can this person edit or remove it? Only messages they sent themselves
   canModify(s: Session, channelId: number, id: string): boolean {
     const m = this.states.get(s)?.msgs.get(channelId)?.find(x => x.i === id);
@@ -146,6 +174,7 @@ class TextChannels {
     const st = this.states.get(s);
     const m = st?.msgs.get(channelId)?.find(x => x.i === id);
     if (!st || !m || !this.mine(s, m)) return 'You can only edit your own messages.';
+    if (isPoll(m.h)) return 'A poll can not be edited.';
     if (html.length > MAX_HTML) return `Message too long for a text channel (${html.length} / ${MAX_HTML} characters)`;
     let packets: Uint8Array[];
     try { packets = await encodeText(TEXT.edit, { i: id, c: channelId, h: html }); } catch { return 'Message too long for a text channel.'; }
@@ -222,7 +251,7 @@ class TextChannels {
         if (e && from && (e.dm || !this.isText(s, e.c))) { s.remoteChange(sender, e.dm ? `dm:${sender}` : `ch:${e.c}`, e.i, e.h); return; }
         const m = e && st.msgs.get(e.c)?.find(x => x.i === e.i);
         // Only the author may change a message; the server vouches for the sender's certificate
-        if (!e || !from || !m || !(m.k ? m.k === from.hash : m.n === from.name)) return;
+        if (!e || !from || !m || !(m.k ? m.k === from.hash : m.n === from.name) || isPoll(m.h)) return;
         m.h = e.h;
         this.saveSoon(st);
         s.updateText(e.c, e.i, e.h);
@@ -242,10 +271,34 @@ class TextChannels {
         for (const [c, list] of st.msgs) {
           if (!this.isText(s, c) || !list.length) continue;
           for (const packet of await encodeHistory(c, list)) st.queue.push({ to: [sender], packet });
+          // The votes of the polls just handed over
+          for (const m of list.slice(-HAND_OVER)) {
+            const votes = s.votes[m.i];
+            if (!votes?.length || !isPoll(m.h)) continue;
+            try {
+              for (const packet of await encodeText(TEXT.votes, { p: m.i, l: plain(votes) })) st.queue.push({ to: [sender], packet });
+            } catch { /* too many voters for one signal */ }
+          }
         }
         // Also when there is nothing, so the asker stops waiting
         for (const packet of await encodeText(TEXT.history, { c: 0, m: [] })) st.queue.push({ to: [sender], packet });
         this.flush(s, st);
+        break;
+      }
+      case TEXT.vote: {
+        const b = parsePollVote(signal.text);
+        const from = client.users.get(sender);
+        if (!b || !from) return;
+        // Who it is and when are what the server and this computer say, not the packet
+        const vote = cleanServerVote({ k: voterKey(from), n: from.name, t: Date.now(), v: b.v });
+        if (vote && s.setVote(b.p, vote)) this.saveSoon(st);
+        break;
+      }
+      case TEXT.votes: {
+        // Only from the client we asked
+        const b = parsePollVotes(signal.text);
+        if (!b || st.asked[st.asked.length - 1] !== sender) return;
+        for (const v of b.l) { const vote = cleanServerVote(v); if (vote && s.setVote(b.p, vote)) this.saveSoon(st); }
         break;
       }
       case TEXT.history: {
@@ -314,6 +367,9 @@ class TextChannels {
   // Merged into what is stored: a second connection to the same server writes there too
   private async save(st: State): Promise<void> {
     st.saveTimer = undefined;
+    // Taken now: after a disconnect the session is cleared while the storage is being read
+    const votes: Record<string, ServerVote[]> = {};
+    for (const [poll, list] of Object.entries(st.session.votes).slice(-MAX_VOTED_POLLS)) votes[poll] = plain(list);
     try {
       const kept = await getData<Record<number, TextMsg[]>>(st.storeKey) ?? {};
       for (const [c, list] of st.msgs) {
@@ -323,6 +379,14 @@ class TextChannels {
         kept[c] = mergeMsgs(have.map(m => now.get(m.i) ?? m), list).all;
       }
       await putData(st.storeKey, kept);
+      // Votes are kept as long as their poll is: the stored ones of kept messages, with the newer ones over them
+      const stored = await getData<Record<string, ServerVote[]>>(voteKey(st)) ?? {};
+      const out: Record<string, ServerVote[]> = {};
+      for (const id of Object.values(kept).flat().map(m => m.i)) {
+        const merged = new Map([...(stored[id] ?? []), ...(votes[id] ?? [])].sort((a, b) => a.t - b.t).map(v => [v.k, v]));
+        if (merged.size) out[id] = [...merged.values()];
+      }
+      await putData(voteKey(st), out);
     } catch { /* storage unavailable */ }
   }
 
@@ -361,5 +425,11 @@ class TextChannels {
     }
   }
 }
+
+const voteKey = (st: State) => `${st.storeKey}:votes`;
+const voterKey = (u: { hash: string; name: string }) => u.hash || `name:${u.name}`;
+const isPoll = (html: string) => !!splitPoll(splitReply(html).rest);
+// Copies without the page's reactive wrappers, which storage does not take
+const plain = (list: ServerVote[]): ServerVote[] => list.map(({ k, n, t, v }) => ({ k, n, t, v: [...v] }));
 
 export const textChannels = new TextChannels();

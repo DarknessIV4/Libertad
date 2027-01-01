@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { untrack } from 'svelte';
   import { p2p } from '../lib/p2p.svelte.ts';
   import type { P2pGroupImage } from '../core/p2p-wire.ts';
 
@@ -6,12 +7,14 @@
   let { id, img, sticker = false }: { id: string; img: P2pGroupImage; sticker?: boolean } = $props();
 
   let url = $state('');
+  // Through a derived value, so that news about the group (someone online, a call) does not read the picture again
+  const here = $derived(img.have ? `${id}:${img.h}` : '');
   $effect(() => {
-    const have = img.have, h = img.h, mime = img.mime;
-    if (!have) { url = ''; return; }
+    if (!here) { url = ''; return; }
+    const group = untrack(() => id), h = untrack(() => img.h), mime = untrack(() => img.mime);
     let made = '';
     let gone = false;
-    void p2p.groupImage(id, h).then(b => {
+    void p2p.groupImage(group, h).then(b => {
       if (gone || !b) return;
       made = URL.createObjectURL(new Blob([b as BlobPart], { type: mime }));
       url = made;

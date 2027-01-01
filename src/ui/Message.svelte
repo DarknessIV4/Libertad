@@ -2,6 +2,7 @@
   import Avatar from './Avatar.svelte';
   import YouTubeEmbed from './YouTubeEmbed.svelte';
   import LinkPreview from './LinkPreview.svelte';
+  import PollCard from './PollCard.svelte';
   import FileCard from './FileCard.svelte';
   import { store } from '../lib/settings.svelte.ts';
   import { session } from '../lib/session.svelte.ts';
@@ -51,6 +52,17 @@
   const body = $derived(entry.kind === 'text' && entry.html.includes('@')
     ? markMentions(entry.html, session.allUsers().map(u => ({ name: u.name, session: u.session })))
     : entry.html);
+  // Votes are held by certificate hash; a name is shown as I call that person when they are here
+  const selfKey = $derived(session.self ? session.self.hash || `name:${session.self.name}` : '');
+  const votes = $derived(entry.poll && entry.msgId ? session.votes[entry.msgId] ?? [] : []);
+  function voterName(key: string): string {
+    const name = votes.find(v => v.k === key)?.n ?? '';
+    const u = session.allUsers().find(x => (x.hash || `name:${x.name}`) === key);
+    return u ? store.displayName(u) : name;
+  }
+  async function vote(picks: number[]) {
+    if (!(await session.vote(entry, picks))) session.system(entry.key!, 'The vote could not be sent.');
+  }
   function tagClick(e: Event) {
     const tag = (e.target as Element).closest?.('.mtag[data-session]');
     if (!tag) return;
@@ -133,7 +145,9 @@
           {/each}
         </div>
       {/if}
-      {#if body}
+      {#if entry.poll}
+        <PollCard question={entry.poll.question} poll={entry.poll} votes={votes.map(v => ({ author: v.k, at: v.t, vote: v.v }))} {selfKey} nameOf={voterName} onvote={vote} />
+      {:else if body}
         <!-- svelte-ignore a11y_click_events_have_key_events, a11y_no_static_element_interactions -->
         <div class="html" onclick={tagClick} onkeydown={tagKey}>{@html body}</div>
       {/if}

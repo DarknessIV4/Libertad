@@ -85,6 +85,8 @@ export function startTray(): void {
 
   $effect.root(() => {
     $effect(() => { api.updateTray(current()); });
+    // A lost connection waiting for its next try: the window must not be put to sleep meanwhile (see applyHidden)
+    $effect(() => { api.setBusy(sessions.list.some(s => s.reconnecting)); });
   });
 
   api.onTrayAction(action => {

@@ -3,7 +3,7 @@ import { isIgnorable } from './error-noise.ts';
 import { registerTorrent } from './torrent.ts';
 import { registerProfiles } from './profiles.ts';
 import { app, BrowserWindow, desktopCapturer, dialog, globalShortcut, ipcMain, net, screen, shell, session, systemPreferences, type WebContents } from 'electron';
-import { showPointer, hidePointer, clearPointers, probeScreens, askScreen, type ShownPointer } from './share-pointer.ts';
+import { showPointer, hidePointer, clearPointers, probeScreens, askScreen, setPointerLog, type ShownPointer } from './share-pointer.ts';
 import { promises as fs, createReadStream, readFileSync, existsSync, readdirSync, cpSync, mkdirSync, writeFileSync, appendFileSync, statSync, renameSync } from 'node:fs';
 import http from 'node:http';
 import { spawn } from 'node:child_process';
@@ -14,6 +14,7 @@ import path from 'node:path';
 import { IdentityStore } from './identity-store.ts';
 import { describeCert } from './certs.ts';
 import * as tray from './tray.ts';
+import { migrateThrottle, throttleSetting } from './throttle-default.ts';
 import { fetchLinkPreview } from './link-preview.ts';
 import { searchGiphy, fetchGif } from './giphy-search.ts';
 import { fetchPublicListWith, pingServer } from './publist.ts';
@@ -203,7 +204,9 @@ function serveDist(): Promise<string> {
 // CalculateNativeWinOcclusion: on Windows Chromium asks the system which windows are covered and marks a covered (or unfocused,
 // behind another app) window hidden, whatever the throttle setting says. A hidden page stops drawing, so a shared screen froze for
 // the viewers, and voice (played and mixed in the page) went quiet both ways until the window was in front again.
-const disabledFeatures = ['WebRtcHideLocalIpsWithMdns', 'CalculateNativeWinOcclusion'];
+// UseEcoQoSForBackgroundProcess: on Windows 11 Chromium puts processes it counts as background work into efficiency mode (slower
+// cores and clocks). Voice and screen share are live work, so that is off too.
+const disabledFeatures = ['WebRtcHideLocalIpsWithMdns', 'CalculateNativeWinOcclusion', 'UseEcoQoSForBackgroundProcess'];
 // Lets the page list and switch the audio tracks of a video (the voice-over menu of Torrent Together)
 app.commandLine.appendSwitch('enable-blink-features', 'AudioVideoTracks');
 // Lets Settings > Developer force a garbage collection in the page to hunt leaks
@@ -238,7 +241,7 @@ app.commandLine.appendSwitch('disable-backgrounding-occluded-windows');
 // System settings live in a file of their own: Chromium decides about the graphics card before
 // the window exists, long before the page (and its localStorage) can be asked.
 const systemFile = path.join(app.getPath('userData'), 'system.json');
-const readSystem = (): { displayServer?: 'x11' | 'wayland'; hardwareAcceleration?: boolean; gpu?: string; gpuTrial?: boolean; gpuReverted?: string; autoUpdate?: boolean; updateSource?: string; throttleWhenHidden?: boolean; deepSleep?: boolean } => {
+const readSystem = (): { displayServer?: 'x11' | 'wayland'; hardwareAcceleration?: boolean; gpu?: string; gpuTrial?: boolean; gpuReverted?: string; autoUpdate?: boolean; updateSource?: string; throttleWhenHidden?: boolean; throttleWindowsOff?: boolean; deepSleep?: boolean } => {
   try { return JSON.parse(readFileSync(systemFile, 'utf8')); } catch { return {}; }
 };
 let gpuTrial = false;
@@ -363,7 +366,15 @@ async function setLaunchOnStartup(on: boolean): Promise<void> {
 }
 // While the window is hidden (to the tray, or minimized) the page stops drawing and fetching, and keeps only what the
 // connection needs (voice, chat, profiles). Unlike the settings above this takes effect at once, no restart.
-let throttleWhenHidden = readSystem().throttleWhenHidden !== false;
+// Windows: switched off once by the update that made it off by default (see throttle-default.ts)
+const throttleMigrated = migrateThrottle(readSystem(), process.platform);
+if (throttleMigrated) {
+  try {
+    mkdirSync(path.dirname(systemFile), { recursive: true });
+    writeFileSync(systemFile, JSON.stringify(throttleMigrated));
+  } catch { /* not writable: tried again at the next start */ }
+}
+let throttleWhenHidden = throttleSetting(throttleMigrated ?? readSystem(), process.platform);
 let pageHidden = false;
 // Whether each window is out of sight, from the events themselves: asking isVisible() inside a 'hide' handler can still
 // answer true on some Linux desktops, which would leave the page drawing.
@@ -392,12 +403,14 @@ function applyHidden(why = 'check'): void {
   const away = gone.get(win) ?? false;
   // A pop-out window (stream, camera, Watch Together) is drawn by the page: while one is on screen the page is in use
   const popupShown = [...popups.values()].some(p => !p.isDestroyed() && !(gone.get(p) ?? false));
-  // A call with a friend: the page holds the microphone, the speakers and the codec. Its window being reported as hidden (a desktop
-  // that does not report minimize and restore reliably, as Wayland does not) must not take any of that away.
-  const hidden = throttleWhenHidden && away && !popupShown && !p2pCall.inCall();
+  // A server connection, a call with a friend or a group, or a lost connection being made again: the page holds the microphone,
+  // the speakers, the codec and any shared screen. Minimizing or hiding the window must not take any of that away.
+  const live = conns.size > 0 || p2pCall.inCall() || pageBusy;
+  const hidden = throttleWhenHidden && away && !popupShown && !live;
   if (dev()) console.log(`[throttle] ${why}: window ${away ? 'out of sight' : 'shown'}, pop-out ${popupShown ? 'shown' : 'none'}, setting ${throttleWhenHidden ? 'on' : 'off'} -> ${hidden === pageHidden ? `no change (${hidden ? 'hidden' : 'shown'})` : hidden ? 'HIDDEN' : 'SHOWN'}`);
   if (hidden === pageHidden) return;
   pageHidden = hidden;
+  log('throttle', `${why}: page ${hidden ? 'hidden' : 'shown'}`);
   // Let Chromium treat the page as hidden (frees compositor tiles and GPU textures, stops frames) only while we want that.
   // Timers are unaffected, see the switches near the top.
   win.webContents.setBackgroundThrottling(hidden);
@@ -425,7 +438,7 @@ function armSleep(): void {
   sleepTimer = setTimeout(() => {
     sleepTimer = null;
     const win = mainWindow;
-    if (!win || win.isDestroyed() || !pageHidden || asleep || conns.size || popups.size || p2pCall.inCall() || !appUrl()) return;
+    if (!win || win.isDestroyed() || !pageHidden || asleep || conns.size || popups.size || p2pCall.inCall() || pageBusy || !appUrl()) return;
     if (dev()) console.log('[throttle] nothing connected: the page goes to sleep');
     asleep = true;
     torrentEngine.release(win.webContents);
@@ -451,6 +464,13 @@ function wake(win: BrowserWindow): void {
   // #woke: the page knows this is not a launch, so it does not connect to the last server on its own
   void win.webContents.loadURL(`${appUrl()}#woke`).catch(() => {});
 }
+// The page has something going that the main process cannot see (a lost server connection waiting for its next try)
+let pageBusy = false;
+ipcMain.on('window:busy', (e, busy: boolean) => {
+  if (e.sender !== mainWindow?.webContents || pageBusy === !!busy) return;
+  pageBusy = !!busy;
+  applyHidden(busy ? 'reconnecting' : 'reconnect ended');
+});
 // The page says it has drawn (or taken down) the main view
 ipcMain.on('window:hiddenApplied', (e, hidden: boolean, stats?: Record<string, number>) => {
   if (dev()) console.log(`[throttle] page ${hidden ? 'took the main view down' : 'drew the main view again'} | ${memory()}`);
@@ -610,11 +630,15 @@ ipcMain.handle('mumble:open', async (e, connId: string, host: string, port: numb
       emit('mumble:secure', info);
     },
     onData: chunk => emit('mumble:data', chunk),
-    onClose: reason => { owner.removeListener('destroyed', onGone); conns.get(connId)?.udp?.close(); conns.delete(connId); emit('mumble:close', reason); }
+    onClose: reason => { owner.removeListener('destroyed', onGone); conns.get(connId)?.udp?.close(); conns.delete(connId); emit('mumble:close', reason);
+      // A moment later: a page that is going to try again has said so by then
+      setTimeout(() => applyHidden('server disconnected'), 1000);
+    }
   });
   // A listener per connection must not pile up on the window over many reconnects: it is removed when the connection ends
   const onGone = () => conn.close();
   conns.set(connId, Object.assign(conn, { owner }));
+  applyHidden('server connection');
   owner.once('destroyed', onGone);
 });
 
@@ -766,6 +790,7 @@ ipcMain.handle('share:pointerDisplays', e => e.sender === mainWindow?.webContent
   : []);
 ipcMain.handle('share:pointerProbe', (e, round: number | null) =>
   e.sender === mainWindow?.webContents && screenUnknown() ? probeScreens(round === 0 || round === 1 ? round : null) : []);
+setPointerLog(line => log('pointer', line));
 ipcMain.on('share:pointerShow', (e, p: ShownPointer) => {
   if (e.sender !== mainWindow?.webContents || !p || ![p.id, p.x, p.y, p.width, p.height, p.display].every(Number.isFinite)) return;
   showPointer({ id: p.id, name: String(p.name).slice(0, 64), x: Math.min(1, Math.max(0, p.x)), y: Math.min(1, Math.max(0, p.y)),
@@ -1069,6 +1094,9 @@ function createWindow(woke = false): BrowserWindow {
   // Their windows must not outlive the page that moves them (nor keep the app open)
   win.on('closed', clearPointers);
   win.webContents.on('render-process-gone', clearPointers);
+  // A page that crashed or was loaded anew has nothing going any more
+  win.webContents.on('render-process-gone', () => { pageBusy = false; });
+  win.webContents.on('did-navigate', () => { pageBusy = false; });
   // The page draws the title bar, so it is told when the window is maximized or full screen
   const sendState = () => { if (!win.isDestroyed()) win.webContents.send('window:state', { maximized: win.isMaximized(), fullscreen: win.isFullScreen() }); };
   win.on('maximize', sendState);

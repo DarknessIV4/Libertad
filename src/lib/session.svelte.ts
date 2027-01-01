@@ -52,6 +52,8 @@ export interface ChatEntry {
   // The author's account name, and the message this one answers
   account?: string;
   re?: ReplyRef;
+  // A poll (the message's words are then its question)
+  poll?: ServerPoll;
 }
 
 // A file being read before it is announced
@@ -85,6 +87,7 @@ const RETRY_MS = [300, 1000, 2000, 4000, 8000, 15000];
 const RETRY_REJECTS = new Set([5, 6]);
 import { serverBoard } from './server-board.svelte.ts';
 import { splitReply, wrapReply, type ReplyRef } from '../core/reply.ts';
+import { splitPoll, wrapPoll, cleanQuestion, mergeVote, MAX_VOTED_POLLS, type ServerPoll, type ServerVote } from '../core/server-poll.ts';
 import { replies, snippetOf } from './server-reply.svelte.ts';
 import { notifications } from './notifications.svelte.ts';
 
@@ -98,6 +101,8 @@ export class Session {
   panel = $state<Panel>({ kind: 'members' });
   logs = $state<Record<string, ChatEntry[]>>({});
   unread = $state<Record<string, number>>({});
+  // Votes held, by the message id of the poll
+  votes = $state<Record<string, ServerVote[]>>({});
   preparing = $state<FileJob[]>([]);
   certPrompt = $state<CertPrompt | null>(null);
   rtt = $state(0);
@@ -287,7 +292,7 @@ export class Session {
     this.server = server;
     this.error = '';
     this.rejectType = 0;
-    if (!auto) { this.logs = {}; this.unread = {}; }
+    if (!auto) { this.logs = {}; this.unread = {}; this.votes = {}; }
     this.expanded = {};
     this.selectedChannel = null;
     this.panel = { kind: 'members' };
@@ -1056,6 +1061,38 @@ export class Session {
       sessions.active === this && this.visibleKeys().includes(key) && document.hasFocus());
   }
 
+  // What a message shows: the message it answers, and either a poll or its words and embeds. A poll needs an id to be voted on.
+  private content(html: string, msgId: string | undefined): Pick<ChatEntry, 're' | 'html' | 'embeds' | 'poll'> {
+    const { re, rest } = splitReply(html);
+    const poll = msgId ? splitPoll(rest) : null;
+    return poll ? { re, poll, html: escapeHtml(poll.question), embeds: [] } : { re, ...renderIncoming(rest, store.trustedHosts) };
+  }
+
+  // Somebody's vote (mine too). False when it changes nothing.
+  setVote(pollId: string, vote: ServerVote): boolean {
+    const have = this.votes[pollId];
+    if (!have && Object.keys(this.votes).length >= MAX_VOTED_POLLS) delete this.votes[Object.keys(this.votes)[0]];
+    const end = Object.values(this.logs).flat().find(e => e.msgId === pollId && e.poll)?.poll?.end;
+    const next = mergeVote(have ?? [], vote, end);
+    if (next) this.votes[pollId] = next;
+    return !!next;
+  }
+
+  // Polls need the plugin data of a 1.4 server for their votes, and a normal chat needs the server to keep the hidden mark
+  canPoll(key: string = this.view): boolean {
+    if (this.status !== 'connected' || !textChannels.supported(this)) return false;
+    return (key.startsWith('ch:') && this.isText(Number(key.slice(3)))) || this.client?.config.allowHtml !== false;
+  }
+
+  sendPoll(p: ServerPoll, key: string = this.view): boolean {
+    const question = cleanQuestion(p.question);
+    return !!question && this.canPoll(key) && this.sendHtml(wrapPoll({ ...p, question }), key, false);
+  }
+
+  vote(e: ChatEntry, picks: number[]): Promise<boolean> {
+    return e.msgId && e.key ? textChannels.vote(this, e.key, e.msgId, picks) : Promise.resolve(false);
+  }
+
   // A text channel message: live, kept from earlier, or handed over by another client
   addText(m: TextMsg, self: boolean, quiet: boolean, sender: number | null = null): void {
     const client = this.client;
@@ -1063,8 +1100,8 @@ export class Session {
     const online = sender != null ? client.users.get(sender) : self ? client.self : m.k ? [...client.users.values()].find(u => u.hash === m.k) : undefined;
     this.push(`ch:${m.c}`, {
       kind: 'text', author: online ? store.displayName(online) : m.n, authorSession: online?.session ?? null, self,
-      mention: !self && this.callsMe(m.h), msgId: m.i, channel: m.c, account: m.n, re: splitReply(m.h).re,
-      ...renderIncoming(splitReply(m.h).rest, store.trustedHosts)
+      mention: !self && this.callsMe(m.h), msgId: m.i, channel: m.c, account: m.n,
+      ...this.content(m.h, m.i)
     }, { time: m.t, quiet });
   }
 
@@ -1076,6 +1113,7 @@ export class Session {
 
   // The text of a message that holds nothing but text, for the edit box; null when it holds a picture, GIF, video, audio or a file
   editableText(e: ChatEntry): string | null {
+    if (e.poll) return null;
     let html = e.channel !== undefined && e.msgId ? textChannels.html(this, e.channel, e.msgId) : e.html;
     if (html !== null) html = splitReply(html).rest;
     if (html === null || /<img/i.test(html) || e.embeds.some(x => x.kind === 'file' || x.kind === 'image' || x.kind === 'video' || x.kind === 'audio')) return null;
@@ -1109,7 +1147,7 @@ export class Session {
     const log = this.logs[key];
     const e = log?.find(x => x.msgId === msgId);
     // Only the one who wrote it
-    if (!e || e.self || e.authorSession !== sender) return;
+    if (!e || e.self || e.authorSession !== sender || (html !== null && e.poll)) return;
     if (html === null) this.logs[key] = log.filter(x => x !== e);
     else Object.assign(e, renderIncoming(splitReply(html).rest, store.trustedHosts));
   }
@@ -1117,7 +1155,7 @@ export class Session {
   // A text channel message was edited or removed (by its author; textChannels has checked that)
   updateText(channel: number, msgId: string, html: string): void {
     const e = this.logs[`ch:${channel}`]?.find(x => x.msgId === msgId);
-    if (e) Object.assign(e, renderIncoming(splitReply(html).rest, store.trustedHosts));
+    if (e && !e.poll) Object.assign(e, renderIncoming(splitReply(html).rest, store.trustedHosts));
   }
 
   removeText(channel: number, msgId: string): void {
@@ -1142,12 +1180,11 @@ export class Session {
     if (sender && !msg.channels.length && !msg.trees.length && this.friendMessage(sender, msg.html)) return;
 
     const sentId = MSG_ID.exec(msg.html)?.[1];
-    const rendered = renderIncoming(splitReply(msg.html.replace(MSG_ID, '')).rest, store.trustedHosts);
-    const re = splitReply(msg.html).re;
+    const content = this.content(msg.html.replace(MSG_ID, ''), sentId);
     if (msg.actor == null) {
-      this.push(key, { kind: 'system', author: '', authorSession: null, self: false, ...rendered });
+      this.push(key, { kind: 'system', author: '', authorSession: null, self: false, ...content });
     } else {
-      this.push(key, { kind: 'text', author: sender ? store.displayName(sender) : `#${msg.actor}`, authorSession: msg.actor, self: false, mention: msg.actor !== client.session && this.callsMe(msg.html), msgId: sentId, account: sender?.name, re, ...rendered });
+      this.push(key, { kind: 'text', author: sender ? store.displayName(sender) : `#${msg.actor}`, authorSession: msg.actor, self: false, mention: msg.actor !== client.session && this.callsMe(msg.html), msgId: sentId, account: sender?.name, ...content });
       if (msg.actor !== client.session) this.noteReply(key, msg.html, sender ? store.displayName(sender) : `#${msg.actor}`, sentId);
     }
   }
@@ -1240,7 +1277,8 @@ export class Session {
   }
 
   // Send HTML to a view and echo it locally (the server does not echo our messages).
-  sendHtml(html: string, key: string = this.view): boolean {
+  // answer: false for a poll, which is never a reply (the box keeps what it is answering)
+  sendHtml(html: string, key: string = this.view, answer = true): boolean {
     const client = this.client;
     if (!client || this.status !== 'connected') return false;
     if (key.startsWith('ch:') && this.isText(Number(key.slice(3)))) {
@@ -1249,13 +1287,13 @@ export class Session {
         return false;
       }
       // Shown in the log by the text channel code once it is on its way
-      const to = replies.get(this, key);
-      replies.set(this, key);
+      const to = answer ? replies.get(this, key) : undefined;
+      if (answer) replies.set(this, key);
       textChannels.post(this, Number(key.slice(3)), to ? wrapReply(to, html) : html).then(problem => { if (problem) this.system(key, escapeHtml(problem)); });
       sounds.play('messageSent');
       return true;
     }
-    const re = replies.get(this, key);
+    const re = answer ? replies.get(this, key) : undefined;
     const wire = re ? wrapReply(re, html) : html;
     const limit = /<img/i.test(html) ? client.config.imageMessageLength : client.config.messageLength;
     if (limit && wire.length > limit) {
@@ -1265,10 +1303,9 @@ export class Session {
     // Libertad users can then edit or remove it later (needs the plugin data of a 1.4 server)
     const msgId = textChannels.supported(this) ? newId() : undefined;
     client.sendText(this.target(key), msgId ? `${wire}<!--libertad:id=${msgId}-->` : wire);
-    replies.set(this, key);
+    if (answer) replies.set(this, key);
     sounds.play('messageSent');
-    const rendered = renderIncoming(html, store.trustedHosts);
-    this.push(key, { kind: 'text', author: client.self?.name ?? '', authorSession: client.session, self: true, msgId, account: client.self?.name, re, ...rendered });
+    this.push(key, { kind: 'text', author: client.self?.name ?? '', authorSession: client.session, self: true, msgId, account: client.self?.name, ...this.content(wire, msgId) });
     return true;
   }
 
@@ -1280,9 +1317,11 @@ export class Session {
   // Pictures that fit as they are go inline, like a pasted picture in the desktop client, and
   // everyone sees them. Everything else is announced in the chat and sent to Libertad users who
   // ask for it, through the server (see files.svelte.ts); other clients get a preview picture.
-  async sendFiles(list: File[], key: string = this.view): Promise<void> {
+  async sendFiles(list: File[], key: string = this.view): Promise<boolean> {
     const client = this.client;
-    if (!client) return;
+    if (!client) return false;
+    // False when anything on the list did not go (the chat says why)
+    let all = true;
     const textKey = key.startsWith('ch:') && this.isText(Number(key.slice(3)));
     const cfg = client.config;
     // 0 means no limit; stay reasonable anyway
@@ -1290,17 +1329,18 @@ export class Session {
     for (const file of list) {
       if (!textKey && cfg.allowHtml === false) {
         this.system(key, 'This server does not allow pictures or files in messages. Text channels can still carry files.');
-        return;
+        return false;
       }
       if (file.type.startsWith('image/')) {
         const uri = await originalImage(file, limit - 64);
-        if (uri) { this.sendHtml(`<img src="${uri}"/>`, key); continue; }
+        if (uri) { all = this.sendHtml(`<img src="${uri}"/>`, key) && all; continue; }
       }
       if (!files.supported(this)) {
         // Old servers: no requests between clients, so pictures go scaled and other files not at all
         const uri = file.type.startsWith('image/') ? await makeInlineImage(file, limit - 64) : null;
-        if (uri) this.sendHtml(`<img src="${uri}"/>`, key);
-        else this.system(key, `${escapeHtml(file.name)}: sending files needs a server running Mumble 1.4 or newer`);
+        if (uri) all = this.sendHtml(`<img src="${uri}"/>`, key) && all;
+        else all = false;
+        if (!uri) this.system(key, `${escapeHtml(file.name)}: sending files needs a server running Mumble 1.4 or newer`);
         continue;
       }
       const job: FileJob = { id: nextId++, key, name: file.name, progress: 0 };
@@ -1313,6 +1353,7 @@ export class Session {
       if (typeof meta === 'string') {
         this.system(key, escapeHtml(meta));
         sounds.play('uploadFailed');
+        all = false;
         continue;
       }
       // What other clients show; Libertad shows its own card instead
@@ -1326,8 +1367,9 @@ export class Session {
       }
       const html = preview ? announce(meta, `${visible}<br/><img src="${preview}"/>`) : plain;
       if (preview) this.lastImageSend = { key, fallback: plain, at: Date.now() };
-      this.sendHtml(html, key);
+      all = this.sendHtml(html, key) && all;
     }
+    return all;
   }
 
   // ─── Voice state and moderation ─────────────────────────────────────────────

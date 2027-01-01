@@ -2,6 +2,28 @@
  
 All notable changes to Libertad.
 
+## 0.7.4 - 2027-1-1
+
+### Fixed:
+
+- Left panel UI minimum size, used to have no limit which caused it to miss-align
+- App freezing on the background, in windows, Supposed to be fixed, problem was throttling.
+- When using the option to connect to friend without a server, to avoid UDP Blocking, friend would appear connecting and disconnecting repeatedly.
+- Sound Records not playing for some devices.
+- Mouse pointers not working on some devices.
+
+### Changed:
+
+- Some default settings and values in the app.
+- Bypass UDP option now appears in friend panel too.
+
+### Added:
+
+- A Downlaod bar now appears when using YT-DLP.
+- Auto deletion when exceeding size limit assigned for YT-DLP.
+- New color palette for drawing together.
+- New Clear page, and save drawing, for drawing together.
+
 ## 0.7.3 - 2026-12-28
 
 ### Fixed:

@@ -129,6 +129,7 @@ export class Ws {
   send(data: Uint8Array | string, cb?: () => void): void {
     typeof data === 'string' ? this.frame(1, Buffer.from(data), cb) : this.frame(2, data, cb);
   }
+  get held(): boolean { return this.paused; }
   pause(): void { this.paused = true; this.sock.pause(); }
   resume(): void { if (this.paused) { this.paused = false; this.heard = Date.now(); this.sock.resume(); } }
   close(): void { this.done(); }
@@ -158,7 +159,9 @@ const transcript = (role: string, dialer: Uint8Array, listener: Uint8Array, ea: 
 // ─── The encrypted stream ─────────────────────────────────────────────────────
 
 const CHUNK = 32 * 1024;
-const DATA = 0, END = 1;
+const DATA = 0, END = 1, PING = 2;
+// A link with nothing to say still speaks this often, or the other side's idle timeout closes it (HyperDHT's own links do the same)
+const LINK_PING_MS = 5000;
 
 export class TunnelSocket extends Duplex {
   remotePublicKey: Buffer;
@@ -169,6 +172,7 @@ export class TunnelSocket extends Duplex {
   private got = 0n;
   private idle: ReturnType<typeof setTimeout> | undefined;
   private idleMs = 0;
+  private ping: ReturnType<typeof setInterval> | undefined;
 
   constructor(ws: Ws, remote: Uint8Array, shared: Uint8Array, t: Uint8Array, dialer: boolean) {
     super({ allowHalfOpen: false });
@@ -179,6 +183,13 @@ export class TunnelSocket extends Duplex {
     this.recv = keys.subarray(dialer ? 32 : 0, dialer ? 64 : 32);
     ws.onmessage = d => this.record(d);
     ws.onclose = () => this.destroy();
+    this.pingEvery(LINK_PING_MS);
+  }
+
+  private pingEvery(ms: number): void {
+    clearInterval(this.ping);
+    this.ping = setInterval(() => { if (!this.destroyed && !this.writableEnded) this.seal(PING, Buffer.alloc(0)); }, ms);
+    this.ping.unref?.();
   }
 
   private nonce(n: bigint): Buffer { const b = Buffer.alloc(12); b.writeBigUInt64BE(n, 4); return b; }
@@ -196,6 +207,7 @@ export class TunnelSocket extends Duplex {
       plain = Buffer.concat([c.update(d.subarray(0, -16)), c.final()]);
     } catch { return void this.destroy(new Error('The tunnel link was tampered with')); }
     this.touch();
+    if (plain[0] === PING) return;
     if (plain[0] === END) { this.push(null); return; }
     if (!this.push(plain.subarray(1))) this.ws.pause();
   }
@@ -203,10 +215,11 @@ export class TunnelSocket extends Duplex {
   private touch(): void {
     clearTimeout(this.idle);
     if (!this.idleMs || this.destroyed) return;
-    this.idle = setTimeout(() => this.destroy(), this.idleMs);
+    // While the reader here is behind, nothing is read from the link: that silence is this side's own, not a dead link
+    this.idle = setTimeout(() => (this.ws.held ? this.touch() : this.destroy()), this.idleMs);
     this.idle.unref?.();
   }
-  setTimeout(ms: number): void { this.idleMs = ms; this.touch(); }
+  setTimeout(ms: number): void { this.idleMs = ms; this.touch(); this.pingEvery(ms ? Math.min(LINK_PING_MS, ms / 3) : LINK_PING_MS); }
 
   _read(): void { this.ws.resume(); }
   _write(chunk: Buffer, _enc: BufferEncoding, cb: () => void): void {
@@ -217,6 +230,7 @@ export class TunnelSocket extends Duplex {
   _final(cb: () => void): void { this.seal(END, Buffer.alloc(0), cb); }
   _destroy(err: Error | null, cb: (e: Error | null) => void): void {
     clearTimeout(this.idle);
+    clearInterval(this.ping);
     this.ws.onclose = () => {};
     this.ws.close();
     cb(err);

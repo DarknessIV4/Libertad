@@ -15,7 +15,9 @@ export const TEXT = {
   want: 4,     // send me the recent messages
   history: 5,  // answer to want, one per channel: { c, m: [...] }
   edit: 6,     // the author changed a message: { i, c, h }
-  del: 7       // the author removed a message: { i, c }
+  del: 7,      // the author removed a message: { i, c }
+  vote: 8,     // my vote in a poll (core/server-poll.ts): { p, v }
+  votes: 9     // answer to want, the votes of one kept poll: { p, l: [...] }
 } as const;
 export type TextType = typeof TEXT[keyof typeof TEXT];
 
@@ -75,6 +77,18 @@ export function parseEdit(text: string | undefined): { i: string; c: number; h: 
 export function parseDel(text: string | undefined): { i: string; c: number; dm: boolean } | null {
   const v = parse(text);
   return v && okId(v.i) && okChannel(v.c) ? { i: v.i, c: v.c, dm: v.dm === true } : null;
+}
+
+// A vote in a poll. Who voted and when is filled in by the receiver
+export function parsePollVote(text: string | undefined): { p: string; v: unknown } | null {
+  const v = parse(text);
+  return v && okId(v.p) ? { p: v.p, v: v.v } : null;
+}
+
+// The votes of one poll, handed over; each is checked by the receiver (cleanServerVote)
+export function parsePollVotes(text: string | undefined): { p: string; l: unknown[] } | null {
+  const v = parse(text);
+  return v && okId(v.p) && Array.isArray(v.l) ? { p: v.p, l: v.l.slice(0, 500) } : null;
 }
 
 // Normal channel and direct messages carry their id in an invisible comment, so Libertad clients can find them again

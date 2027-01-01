@@ -1,7 +1,7 @@
 <script lang="ts">
   import Icon from './Icon.svelte';
 
-  // The menu of the paperclip in a saved group's message box: Files, Camera, Poll, from top to bottom. Opens above the clip; a click outside or Esc closes it.
+  // The menu of the paperclip in a message box (saved groups and servers): Files, Camera, Poll, from top to bottom. Opens above the clip; a click outside or Esc closes it.
   let { anchor, files, camera, poll, onfiles, oncamera, onpoll, onclose }: {
     anchor: HTMLElement; files: boolean; camera: boolean; poll?: boolean;
     onfiles: () => void; oncamera: () => void; onpoll?: () => void; onclose: () => void;

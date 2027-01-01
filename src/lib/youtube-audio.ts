@@ -11,6 +11,7 @@ export const youtubeTrack = (r: YoutubeResult) => ({ path: `${YT_PREFIX}${r.id}`
 export const isSavedVideo = (path: string, id: string): boolean => path.includes(` [${id}].`) && !path.startsWith(YT_PREFIX);
 
 export const youtubeAudio = desktop?.youtube?.audio ?? null;
+export const youtubeAudioProgress = desktop?.youtube?.onAudioProgress ?? null;
 // The music kept in the app's data (desktop only)
 export const youtubeLibrary = desktop?.youtube?.library ?? null;
 export const youtubeSearch = desktop?.youtube?.search ?? null;

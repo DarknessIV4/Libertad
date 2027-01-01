@@ -198,7 +198,12 @@
             onkeydown={e => { if (e.key === 'Enter') void searchYoutube(); }} />
         </div>
         <div class="list">
-          {#if sb.fetching}<p class="note">Loading {sb.current?.name ?? 'the video'}…</p>{:else if sb.error && sb.current?.path.startsWith('yt:')}<p class="note err">{sb.error}</p>{/if}
+          {#if sb.fetching}
+            <p class="note">Loading {sb.current?.name ?? 'the video'}…{#if sb.fetchPct !== null} {sb.fetchPct}%{/if}</p>
+            <div class="load" class:waiting={sb.fetchPct === null} role="progressbar" aria-label="Download progress" aria-valuemin="0" aria-valuemax="100" aria-valuenow={sb.fetchPct ?? undefined}>
+              <span style:width={sb.fetchPct === null ? null : `${sb.fetchPct}%`}></span>
+            </div>
+          {:else if sb.error && sb.current?.path.startsWith('yt:')}<p class="note err">{sb.error}</p>{/if}
           {#if yBusy}<p class="note">Searching…</p>{:else if yError}<p class="note err">{yError}</p>{:else if !yResults}<p class="note">Search for a video to play its sound for everyone in the call.</p>{/if}
           {#if yResults?.length}
             <ul>
@@ -349,6 +354,13 @@
   section.missing h4, li.missing { color: var(--text-dim); }
   li.missing .label { text-decoration: line-through; }
   .note.err { color: var(--danger); }
+  /* The download of a video's audio, under its "Loading" line */
+  .load { height: 4px; margin: -8px 6px 14px; overflow: hidden; background: var(--bg-3); }
+  .load span { display: block; height: 100%; background: var(--accent); transition: width 150ms linear; }
+  /* How far is not known yet: a piece runs along the track */
+  .load.waiting span { width: 30%; animation: load-run 1.1s ease-in-out infinite; }
+  @keyframes load-run { from { transform: translateX(-100%); } to { transform: translateX(340%); } }
+  :global(:root[data-rounded]) .load, :global(:root[data-rounded]) .load span { border-radius: var(--r-pill); }
   /* The effects: cards, three to a row */
   ul.cards { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 6px; padding: 4px 0 6px 20px; }
   ul.cards li { display: block; min-height: 0; background: none; }

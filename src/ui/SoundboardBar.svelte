@@ -24,7 +24,7 @@
     <div class="right">
       <button class="icon-btn toggle" class:active={sb.shuffle} title={sb.shuffle ? 'Shuffle: on' : 'Shuffle: off'} aria-label="Shuffle" aria-pressed={sb.shuffle} onclick={() => sb.toggleShuffle()}><Icon name="shuffle" size={16} /></button>
       <button class="icon-btn toggle" class:active={sb.repeat} title={sb.repeat ? 'Repeat this sound: on' : 'Repeat this sound: off'} aria-label="Repeat this sound" aria-pressed={sb.repeat} onclick={() => sb.toggleRepeat()}><Icon name="repeat-one" size={16} /></button>
-      <button class="sb-main" title="Soundboard" onclick={openSoundboard}><Icon name="volume" size={14} />Soundboard</button>
+      <button class="sb-main" title="Soundboard" onclick={openSoundboard}><Icon name="volume" size={14} /><span>Soundboard</span></button>
     </div>
   </div>
   <input class="seek" type="range" min="0" max={sb.duration || 1} step="0.1" value={sb.position} disabled={!canSeek}
@@ -35,7 +35,7 @@
   .sbar { display: flex; flex-direction: column; gap: 2px; padding: 0 0 2px; }
   .row { display: flex; align-items: flex-start; justify-content: space-between; gap: 4px; }
   .transport { display: flex; }
-  .right { flex: none; display: flex; align-items: flex-start; gap: 2px; }
+  .right { flex: 0 1 auto; min-width: 0; display: flex; align-items: flex-start; gap: 2px; }
   .right .icon-btn { width: 26px; height: 30px; }
   .transport .icon-btn { width: 26px; }
   .right .toggle.active, .right .toggle.active:hover { color: var(--accent); }
@@ -53,7 +53,8 @@
   :global(:root[data-rounded]) .seek::-moz-range-track, :global(:root[data-rounded]) .seek::-moz-range-progress { border-radius: var(--r-pill); }
   :global(:root[data-rounded]) .seek::-webkit-slider-thumb { border-radius: var(--r-tile); }
   :global(:root[data-rounded]) .seek::-moz-range-thumb { border-radius: var(--r-tile); }
-  .sb-main { flex: none; display: inline-flex; align-items: center; gap: 5px; height: 30px; padding: 0 10px; font-size: 12px; white-space: nowrap; background: var(--bg-3); color: var(--text); transition: background 120ms var(--ease); }
+  .sb-main span { min-width: 0; overflow: hidden; text-overflow: ellipsis; }
+  .sb-main { flex: 0 1 auto; min-width: 0; display: inline-flex; align-items: center; gap: 5px; height: 30px; padding: 0 10px; font-size: 12px; white-space: nowrap; background: var(--bg-3); color: var(--text); transition: background 120ms var(--ease); }
   .sb-main:hover:not(:disabled) { background: var(--bg-hover); }
   .sb-main:active:not(:disabled) { background: var(--bg-active); }
   :global(:root[data-rounded]) .sb-main { border-radius: var(--r-pill) !important; }

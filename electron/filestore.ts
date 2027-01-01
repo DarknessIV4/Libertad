@@ -72,9 +72,9 @@ export function registerFileStore(): void {
   });
   // A picture of the video's current frame: ask where to save it, then write it (only on this computer)
   ipcMain.handle('files:saveFrame', async (e, name: unknown, bytes: unknown) => {
-    if (!(bytes instanceof Uint8Array) || bytes.byteLength < 1 || bytes.byteLength > 64 * 1024 * 1024) throw new Error('bad request');
+    if (!(bytes instanceof Uint8Array) || bytes.byteLength < 1 || bytes.byteLength > 300 * 1024 * 1024) throw new Error('bad request');
     const win = BrowserWindow.fromWebContents(e.sender);
-    const opts = { title: 'Save frame', defaultPath: path.join(app.getPath('pictures'), safeName(name)), filters: [{ name: 'PNG image', extensions: ['png'] }] };
+    const opts = { title: 'Save picture', defaultPath: path.join(app.getPath('pictures'), safeName(name)), filters: [{ name: 'PNG image', extensions: ['png'] }] };
     const r = win ? await dialog.showSaveDialog(win, opts) : await dialog.showSaveDialog(opts);
     if (r.canceled || !r.filePath) return null;
     await fsp.writeFile(r.filePath, bytes);

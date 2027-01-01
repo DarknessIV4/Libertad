@@ -30,6 +30,9 @@ class DrawRoom {
   private tokens = 10;
   private filled = Date.now();
 
+  // Where the sketch is shared: a server or a group call (null: nowhere, I am drawing alone)
+  get session(): Session | null { return this.s; }
+
   hostOf(s: Session, user: number): boolean { return this.hosts.some(h => h.s === s && h.host === user); }
 
   start(s: Session | null, w: number, h: number): void {

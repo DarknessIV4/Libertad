@@ -171,6 +171,13 @@ contextBridge.exposeInMainWorld('libertadNative', {
   youtube: {
     search: (query: string) => ipcRenderer.invoke('youtube:search', String(query)),
     audio: (id: string, title?: string) => ipcRenderer.invoke('youtube:audio', String(id), String(title ?? '')),
+    onAudioProgress: (fn: (id: string, pct: number) => void) => {
+      const l = (_e: unknown, id: string, pct: number) => fn(id, pct);
+      ipcRenderer.on('youtube:audioProgress', l);
+      return () => { ipcRenderer.removeListener('youtube:audioProgress', l); };
+    },
+    storage: () => ipcRenderer.invoke('youtube:storage'),
+    setLimit: (on: boolean, mb: number) => ipcRenderer.invoke('youtube:setLimit', !!on, Number(mb)),
     library: {
       list: () => ipcRenderer.invoke('youtube:libraryList'),
       remove: (file: string) => ipcRenderer.invoke('youtube:libraryRemove', String(file)),
@@ -233,6 +240,8 @@ contextBridge.exposeInMainWorld('libertadNative', {
     // tight. Drop them now, once the page has let go of its references.
     if (hidden) setTimeout(() => { try { webFrame.clearCache(); } catch { /* gone */ } }, 1500);
   },
+  // Keeps a hidden window's page running while it is reconnecting
+  setBusy: (busy: boolean) => ipcRenderer.send('window:busy', !!busy),
   onHidden: (fn: (hidden: boolean) => void) => {
     const on = (_e: unknown, hidden: boolean) => fn(!!hidden);
     ipcRenderer.on('window:hidden', on);

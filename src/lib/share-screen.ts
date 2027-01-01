@@ -38,8 +38,13 @@ export async function findSharedDisplay(track: MediaStreamTrack | undefined): Pr
   try {
     // None where the system does say which screen it is
     const displays = await desktop.pointerDisplays();
-    // And with one display there is nothing to tell apart
-    if (displays.length < 2) return 0;
+    if (!displays.length) return 0;
+    const surface = (track.getSettings() as MediaTrackSettings & { displaySurface?: string }).displaySurface ?? '';
+    const picture = sizes.get(track);
+    console.warn(`[share] pointer: picture ${picture ? `${picture.width}x${picture.height}` : 'unknown'}, surface ${surface || 'unknown'}, displays ${displays.map(d => `${d.width}x${d.height}`).join(' ')}`);
+    // One display and the capture says it is a whole screen: nothing to tell apart. One that says anything else is still looked
+    // for, as the system's picker does not always name a whole screen as one
+    if (displays.length === 1 && surface === 'monitor') return displays[0].id;
     const size = sizes.get(track);
     const bySize = size ? displayBySize(size.width, size.height, displays) : 0;
     if (bySize) return bySize;

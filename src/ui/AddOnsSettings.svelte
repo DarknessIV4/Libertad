@@ -9,6 +9,7 @@
   import { desktop } from '../lib/native.ts';
   import { store } from '../lib/settings.svelte.ts';
   import { pushUpdateSource } from '../lib/addons-sync.ts';
+  import { MIN_LIMIT_MB, MAX_LIMIT_MB } from '../core/yt-limit.ts';
   import { DEFAULT_UPDATE_URL, MAX_PROVIDERS, PROVIDER_EXAMPLE, cleanUpdateUrl, parseProviderInput, providerName, resolveUpdateSource } from '../core/addons.ts';
 
   const s = store.settings;
@@ -54,8 +55,16 @@
     : 'Not downloaded'
   );
   const ytMessage = (e: unknown) => (e instanceof Error ? e.message : 'Something went wrong.').replace(/^Error invoking remote method '[^']*': (Error: )?/, '');
+  // The downloaded music: how much room it takes, and the limit past which the oldest files are deleted
+  let space = $state<{ bytes: number; count: number; on: boolean; mb: number } | null>(null);
+  const mbText = (bytes: number) => { const mb = bytes / (1024 * 1024); return `${mb > 0 && mb < 10 ? mb.toFixed(1) : Math.round(mb)} MB`; };
+  async function saveLimit(on: boolean, mb: number) {
+    ytError = '';
+    try { space = await desktop!.youtube!.setLimit(on, mb); } catch (e) { ytError = ytMessage(e); }
+  }
   onMount(() => {
     if (!ytdlp) return;
+    void desktop!.youtube!.storage().then(r => { space = r; }, () => {});
     void ytdlp.status().then(r => { yt = r; }, () => { yt = { state: 'missing', version: '' }; });
     return ytdlp.onProgress(p => { ytPct = p; });
   });
@@ -128,7 +137,7 @@
 {#if ytdlp}
   <div class="hfield head">
     <h3>YT-DLP</h3>
-    <Help>Fetches the sound of a YouTube video when you play one from the soundboard's playlist (the YouTube button). The app keeps its own copy in its data folder. If you already have yt-dlp installed it is used until you download the app's own. Every video fetched is kept in the app's data and listed in the playlist under Youtube; Files shows where, and Remove takes out yt-dlp only, never the music.</Help>
+    <Help>Fetches the sound of a YouTube video when you play one from the soundboard's playlist (the YouTube button). The app keeps its own copy in its data folder. If you already have yt-dlp installed it is used until you download the app's own. Every video fetched is kept in the app's data and listed in the playlist under Youtube; Files shows where, and Remove takes out yt-dlp only, never the music. When the downloaded music passes the size limit, the files downloaded longest ago are deleted; lowering the limit does this at once.</Help>
   </div>
   <div class="ytrow">
     <span class="ytstate" class:ok={yt?.state === 'app' && !ytBusy} role="status">{ytText}</span>
@@ -144,6 +153,19 @@
     </span>
   </div>
   {#if ytError}<p class="help warn" role="alert">{ytError}</p>{:else if ytNote}<p class="help">{ytNote}</p>{/if}
+  {#if space}
+    <p class="help">Downloaded music: {mbText(space.bytes)} ({space.count} {space.count === 1 ? 'file' : 'files'})</p>
+    <div class="limit">
+      <span id="yt-limit-label">Delete oldest files over</span>
+      <input type="number" min={MIN_LIMIT_MB} max={MAX_LIMIT_MB} step="1" value={space.mb} disabled={!space.on} aria-label="Size limit in MB"
+        onchange={async e => { const box = e.currentTarget; await saveLimit(space!.on, box.valueAsNumber); box.value = String(space!.mb); }}
+        onkeydown={e => { if (e.key === 'Enter') e.currentTarget.blur(); }} />
+      <span>MB</span>
+      <label class="sw" title={space.on ? 'Old files are deleted past the limit' : 'Nothing is deleted'}>
+        <input type="checkbox" role="switch" aria-labelledby="yt-limit-label" checked={space.on} onchange={e => void saveLimit(e.currentTarget.checked, space!.mb)} /><span class="track" aria-hidden="true"></span>
+      </label>
+    </div>
+  {/if}
 {/if}
 
 <div class="hfield head dthead">
@@ -195,4 +217,7 @@
   .ytstate.ok { color: var(--text); }
   input { margin-top: 12px; }
   .add input { margin-top: 0; }
+  .limit { display: flex; align-items: center; flex-wrap: wrap; gap: 8px; margin-top: 10px; font-size: 14px; }
+  .limit input[type='number'] { width: 96px; margin: 0; }
+  .limit .sw { margin-left: auto; }
 </style>

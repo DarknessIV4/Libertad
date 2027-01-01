@@ -34,12 +34,14 @@ The page starts at `src/main.ts` → `src/App.svelte`. The desktop starts at `el
 | Feature | Start here |
 |---|---|
 | Mumble servers | `src/core/client.ts`, `src/lib/session.svelte.ts` |
+| Polls, in saved groups and server chats | `src/ui/PollCard.svelte`, `PollDialog.svelte`, `AttachMenu.svelte`; counting in `src/core/group-wire.ts`; server side `src/core/server-poll.ts`, `src/lib/text-channels.ts`; `test/group-polls*.test.ts`, `test/server-poll.test.ts`, `test/e2e/polls.e2e.ts` |
 | Voice | `src/lib/audio/voice.svelte.ts` (automatic gain control: `auto-level.ts`) |
 | Friends and calls | `electron/p2p-core.ts`, `src/lib/p2p.svelte.ts` |
 | Tunnel for networks that block UDP | `electron/dht-tunnel.ts`, `scripts/tunnel.mjs`, `scripts/tunnel-worker/`, `scripts/tunnel-hub.mjs`, `scripts/tunnel-server.mjs`, `test/dht-tunnel.test.ts` |
 | HyperDHT over TCP | `electron/dht-tcp.ts`, `scripts/tunnel-hub.mjs`, `scripts/tunnel-server.mjs`, `test/dht-tcp.test.ts` |
 | Connecting without a server | `electron/dht-direct.ts`, `test/dht-direct.test.ts` |
 | Saved groups | `electron/group-core.ts`, `group-hub.ts`, `src/lib/groups.svelte.ts` |
+| A dropped link between group members (no flicker, downloads go on) | `linkLost` and `feed` in `electron/group-hub.ts`, `test/group-relink.test.ts` |
 | One call per voice channel (calls started at once are merged) | `converge` in `electron/group-hub.ts`, `switchTo` in `electron/group-core.ts`, `test/group-merge-net.test.ts`, `test/group-reconnect-net.test.ts` |
 | Call counter in saved groups | `src/ui/CallTimer.svelte`, `since` in `electron/group-core.ts` and `group-hub.ts`, `test/group-timer-net.test.ts` |
 | Screen share and camera | `src/lib/share.svelte.ts`, `src/ui/ShareDialog.svelte` |
@@ -52,6 +54,8 @@ The page starts at `src/main.ts` → `src/App.svelte`. The desktop starts at `el
 | Draw Together | `src/ui/DrawPage.svelte`, `src/lib/draw-room.svelte.ts`, `draw-render.ts`, `src/core/draw-signal.ts`, `test/draw-signal.test.ts` |
 | Files | `src/core/file-transfer.ts`, `src/lib/files.svelte.ts` |
 | Soundboard | `src/lib/soundboard.svelte.ts`, `src/ui/Soundboard*.svelte` |
+| Size limit of the downloaded YouTube music (delete oldest) | `src/core/yt-limit.ts`, `trim` in `electron/youtube-audio.ts` (`youtube-audio-limit.json` in the app data folder), `src/ui/AddOnsSettings.svelte`, `test/yt-limit.test.ts` |
+| Soundboard YouTube download and its progress bar | `electron/youtube-audio.ts` (reads yt-dlp's `PROGRESS` lines, sends `youtube:audioProgress`), `fetchPct` in `src/lib/soundboard.svelte.ts`, `src/ui/SoundboardMenu.svelte` |
 | Soundboard on a server (track under the person, own music volume) | `src/lib/server-board.svelte.ts`, `src/core/board-signal.ts`, `src/ui/ServerMusicRow.svelte` |
 | Linked devices | `electron/devices-core.ts`, `src/lib/device-sync.ts` |
 | Updates | `electron/updater.ts`, `src/lib/android-update.ts` |
@@ -140,6 +144,9 @@ Edit `ShortcutId`, `SHORTCUTS` and `runShortcut()` in `src/lib/shortcuts.svelte.
 | Maximum zoom | `ZOOM_MAX` in `DrawPage.svelte` |
 | Number of ruler lines | `LINE_COUNT` in `DrawPage.svelte` |
 | What a stroke looks like | `src/lib/draw-render.ts` |
+| Save and Send to chat | `src/lib/draw-export.ts`, `exportPage` in `DrawPage.svelte` |
+| Clear layer (the one in use) | `clearLayer` in `DrawPage.svelte` |
+| Color palette (the 16 colors, how many last used) | `PALETTE`, `RECENT_MAX` in `src/core/draw-colors.ts`; `test/draw-colors.test.ts` |
 | Sharing and send rate | `src/lib/draw-room.svelte.ts` |
 
 ## Rules

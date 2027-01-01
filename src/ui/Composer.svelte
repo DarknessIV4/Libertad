@@ -5,6 +5,7 @@
   import FormatToolbar from './FormatToolbar.svelte';
   import GifPicker from './GifPicker.svelte';
   import AttachMenu from './AttachMenu.svelte';
+  import PollDialog from './PollDialog.svelte';
   import CameraCapture from './CameraCapture.svelte';
   import VoiceRecorder from './VoiceRecorder.svelte';
   import { stickers, type Sticker } from '../lib/stickers.svelte.ts';
@@ -44,12 +45,15 @@
       stickers.used(st.id);
     } catch { session.system(to, 'This sticker is gone.'); }
   }
-  // The paperclip's menu: Files, Camera (a phone uses its own camera app)
+  // The paperclip's menu: Files, Camera, Poll (a phone uses its own camera app)
   let attachOpen = $state(false);
   let clipBtn = $state<HTMLButtonElement>();
   let cameraOpen = $state(false);
   let shoot: HTMLInputElement;
   let recording = $state(false);
+  // The chat a poll is being written for: the dialog stays with it if the view changes meanwhile
+  let pollFor = $state<{ on: typeof sessions.active; key: string } | null>(null);
+  const mayPoll = $derived(session.canPoll(target));
   function openCamera() { if (desktop) cameraOpen = true; else shoot.click(); }
   // The formatting toolbar is opt-in and remembered
   let formatting = $state(loadFormatting());
@@ -318,7 +322,12 @@
   </div>
   <!-- Outside the frame, so its blur shows -->
   {#if attachOpen && clipBtn}
-    <AttachMenu anchor={clipBtn} files camera onfiles={() => picker.click()} oncamera={openCamera} onclose={() => (attachOpen = false)} />
+    <AttachMenu anchor={clipBtn} files camera poll={mayPoll} onfiles={() => picker.click()} oncamera={openCamera} onpoll={() => (pollFor = { on: sessions.active, key: target })} onclose={() => (attachOpen = false)} />
+  {/if}
+  {#if pollFor}
+    <PollDialog onsend={async p => !!pollFor?.on.sendPoll(p, pollFor.key)} onclose={() => (pollFor = null)}
+      failure="The poll could not be sent. Are you connected, and is it short enough for this server?"
+      hideNote="Names are not shown in the chat. Libertad on other computers still receives who voted, so this hides names on screen only." />
   {/if}
   {#if cameraOpen}<CameraCapture onsend={f => void session.sendFiles([f], target)} onclose={() => (cameraOpen = false)} />{/if}
 </div>

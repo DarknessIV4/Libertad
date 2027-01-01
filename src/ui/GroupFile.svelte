@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { untrack } from 'svelte';
   import Icon from './Icon.svelte';
   import { groupFiles } from '../lib/group-files.svelte.ts';
   import { desktop } from '../lib/native.ts';
@@ -16,12 +17,14 @@
   const isAudio = $derived(file.mime.startsWith('audio/'));
 
   let url = $state('');
+  // Through a derived value, so that the file is read again only when it is another file. Reading the `id` prop in the effect would run it
+  // on every news about the group (someone online, a call), and a new address under a playing recording stops it
+  const here = $derived(file.have ? k : '');
   $effect(() => {
-    const have = file.have;
-    if (!have) { url = ''; return; }
+    if (!here) { url = ''; return; }
     let made = '';
     let gone = false;
-    void groupFiles.preview(id, file).then(u => { if (gone) { if (u) URL.revokeObjectURL(u); return; } made = u; url = u; });
+    void untrack(() => groupFiles.preview(id, file)).then(u => { if (gone) { if (u) URL.revokeObjectURL(u); return; } made = u; url = u; });
     return () => { gone = true; if (made) URL.revokeObjectURL(made); };
   });
 

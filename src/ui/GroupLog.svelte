@@ -68,8 +68,12 @@
   // Going up: load the next perLoad older messages
   function older() {
     if (!hidden || !perLoad) return;
+    // At the very top the browser does not anchor (the new messages would push into view), so the place is kept by hand there
+    const first = list && list.scrollTop < 1 ? list.querySelector<HTMLElement>('.msg') : null;
+    const was = first?.getBoundingClientRect().top ?? 0;
     visible += perLoad;
     expanded = true;
+    if (first) void tick().then(() => { if (list.scrollTop < 1) list.scrollTop += first.getBoundingClientRect().top - was; });
   }
   // Going down: once a whole batch of the loaded older messages is far above the screen, it is hidden again
   function unload() {
@@ -118,10 +122,11 @@
   });
   const pictureOf = (key: string) => { const m = memberOf(key); return m?.self ? offlineAvatar() : m?.friend ? p2p.avatarOf(m.friend) : null; };
 
-  // Another group, or another number to show: back at the newest messages
+  // Another group or chat channel, or another number to show: back at the newest messages. Through a derived value, so that only a real
+  // change does it: reading the `id` prop here would also run this on every news about the group (someone online, a call), and pull the chat down
+  const view = $derived(`${id}/${channel}/${perLoad}`);
   $effect(() => {
-    void id;
-    void perLoad;
+    void view;
     pinned = true;
     tick().then(toBottom);
   });
@@ -145,6 +150,9 @@
       cur = q?.re;
     }
     return out.reverse();
+  }
+  async function vote(pollId: string, picks: number[]) {
+    if (!(await p2p.voteGroup(id, pollId, picks))) say(p2p.state.running ? 'The vote could not be sent.' : 'You are offline: go online in Friends to vote.');
   }
   const snippet = (q: P2pGroupMessage) => (q.poll ? `Poll: ${q.text.replace(/\s+/g, ' ').slice(0, 130)}` : q.text && !isStickerText(q.text) ? q.text.replace(/\s+/g, ' ').slice(0, 140) : q.file ? q.file.name : isStickerText(q.text) ? 'Sticker' : 'Picture');
   let flash = $state('');
@@ -299,7 +307,7 @@
           {#if m.img}<GroupPicture {id} img={m.img} sticker={isStickerText(m.text)} />{/if}
           {#if m.file}<GroupFile {id} file={m.file} />{/if}
           {#if m.poll}
-            <PollCard {id} msg={m} votes={votesOf.get(m.id) ?? []} {selfKey} nameOf={k => nameOf(k, '')} note={say} />
+            <PollCard question={m.text} poll={m.poll} votes={votesOf.get(m.id) ?? []} {selfKey} nameOf={k => nameOf(k, '')} onvote={picks => vote(m.id, picks)} />
           {:else if !m.text || (m.img && isStickerText(m.text))}
             <!-- a picture, a sticker or a file alone -->
           {:else if GIF.test(m.text)}
@@ -329,7 +337,7 @@
   .end { height: 4px; overflow-anchor: none; }
   .down { position: absolute; right: 18px; bottom: 12px; z-index: 3; width: 36px; height: 36px; display: flex; align-items: center; justify-content: center; border-radius: 50%; color: var(--text); background: var(--bg-2); border: 1px solid var(--line-strong); box-shadow: var(--shadow-pop, 0 4px 14px rgb(0 0 0 / 0.4)); }
   .down:hover { background: var(--bg-hover); }
-  .older { display: block; margin: 4px auto 8px; padding: 4px 12px; font-size: 12px; color: var(--text-dim); background: var(--bg-3, transparent); border: 1px solid var(--line); }
+  .older { overflow-anchor: none; display: block; margin: 4px auto 8px; padding: 4px 12px; font-size: 12px; color: var(--text-dim); background: var(--bg-3, transparent); border: 1px solid var(--line); }
   .older:hover { color: var(--text); background: var(--bg-hover); }
   .msg { display: flex; gap: 12px; padding: 4px 16px; }
   .msg.same { padding-top: 0; }

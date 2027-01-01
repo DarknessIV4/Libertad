@@ -6,11 +6,13 @@
 //   - one video at a time: asking for another stops the one still being fetched
 //   - the file is fetched into a private temp folder, then kept in the app's data folder (userData/youtube-audio, named "<title> [<video id>].<ext>"):
 //     a video that was fetched once plays from there next time, shows in the playlist's Youtube section, and is deleted from there by the person
+//   - that folder has a size limit (1024 MB unless changed in Settings > Add-Ons): past it, the oldest downloads are deleted
 import { app, BrowserWindow, ipcMain, net, shell } from 'electron';
 import { execFile, type ChildProcess } from 'node:child_process';
 import fs from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
+import { cleanLimit, overLimit, type YtLimit } from '../src/core/yt-limit.ts';
 
 const MAX_BYTES = 150 * 1024 * 1024;
 const FETCH_TIMEOUT_MS = 180_000;
@@ -58,6 +60,27 @@ const inLibrary = (v: unknown): string | null => {
   const r = path.resolve(v);
   return path.dirname(r) === libDir() && SAVED.test(path.basename(r)) ? r : null;
 };
+
+// ─── The size limit ─────────────────────────────────────────────────────────
+const limitFile = () => path.join(app.getPath('userData'), 'youtube-audio-limit.json');
+async function readLimit(): Promise<YtLimit> {
+  try { return cleanLimit(JSON.parse(await fs.readFile(limitFile(), 'utf8'))); } catch { return cleanLimit(null); }
+}
+// The downloads with their size and when they were fetched (the file's own time)
+async function sizes(): Promise<{ path: string; size: number; time: number }[]> {
+  const all = await Promise.all((await listSaved()).map(t => fs.stat(t.path).then(s => ({ path: t.path, size: s.size, time: s.mtimeMs }), () => null)));
+  return all.filter(f => f !== null);
+}
+// Deletes the oldest downloads while the folder is over the limit
+async function trim(keep = ''): Promise<void> {
+  const limit = await readLimit();
+  if (!limit.on) return;
+  for (const f of overLimit(await sizes(), limit.mb * 1024 * 1024, keep)) await fs.rm(f.path, { force: true }).catch(() => {});
+}
+async function storage(): Promise<YtLimit & { bytes: number; count: number }> {
+  const files = await sizes();
+  return { ...(await readLimit()), bytes: files.reduce((n, f) => n + f.size, 0), count: files.length };
+}
 
 function run(bin: string, args: string[], opts: { timeout?: number; env?: NodeJS.ProcessEnv; onChild?: (c: ChildProcess) => void } = {}): Promise<{ code: number; out: string; err: string }> {
   return new Promise(resolve => {
@@ -128,7 +151,7 @@ const lastLine = (text: string) => text.split(/\r?\n/).map(l => l.trim()).filter
 
 // The audio of a video: from the app's data when it was fetched before, else fetched now and kept there. `path` is where it is kept ('' when it
 // could not be kept: it still plays).
-async function fetchAudio(id: string, title: string): Promise<{ bytes: Uint8Array; ext: string; path: string }> {
+async function fetchAudio(id: string, title: string, percent?: (pct: number) => void): Promise<{ bytes: Uint8Array; ext: string; path: string }> {
   const kept = await savedOf(id);
   if (kept) {
     try { return { bytes: new Uint8Array(await fs.readFile(kept.path)), ext: path.extname(kept.path).slice(1).toLowerCase(), path: kept.path }; }
@@ -139,7 +162,9 @@ async function fetchAudio(id: string, title: string): Promise<{ bytes: Uint8Arra
   try {
     const base = [
       '-f', 'bestaudio[ext=webm]/bestaudio[ext=m4a]/bestaudio',
-      '--no-playlist', '--no-warnings', '--no-progress', '--no-part', '--no-mtime', '--no-cache-dir',
+      '--no-playlist', '--no-warnings', '--no-part',
+      // One line for each step of the download, read for the progress bar
+      '--progress', '--newline', '--progress-template', 'download:PROGRESS %(progress._percent_str)s', '--no-mtime', '--no-cache-dir',
       '--max-filesize', `${MAX_BYTES}`, '--socket-timeout', '20',
       '-o', path.join(dir, 'audio.%(ext)s'),
       `https://www.youtube.com/watch?v=${id}`
@@ -149,7 +174,20 @@ async function fetchAudio(id: string, title: string): Promise<{ bytes: Uint8Arra
     const env = { ...process.env, ELECTRON_RUN_AS_NODE: '1' };
     const attempt = async (args: string[]) => {
       current?.kill();
-      return run(bin, args, { timeout: FETCH_TIMEOUT_MS, env, onChild: c => { current = c; } });
+      return run(bin, args, { timeout: FETCH_TIMEOUT_MS, env, onChild: c => {
+        current = c;
+        // A line can arrive in two pieces: the unfinished end waits for the next one
+        let rest = '', last = -1;
+        c.stdout?.on('data', chunk => {
+          const lines = (rest + String(chunk)).split(/[\r\n]+/);
+          rest = lines.pop() ?? '';
+          for (const line of lines) {
+            const m = /^PROGRESS\s+([\d.]+)%/.exec(line);
+            const pct = m ? Math.min(100, Math.floor(Number(m[1]))) : last;
+            if (pct !== last) { last = pct; percent?.(pct); }
+          }
+        });
+      } });
     };
     let r = await attempt(withRuntime);
     // A yt-dlp too old to know that option
@@ -177,6 +215,7 @@ async function fetchAudio(id: string, title: string): Promise<{ bytes: Uint8Arra
         await fs.writeFile(`${target}.part`, bytes);
         await fs.rename(`${target}.part`, target);
         saved = target;
+        await trim(target);
       } catch { /* the folder can not be written: the sound still plays */ }
     }
     return { bytes, ext, path: saved };
@@ -228,9 +267,18 @@ export function registerYoutubeAudio(): void {
       return await status();
     } finally { working = false; }
   });
-  ipcMain.handle('youtube:audio', async (_e, id: unknown, title: unknown) => {
+  ipcMain.handle('youtube:audio', async (e, id: unknown, title: unknown) => {
     if (typeof id !== 'string' || !/^[\w-]{11}$/.test(id)) throw new Error('Not a YouTube video.');
-    return fetchAudio(id, typeof title === 'string' ? title.slice(0, 500) : '');
+    return fetchAudio(id, typeof title === 'string' ? title.slice(0, 500) : '', pct => {
+      if (!e.sender.isDestroyed()) e.sender.send('youtube:audioProgress', id, pct);
+    });
+  });
+  ipcMain.handle('youtube:storage', () => storage());
+  // A new limit applies at once
+  ipcMain.handle('youtube:setLimit', async (_e, on: unknown, mb: unknown) => {
+    await fs.writeFile(limitFile(), JSON.stringify(cleanLimit({ on, mb })));
+    await trim();
+    return storage();
   });
   // The music kept so far, for the playlist's Youtube section
   ipcMain.handle('youtube:libraryList', () => listSaved());

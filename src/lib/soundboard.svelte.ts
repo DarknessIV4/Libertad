@@ -8,7 +8,7 @@
 // for it (see voice.svelte.ts). While a call is on, `send` is set (see p2p.svelte.ts) and the music is encoded to Opus and handed to it.
 import { soundboardApi } from './soundboard-source.ts';
 import { effectsApi } from './effects-source.ts';
-import { youtubeAudio, isYoutubeTrack, YT_PREFIX } from './youtube-audio.ts';
+import { youtubeAudio, youtubeAudioProgress, isYoutubeTrack, YT_PREFIX } from './youtube-audio.ts';
 import { soundboardLibrary as lib } from './soundboard-library.svelte.ts';
 import { voice } from './audio/voice.svelte.ts';
 import { load, save } from './storage.ts';
@@ -212,6 +212,8 @@ class Soundboard {
   get ready(): boolean { return lib.queue.length > 0 || !!this.current; }
   // A video's audio is being fetched from YouTube (a few seconds before it starts)
   fetching = $state(false);
+  // How far that is, 0 to 100; null until yt-dlp says (it is still starting, or looking the video up)
+  fetchPct = $state<number | null>(null);
 
   // The player and its audio graph, made when the first sound is played (a click: the browser lets the sound start only then)
   private graph(): Promise<HTMLAudioElement> {
@@ -290,12 +292,15 @@ class Soundboard {
     this.duration = 0;
     this.error = '';
     this.fetching = yt;
+    this.fetchPct = null;
     try {
       let bytes: Uint8Array, type: string;
       // Where a video's audio was kept (the app's data): from then on it is a song of the Youtube section, under that path
       let kept = '';
       if (yt) {
-        const got = await youtubeAudio!(song.path.slice(YT_PREFIX.length), song.name);
+        const id = song.path.slice(YT_PREFIX.length);
+        const off = youtubeAudioProgress?.((of, pct) => { if (of === id && mine === this.token) this.fetchPct = pct; });
+        const got = await youtubeAudio!(id, song.name).finally(() => off?.());
         bytes = got.bytes; type = MIME[got.ext] ?? ''; kept = got.path;
       } else { bytes = await api!.read(song.path); type = mimeOf(song.path); }
       if (mine !== this.token) return;

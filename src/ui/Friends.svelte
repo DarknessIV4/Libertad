@@ -7,6 +7,8 @@
   import FriendCard from './FriendCard.svelte';
   import { sessions } from '../lib/session.svelte.ts';
   import { groupKey, friendLink } from '../core/p2p-wire.ts';
+  import { store } from '../lib/settings.svelte.ts';
+  import { desktop } from '../lib/native.ts';
 
   // panel: shown in place (the right side of the start page) instead of in a window
   let { panel = false }: { panel?: boolean } = $props();
@@ -14,6 +16,15 @@
   const s = $derived(p2p.state);
   const self = $derived(s.self);
   const inCall = $derived(!!s.call || !!s.group);
+
+  // "Connect without a server" is kept as a "direct:on" line among the bootstrap nodes (see NetworkingSettings)
+  const directOn = $derived(/^direct:/m.test(store.settings.dhtBootstrap));
+  function setDirect(on: boolean) {
+    const rest = store.settings.dhtBootstrap.split('\n').filter(l => l && !l.startsWith('direct:'));
+    store.settings.dhtBootstrap = [...rest, ...(on ? ['direct:on'] : [])].join('\n');
+    store.saveSettings();
+    void p2p.setBootstrap(store.settings.dhtBootstrap);
+  }
 
   // Group call: pick friends (online ones), then Start. The first start shows the one-time notice (p2p.startGroup).
   let picking = $state(false);
@@ -147,6 +158,13 @@
       {/if}
       {@render startupBox()}
     </div>
+    <!-- The start page only: the same switch as Settings, Networking -->
+    {#if panel && desktop}
+      <div class="direct">
+        <label class="check"><input type="checkbox" checked={directOn} onchange={e => setDirect(e.currentTarget.checked)} /> Connect without a server when UDP is blocked</label>
+        <small>Make Your Friends Turn It On Too</small>
+      </div>
+    {/if}
     {#if s.error}<p class="error">{s.error}</p>{/if}
 
     <section class="list">
@@ -209,6 +227,9 @@
   .panel .head h3 { font-size: 26px; font-weight: 700; letter-spacing: -0.02em; text-transform: none; color: var(--text); }
   .panel .actions { margin-left: 0; flex-wrap: wrap; }
   .ptitle { margin-top: 0; }
+  .direct { display: flex; align-items: center; gap: 10px; margin-bottom: 12px; }
+  .direct label { flex: 1; }
+  .direct small { flex: 0 0 9em; color: var(--text-faint); }
   /* A narrow window has no room for it (the Friends button in the side bar opens the window instead) */
   @media (max-width: 760px) { .panel { display: none; } }
   .head { display: flex; align-items: center; justify-content: space-between; gap: 12px; flex-wrap: wrap; margin-bottom: 12px; }

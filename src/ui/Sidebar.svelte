@@ -13,7 +13,8 @@
   // resizable: false in the phone drawer, which keeps a fixed width
   let { onnavigate, resizable = true }: { onnavigate: () => void; resizable?: boolean } = $props();
 
-  const MIN_W = 200, DEFAULT_W = 260;
+  // The soundboard row of the bar at the bottom needs this much in one line. Rounded edges inset that bar, hence the CSS min-width too
+  const MIN_W = 264, DEFAULT_W = 276;
   const maxW = () => Math.max(MIN_W, Math.min(520, window.innerWidth - 520));
   let width = $state(Math.max(MIN_W, Number((() => { try { return localStorage.getItem('libertad.sidebarWidth'); } catch { return null; } })()) || DEFAULT_W));
 
@@ -105,7 +106,7 @@
 </aside>
 
 <style>
-  .sidebar { --rh-shift: 2.5px; position: relative; width: 260px; flex: none; display: flex; flex-direction: column; background: var(--panel-left, var(--bg-1)); min-height: 0; }
+  .sidebar { --rh-shift: 2.5px; position: relative; width: 276px; min-width: calc(264px + 2 * var(--r-inset, 0px)); flex: none; display: flex; flex-direction: column; background: var(--panel-left, var(--bg-1)); min-height: 0; }
   header { height: var(--header-h); flex: none; display: flex; align-items: center; gap: 8px; padding: 0 10px 0 0; border-bottom: 1px solid var(--line); background-color: color-mix(in srgb, var(--panel-left, var(--bg-1)) var(--panel-solid, 100%), transparent); background-image: linear-gradient(rgb(0 0 0 / var(--panel-shade, 0.4)), rgb(0 0 0 / var(--panel-shade, 0.4))); backdrop-filter: blur(var(--panel-blur, 10px)); }
   header.trusted { background: #1d5c38; border-bottom-color: #2a7a4c; }
   header.trusted .status, header.trusted .icon-btn { color: #cfeedd; }

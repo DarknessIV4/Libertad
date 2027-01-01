@@ -3,8 +3,11 @@
   import Icon from './Icon.svelte';
   import { MAX_POLL_OPTS, MAX_POLL_OPT, MAX_POLL_SPAN, MIN_POLL_OPTS } from '../core/group-wire.ts';
 
-  // Makes a poll for a saved group's chat: the question, the answers (one more row appears as the last one is filled), and three switches
-  let { onsend, onclose }: {
+  // Makes a poll for a saved group's or a server's chat: the question, the answers (one more row appears as the last one is filled), and three switches
+  // hideNote: what hiding names does not hide, which differs between the two chats
+  let { onsend, onclose, failure = 'The poll could not be sent. Are you online?', hideNote = "Names are not shown in the chat. Every member's app still holds the signed votes, so this hides names on screen only." }: {
+    failure?: string;
+    hideNote?: string;
     onsend: (poll: { question: string; opts: string[]; multi: boolean; hide: boolean; end?: number }) => Promise<boolean>;
     onclose: () => void;
   } = $props();
@@ -51,7 +54,7 @@
     busy = true; error = '';
     try {
       const ok = await onsend({ question: question.trim(), opts: answers, multi, hide, ...(timed ? { end: endAt } : {}) });
-      if (ok) onclose(); else error = 'The poll could not be sent. Are you online?';
+      if (ok) onclose(); else error = failure;
     } finally { busy = false; }
   }
 </script>
@@ -87,7 +90,7 @@
     {#if timed}
       <input class="when" type="datetime-local" bind:value={until} min={local(Date.now())} aria-label="End time" />
     {/if}
-    {#if hide}<p class="note">Names are not shown in the chat. Every member's app still holds the signed votes, so this hides names on screen only.</p>{/if}
+    {#if hide}<p class="note">{hideNote}</p>{/if}
     {#if error}<p class="error" role="alert">{error}</p>{/if}
   </div>
   {#snippet footer()}
