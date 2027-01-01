@@ -19,7 +19,7 @@ All notable changes to Libertad.
 
 ### Added:
 
-- A Downlaod bar now appears when using YT-DLP.
+- A Download bar now appears when using YT-DLP.
 - Auto deletion when exceeding size limit assigned for YT-DLP.
 - New color palette for drawing together.
 - New Clear page, and save drawing, for drawing together.
